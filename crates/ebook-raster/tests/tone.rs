@@ -68,6 +68,26 @@ fn grow_lifts_half_coverage() {
 }
 
 #[test]
+fn text_grows_the_edges_without_gamma() {
+    let plain = Tone::ink(Rgba8::BLACK);
+    let text = Tone::text(Rgba8::BLACK);
+    assert_eq!(text.coverage(0), 0);
+    assert_eq!(text.coverage(255), 255);
+    assert!(text.coverage(128) > plain.coverage(128));
+    // 线性光会把对比度抬起来的边缘再拉回去，正文不能用它。
+    assert!(!text.is_linear());
+}
+
+#[test]
+fn text_grows_pale_ink_without_contrast() {
+    let text = Tone::text(Rgba8::WHITE);
+    let dark = Tone::text(Rgba8::BLACK);
+    // 浅墨没有对比度，但生长仍在；它落在原始半覆盖和深墨之间。
+    assert!(text.coverage(128) > 128);
+    assert!(text.coverage(128) < dark.coverage(128));
+}
+
+#[test]
 fn linear_gamma_blend_is_lighter_and_deterministic() {
     let srgb = render_rect(None);
     let linear = render_rect(Some(Tone::ink(Rgba8::BLACK).linear()));

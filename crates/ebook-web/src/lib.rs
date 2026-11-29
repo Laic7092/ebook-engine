@@ -274,7 +274,7 @@ pub fn page_bitmap(page: u32, scale: f32, ink: u32, paper: u32, bold: bool) -> V
     if ink != 0 {
         let ink = unpack_rgba(ink);
         let base = last.text_color;
-        surface.set_tone(Some(Tone::ink(ink)));
+        surface.set_tone(Some(Tone::text(ink)));
         surface.set_ink_replacing(Some(ink), base);
     }
     surface.clear(if paper == 0 {

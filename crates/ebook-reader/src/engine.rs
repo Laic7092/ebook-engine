@@ -1956,7 +1956,7 @@ fn render_bitmap(
         // 否则夜间主题会把整页染成一种颜色。
         let ink = unpack_rgba(ink);
         let base = layout.text_color;
-        surface.set_tone(Some(Tone::ink(ink)));
+        surface.set_tone(Some(Tone::text(ink)));
         surface.set_ink_replacing(Some(ink), base);
     }
     surface.clear(if paper == 0 {
