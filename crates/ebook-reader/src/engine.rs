@@ -23,7 +23,7 @@ use ebook_layout::{
     Reader, StubMeasurer,
 };
 use ebook_raster::{RgbaSurface, Tone};
-use ebook_render::ScaledSurface;
+use ebook_render::{ScaledSurface, WindowOptions};
 use ebook_search::{SearchCache, SearchOptions, SearchText};
 
 use crate::heights::{estimate_height, index_key, HeightIndex};
@@ -1251,6 +1251,27 @@ impl Engine {
         paper: u32,
         bold: bool,
     ) -> Result<Bitmap, EngineError> {
+        // 没有人换代，就不会是 `None`。
+        Ok(self
+            .scroll_slice_with(y, height, scale, ink, paper, bold, WindowOptions::default())?
+            .expect("an uncancelled window draws"))
+    }
+
+    /// 同 [`Engine::scroll_slice`]，但可以「只画字」或者中途收工。
+    ///
+    /// `Ok(None)` 表示宿主在半路换了代（读者已经滑到别处），这块带子不再算数：
+    /// 画出来的东西不能落盘，否则屏幕上会停着一段没人要的位置。
+    #[allow(clippy::too_many_arguments)]
+    pub fn scroll_slice_with(
+        &mut self,
+        y: f32,
+        height: f32,
+        scale: f32,
+        ink: u32,
+        paper: u32,
+        bold: bool,
+        opts: WindowOptions<'_>,
+    ) -> Result<Option<Bitmap>, EngineError> {
         if !y.is_finite() || !height.is_finite() || height <= 0.0 {
             return Err(EngineError::Render(format!(
                 "window {y}+{height} is not a box"
@@ -1301,7 +1322,7 @@ impl Engine {
         let count = self.chapter_count();
         // 绝对 y →（章，章内偏移）。只实测这一章；它前面的章仍可用估计值。
         let Some(first) = self.scroll_index_at(y)? else {
-            return Ok(out);
+            return Ok(Some(out));
         };
         let local = {
             let session = self.scroll.as_ref().ok_or(EngineError::NoScroll)?;
@@ -1318,6 +1339,10 @@ impl Engine {
 
         let stride = width as usize * 4;
         while index < count {
+            // 宿主已经换了代：这一块不用画完，剩下的章不必再排版。
+            if opts.cancel.is_some_and(|cancel| cancel.is_cancelled()) {
+                return Ok(None);
+            }
             self.scroll_measure(index)?;
             let (top, chapter_height) = {
                 let session = self.scroll.as_ref().ok_or(EngineError::NoScroll)?;
@@ -1336,8 +1361,16 @@ impl Engine {
                     let local_top = segment_start - top;
                     let local_height = (row_to - row_from) as f32 / scale;
                     self.focus(index, Mode::Scroll, viewport, style)?;
-                    let bitmap =
-                        self.bitmap_window(0, local_top, local_height, scale, ink, paper, bold)?;
+                    let bitmap = self.bitmap_window_with(
+                        0,
+                        local_top,
+                        local_height,
+                        scale,
+                        ink,
+                        paper,
+                        bold,
+                        opts,
+                    )?;
                     if bitmap.width == width {
                         let copy = (bitmap.height as i64).min(row_to - row_from) as usize;
                         let from = row_from as usize * stride;
@@ -1353,7 +1386,10 @@ impl Engine {
             }
             index += 1;
         }
-        Ok(out)
+        if opts.cancel.is_some_and(|cancel| cancel.is_cancelled()) {
+            return Ok(None);
+        }
+        Ok(Some(out))
     }
 
     /// 预热一块带子里的图片：解码到缓存，不画。
@@ -1649,6 +1685,7 @@ impl Engine {
             ink,
             paper,
             bold,
+            WindowOptions::default(),
         );
         self.last = Some(layout);
         result
@@ -1674,6 +1711,32 @@ impl Engine {
         paper: u32,
         bold: bool,
     ) -> Result<Bitmap, EngineError> {
+        self.bitmap_window_with(
+            page,
+            top,
+            height,
+            scale,
+            ink,
+            paper,
+            bold,
+            WindowOptions::default(),
+        )
+    }
+
+    /// 同 [`Engine::bitmap_window`]，但可以只画字、或者中途收工（见
+    /// [`WindowOptions`]）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn bitmap_window_with(
+        &mut self,
+        page: u32,
+        top: f32,
+        height: f32,
+        scale: f32,
+        ink: u32,
+        paper: u32,
+        bold: bool,
+        opts: WindowOptions<'_>,
+    ) -> Result<Bitmap, EngineError> {
         if !top.is_finite() || !height.is_finite() || height <= 0.0 {
             return Err(EngineError::Render(format!(
                 "window {top}+{height} is not a box"
@@ -1692,6 +1755,7 @@ impl Engine {
             ink,
             paper,
             bold,
+            opts,
         );
         self.last = Some(layout);
         result
@@ -2009,6 +2073,7 @@ fn render_bitmap(
     ink: u32,
     paper: u32,
     bold: bool,
+    opts: WindowOptions<'_>,
 ) -> Result<Bitmap, EngineError> {
     let info = layout
         .ir
@@ -2069,7 +2134,9 @@ fn render_bitmap(
         };
         let mut scaled = ScaledSurface::new(&mut surface, scale);
         let painted = match window {
-            Some(_) => ebook_render::paint_window(&layout.ir, page, top, &mut scaled, &mut res),
+            Some(_) => {
+                ebook_render::paint_window_with(&layout.ir, page, top, &mut scaled, &mut res, opts)
+            }
             None => ebook_render::paint(&layout.ir, page, &mut scaled, &mut res),
         };
         if painted.is_err() {

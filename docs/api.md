@@ -967,7 +967,15 @@ JS 侧解码器是手写的，IR 版本、枚举 tag、字段顺序都见本文�
 `eb_plain_page_slice_bytes` 出滚动流的一片（`y`/`height` 是点，`y` 在
 `[0, eb_plain_content_height)` 里，同一 `y` 逐字节可复现）。`eb_plain_scroll_band_raw` 出**跨章**的一段（`y` 在
 `[0, eb_plain_scroll_total_height)` 里），`eb_plain_scroll_band_bytes` 是它的
-内存版（`eb_free` 释放）——能读内存的宿主不必为瓦片落盘。平台侧只读它：iOS 包成 `CGImage`，GTK 包成 `GdkMemoryTexture`。
+内存版（`eb_free` 释放）——能读内存的宿主不必为瓦片落盘。
+
+瓦片可以分两次画：`eb_plain_scroll_band_raw_ex(.., skip_images, path)` 在
+`skip_images != 0` 时只画字形，图片的位置留纸色（同一块位置、同一尺寸，可
+直接替换），先把几毫秒能出的那一版交给读者，图解码好之后用 `skip_images == 0`
+重画同一块。每开始画一块先调一次 `eb_plain_scroll_cancel`：正在画的那一块在
+解下一张图之前退出，回 `EB_BAND_CANCELLED`（-3）并且**不落盘** —— 滑动时新的
+一块不必排在旧的那块的一整幅图后面。`eb_plain_scroll_cancel` 不取引擎锁，可以
+在锁被画带子的握着的时候调。平台侧只读它：iOS 包成 `CGImage`，GTK 包成 `GdkMemoryTexture`。
 
 ### 9.5 书目与图片
 

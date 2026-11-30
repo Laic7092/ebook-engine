@@ -3,7 +3,9 @@
 //! 用 `fixtures/demo.epub`（两章，且没有字体时也有边框/插图可看）；
 //! 夹具是生成的，干净 checkout 上没有就跳过。
 
-use ebook_reader::{EdgesF, Engine, ScrollChapter, Style, Viewport};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ebook_reader::{Cancel, EdgesF, Engine, ScrollChapter, Style, Viewport, WindowOptions};
 
 fn epub() -> Option<Vec<u8>> {
     std::fs::read(concat!(
@@ -308,4 +310,114 @@ fn assert_rows_equal(actual: &[u8], expected: &[u8], stride: usize, label: &str)
             panic!("{label}: 第 {row} 行（字节 {column}）不一致");
         }
     }
+}
+
+/// 一块带子可以先只画字：图片的位置留纸色，字形一个不差。
+///
+/// 这就是滚动时「先字、图随后」的那一半机器：读者滑到一块新带子的那一刻，
+/// 几毫秒就有字可看，不必等一张图解完。
+#[test]
+fn a_band_can_be_drawn_without_its_pictures() {
+    let Some(mut engine) = open_epub() else {
+        eprintln!("fixtures/demo.epub 不在，跳过");
+        return;
+    };
+    engine.set_limits(ebook_reader::Limits {
+        image_cache_bytes: 128 * 1024 * 1024,
+        ..engine.limits()
+    });
+    engine.scroll_begin(viewport(), Style::default()).unwrap();
+    let chapters = engine.scroll_chapters().unwrap();
+    let (top, height) = (chapters[0].top, chapters[0].height);
+
+    let full = engine
+        .scroll_slice_with(top, height, 2.0, 0, 0, false, WindowOptions::default())
+        .unwrap()
+        .expect("没人取消");
+    let text = engine
+        .scroll_slice_with(
+            top,
+            height,
+            2.0,
+            0,
+            0,
+            false,
+            WindowOptions {
+                skip_images: true,
+                cancel: None,
+            },
+        )
+        .unwrap()
+        .expect("没人取消");
+
+    // 同一块位置：尺寸一模一样，所以两版可以直接替换，不会错行。
+    assert_eq!((full.width, full.height), (text.width, text.height));
+    // 第一章有插图，所以两版必须不同 —— 否则这个测试什么也没测到。
+    assert_ne!(full.rgba, text.rgba, "demo.epub 第一章应该有插图");
+
+    // 少掉的只能是图：文字版比完整版的墨少，而且不少到没有字。
+    let ink = |bitmap: &ebook_reader::Bitmap| {
+        bitmap
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| **p != [255, 255, 255, 255])
+            .count()
+    };
+    let (full_ink, text_ink) = (ink(&full), ink(&text));
+    assert!(
+        text_ink < full_ink,
+        "文字版应当只少了图：{text_ink} vs {full_ink}"
+    );
+    assert!(text_ink > 0, "文字版不该是白纸");
+}
+
+/// 宿主换了代（读者滑到别处），正在画的那一块立刻不算数。
+#[test]
+fn a_cancelled_window_is_not_drawn() {
+    let Some(mut engine) = open_epub() else {
+        eprintln!("fixtures/demo.epub 不在，跳过");
+        return;
+    };
+    engine.scroll_begin(viewport(), Style::default()).unwrap();
+    let chapters = engine.scroll_chapters().unwrap();
+
+    let generation = AtomicU64::new(0);
+    let cancel = Cancel::new(&generation);
+    generation.fetch_add(1, Ordering::Relaxed);
+
+    let drawn = engine
+        .scroll_slice_with(
+            chapters[0].top,
+            300.0,
+            2.0,
+            0,
+            0,
+            false,
+            WindowOptions {
+                skip_images: false,
+                cancel: Some(cancel),
+            },
+        )
+        .unwrap();
+    assert!(drawn.is_none(), "换代之后不该再画这一块");
+
+    // 没有换代时照常画：取消是「有人要更新的」，不是「画不出来」。
+    let fresh = Cancel::new(&generation);
+    let drawn = engine
+        .scroll_slice_with(
+            chapters[0].top,
+            300.0,
+            2.0,
+            0,
+            0,
+            false,
+            WindowOptions {
+                skip_images: false,
+                cancel: Some(fresh),
+            },
+        )
+        .unwrap();
+    assert!(drawn.is_some());
 }

@@ -18,6 +18,7 @@ pub mod protocol;
 use std::collections::HashMap;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::AtomicU64;
 use std::sync::{LazyLock, Mutex};
 
 use ebook_reader::EdgesF;
@@ -38,6 +39,10 @@ use protocol::{
 /// 一定算：C 是按偏移读的。
 pub const ABI_VERSION: u32 = 4;
 
+/// 一块带子画到一半，宿主换了代（`eb_plain_scroll_cancel`）：没人要它了，
+/// 不落盘。宿主不必当成错误，也不要重试同一块。
+pub const EB_CANCELLED: i32 = -3;
+
 /// 不透明句柄。所有状态都挂在书上：书、返回字符串、封面缓存。
 ///
 /// 字符串是**只增不减**的 arena：同一个字符串只分配一次，指针在 `eb_close`
@@ -46,6 +51,10 @@ pub struct EbEngine {
     pub(crate) inner: Mutex<Engine>,
     pub(crate) strings: Mutex<StringArena>,
     pub(crate) extras: Mutex<plain::Extras>,
+    /// 画面换代：宿主开始画别的一块时加一，正在画的那一块在解下一张图之前
+    /// 退出（见 `eb_plain_scroll_cancel`）。**不取引擎锁**：它的意义正是要能在
+    /// 锁被别人握着的时候把它松开。
+    pub(crate) cancel: AtomicU64,
 }
 
 impl EbEngine {
@@ -54,6 +63,7 @@ impl EbEngine {
             inner: Mutex::new(engine),
             strings: Mutex::new(StringArena::default()),
             extras: Mutex::new(plain::Extras::default()),
+            cancel: AtomicU64::new(0),
         }
     }
 

@@ -47,7 +47,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use ebook_reader::{EdgesF, Style, Viewport};
+use ebook_reader::{Cancel, EdgesF, Style, Viewport, WindowOptions};
 
 use crate::EbEngine;
 
@@ -287,6 +287,26 @@ fn with_engine<T>(
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
     Some(f(&mut guard))
+}
+
+/// 同 [`with_engine`]，但把句柄上的换代计数交给闭包：长任务（画一块带子）
+/// 带走开始时的计数，宿主中途 `eb_plain_scroll_cancel` 一下，它就能在解下一
+/// 张图之前收工，锁不必替一块没人要的带子握到画完。
+fn with_engine_cancellable<T>(
+    engine: *mut EbEngine,
+    f: impl FnOnce(&mut ebook_reader::Engine, Cancel<'_>) -> T,
+) -> Option<T> {
+    if engine.is_null() {
+        return None;
+    }
+    // SAFETY: 同上。
+    let engine = unsafe { &*engine };
+    let cancel = Cancel::new(&engine.cancel);
+    let mut guard = engine
+        .inner
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    Some(f(&mut guard, cancel))
 }
 
 /// 在句柄自己的字符串池里存一个字符串。指针在 `eb_plain_close` 前一直有效。
@@ -1273,15 +1293,66 @@ pub extern "C" fn eb_plain_scroll_band_raw(
     bold: bool,
     path: *const c_char,
 ) -> i32 {
+    eb_plain_scroll_band_raw_ex(engine, y, height, scale, ink, paper, bold, false, path)
+}
+
+/// 替宿主把「画面换代了」说一声：正在画的那一块在解下一张图之前停下，`
+/// `eb_plain_scroll_band_raw_ex` 回 [`EB_CANCELLED`](crate::EB_CANCELLED) 且
+/// 不写文件。不取引擎锁，所以可以在锁被别人握着的时候调。
+///
+/// 宿主每开始画一块就调一次：滑动时新的那一块不必排在旧的那块的一整幅图
+/// 后面 —— 旧的那块已经没人看了。
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn eb_plain_scroll_cancel(engine: *mut EbEngine) {
+    if engine.is_null() {
+        return;
+    }
+    // SAFETY: 同上。
+    let engine = unsafe { &*engine };
+    engine.cancel.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 同 [`eb_plain_scroll_band_raw`]，但可以只画字、或者被取消。
+///
+/// `skip_images != 0`：一块带子只画字形，图片的位置留纸色。画文字是几毫秒，
+/// 所以读者滑到一块新带子的那一刻就能看见字；图在后台解好之后用
+/// `skip_images == 0` 重画同一块，显示出来的是「先字、图随后」，而不是「先
+/// 一张白纸」。返回 0 写成功，-1 句柄/路径错，-2 画不出来，-3 被取消。
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn eb_plain_scroll_band_raw_ex(
+    engine: *mut EbEngine,
+    y: f32,
+    height: f32,
+    scale: f32,
+    ink: u32,
+    paper: u32,
+    bold: bool,
+    skip_images: bool,
+    path: *const c_char,
+) -> i32 {
     guard(|| {
         let Some(path) = c_path(path) else {
             crate::set_last_error("位图路径为空");
             return -1;
         };
-        match with_engine(engine, |engine| {
-            engine.scroll_slice(y, height, scale, ink, paper, bold)
-        }) {
-            Some(Ok(bitmap)) => write_raw(&path, &bitmap),
+        let opts = WindowOptions {
+            skip_images,
+            cancel: None,
+        };
+        let drawn = with_engine_cancellable(engine, |engine, cancel| {
+            let opts = WindowOptions {
+                cancel: Some(cancel),
+                ..opts
+            };
+            engine.scroll_slice_with(y, height, scale, ink, paper, bold, opts)
+        });
+        match drawn {
+            Some(Ok(Some(bitmap))) => write_raw(&path, &bitmap),
+            // 半路被取消了：这块位置已经没人要，不落盘（落了就是屏幕上停
+            // 着一段旧位置）。
+            Some(Ok(None)) => crate::EB_CANCELLED,
             Some(Err(error)) => {
                 crate::set_last_error(format!("{error:?}"));
                 -2

@@ -55,6 +55,10 @@ extern "C" {
  * 只新增函数不算破坏性变更。 */
 #define EB_ABI_VERSION 4
 
+/* `eb_plain_scroll_band_raw_ex` 的回值：画到一半宿主换了代（见
+ * `eb_plain_scroll_cancel`），这块位置已经没人要，未落盘。不当错误处理。 */
+#define EB_BAND_CANCELLED (-3)
+
 /* `eb_struct_size` 的 kind。宿主可用它做二次校验（头文件与库同源）。 */
 #define EB_STRUCT_PAGE_INFO 1
 #define EB_STRUCT_LOC 2
@@ -432,6 +436,19 @@ float eb_plain_scroll_chapter_top(EbEngine *engine, uint32_t spine);
 int32_t eb_plain_scroll_band_raw(EbEngine *engine, float y, float height, float scale,
                                  uint32_t ink, uint32_t paper, bool bold,
                                  const char *path);
+/* 同上，但 skip_images 时只画字形（图片位置留纸色），并且可以被
+ * eb_plain_scroll_cancel 在半路叫停。回 0 成功，-1 句柄/路径错，-2 画不出来，
+ * EB_BAND_CANCELLED 被取消（未落盘）。
+ *
+ * 滚动应当分两次画同一块：先 skip_images = true 上一次屏（只有字，几毫秒），
+ * 再把图解码好、skip_images = false 重画一次。读者看到的是「先字、图随后」，
+ * 而不是「先一张白纸」。 */
+int32_t eb_plain_scroll_band_raw_ex(EbEngine *engine, float y, float height, float scale,
+                                    uint32_t ink, uint32_t paper, bool bold,
+                                    bool skip_images, const char *path);
+/* 画面换代：正在画的那一块在解下一张图之前停下。不取引擎锁。宿主每开始画
+ * 一块就调一次——滑动时新的一块不必排在旧的那块的一整幅图后面。 */
+void eb_plain_scroll_cancel(EbEngine *engine);
 /* 同上，但把 EQP1 字节交给宿主：用 eb_free(ptr, *out_len) 释放。
  * 能读内存的宿主用它，瓦片不必先落盘、自己管文件名与磁盘缓存。 */
 uint8_t *eb_plain_scroll_band_bytes(EbEngine *engine, float y, float height, float scale,

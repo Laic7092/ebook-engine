@@ -169,6 +169,9 @@ eb_plain_close(book);
 也可以走 `_bytes` 直接拿内存；单章滚动用 `eb_plain_layout` 的 `scroll = 1` +
 `eb_plain_content_height` + `eb_plain_page_slice_raw`，跨章连续滚动用
 `eb_plain_scroll_begin` + `eb_plain_scroll_band_raw`（或 `_band_bytes`）。
+滚动的瓦片用 `_band_raw_ex` 分两次画：`skip_images = 1` 先只画字（几毫秒上屏），
+图在后台解好后 `skip_images = 0` 重画同一块；每开始画一块先
+`eb_plain_scroll_cancel`，让已经滑过去的那一块在解下一张图之前收工。
 契约与所有权见 [docs/api.md 第 9 节](docs/api.md)，头文件是
 `crates/ebook-abi/include/ebook_abi.h`，打 tag 时每个 target 一个
 `libebook_abi-<target>.tar.gz`（静态库 + 头文件 + `SHA256SUMS`）。

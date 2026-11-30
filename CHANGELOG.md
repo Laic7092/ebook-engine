@@ -5,6 +5,39 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-04
+
+滚动的一枚瓦片可以分两次画：先只有字，再补图。
+
+一块带子要等整章排版、一张图整幅解码（手机上几十毫秒）才存在，中间没有
+「便宜的第一版」。滑得快的时候，这段时间就是屏幕上的白块 —— 不是缓存没打
+中，是根本没有可以先显示的东西。
+
+两个入口补上这一半机器：
+
+- `skip_images`：同一块位置先只画字形（几毫秒），图片留纸色。图和字的位置
+  一个都不动，所以这版不是「半张」而是同一张的缺图版，可以直接被完整版替换。
+- 取消：宿主每开始画一块就 `eb_plain_scroll_cancel` 一次，正在画的那一块在
+  解下一张图之前退出。滑动时新的一块不必排在旧的那块的一整幅图后面 —— 那张
+  图已经没人看了。
+
+`EB_ABI_VERSION` 仍是 4（只加了函数），IR 仍是 1.5；`skip_images == false`
+且不取消时，输出与 0.8.0 逐字节相同。
+
+### Added
+
+- **`ebook_render::paint_window_with(.., WindowOptions)`** 与
+  **`WindowOptions{skip_images, cancel}`**、**`ebook_render::Cancel`**：
+  窗口绘制可以只画字，或者在换代之后收工。`paint_window` 就是它的默认参数版
+  本，老调用一字不改。
+- **`Engine::scroll_slice_with(..)` / `Engine::bitmap_window_with(..)`**：
+  `Result<Option<Bitmap>>`，`Ok(None)` 表示半路被取消（宿主不该落盘）。
+  老的 `scroll_slice` / `bitmap_window` 保持签名与输出。
+- **`eb_plain_scroll_band_raw_ex(engine, .., skip_images, path)`**：先字后图的
+  落盘入口，被取消时回 `EB_BAND_CANCELLED`（-3）且不写文件。
+- **`eb_plain_scroll_cancel(engine)`**：画面换代，不取引擎锁，可以在锁被画
+  带子的握着的时候调。
+
 ## [0.8.0] - 2026-12-03
 
 把图片解码从「画带子的那一刻」挪到「读者停下来的那一刻」。

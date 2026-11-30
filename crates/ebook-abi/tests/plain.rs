@@ -1071,3 +1071,115 @@ fn a_locator_survives_a_relayout() {
     assert_eq!(none.page, -1);
     assert_eq!(eb_plain_close(id), 0);
 }
+
+/// 滚动的一条带子可以分两次落盘：先只有字（几毫秒），再把图画上。
+///
+/// 这是宿主「先字后图」用的入口，也是滚动的白块消失的地方：读者滑到一块新
+/// 带子的那一刻就有字可看，不必等一张图解完。
+#[test]
+fn a_band_can_be_written_text_first_and_cancelled() {
+    let _guard = serial();
+    let Ok(bytes) = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/demo.epub"
+    )) else {
+        eprintln!("fixtures/demo.epub 不在，跳过");
+        return;
+    };
+    let engine = unsafe { eb_plain_open(bytes.as_ptr(), bytes.len(), c"demo.epub".as_ptr()) };
+    assert!(!engine.is_null());
+    assert_eq!(
+        scroll_begin(engine, 400.0, 700.0, 0.0, 24.0, 0.0, 24.0, 1.0, 1.0, 0.0, 0.0, 0),
+        2
+    );
+    let chapter = eb_plain_scroll_chapter(engine, 0);
+    assert_eq!(chapter.ok, 1);
+
+    // 同一块带子，先只有字，再全是图。
+    let text_path = std::env::temp_dir().join("eb-plain-band-text.eqp");
+    let full_path = std::env::temp_dir().join("eb-plain-band-full.eqp");
+    let _ = std::fs::remove_file(&text_path);
+    let _ = std::fs::remove_file(&full_path);
+    let text_c = CString::new(text_path.to_str().unwrap()).unwrap();
+    let full_c = CString::new(full_path.to_str().unwrap()).unwrap();
+
+    assert_eq!(
+        eb_plain_scroll_band_raw_ex(
+            engine,
+            0.0,
+            chapter.height,
+            2.0,
+            0,
+            0,
+            false,
+            true,
+            text_c.as_ptr()
+        ),
+        0,
+        "文字版落盘失败"
+    );
+    assert_eq!(
+        eb_plain_scroll_band_raw_ex(
+            engine,
+            0.0,
+            chapter.height,
+            2.0,
+            0,
+            0,
+            false,
+            false,
+            full_c.as_ptr()
+        ),
+        0,
+        "完整版落盘失败"
+    );
+
+    let text = std::fs::read(&text_path).unwrap();
+    let full = std::fs::read(&full_path).unwrap();
+    assert_eq!(&text[..4], b"EQP1");
+    assert_eq!(&full[..4], b"EQP1");
+    // 同一块位置、同一个尺寸：两版可以直接替换，不会错行。
+    assert_eq!(text.len(), full.len());
+    assert_eq!(&text[..12], &full[..12]);
+    // 第一章有插图，所以两版的内容必须不同。
+    assert_ne!(text, full, "demo.epub 第一章应该有插图");
+
+    // 取消只是「下一次别再画了」，不是「以后都别画了」：换代之后开始的
+    // 一次绘制照常完成（宿主的每次滑动都会先换代再画）。
+    eb_plain_scroll_cancel(engine);
+    let again = std::env::temp_dir().join("eb-plain-band-again.eqp");
+    let _ = std::fs::remove_file(&again);
+    let again_c = CString::new(again.to_str().unwrap()).unwrap();
+    assert_eq!(
+        eb_plain_scroll_band_raw_ex(
+            engine,
+            0.0,
+            chapter.height,
+            2.0,
+            0,
+            0,
+            false,
+            true,
+            again_c.as_ptr()
+        ),
+        0,
+        "换代之后新的一块应当照常画"
+    );
+
+    // 参数错照旧给错误码，不 panic。
+    assert_eq!(
+        eb_plain_scroll_band_raw_ex(engine, 0.0, 0.0, 1.0, 0, 0, false, true, text_c.as_ptr()),
+        -2
+    );
+    assert_eq!(
+        eb_plain_scroll_band_raw_ex(engine, 0.0, 100.0, 1.0, 0, 0, false, true, std::ptr::null()),
+        -1
+    );
+    // 空句柄上换代不崩。
+    eb_plain_scroll_cancel(std::ptr::null_mut());
+
+    let _ = std::fs::remove_file(&text_path);
+    let _ = std::fs::remove_file(&full_path);
+    let _ = std::fs::remove_file(&again);
+    eb_plain_close(engine);
+}

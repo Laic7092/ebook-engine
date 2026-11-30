@@ -1,4 +1,48 @@
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use ebook_ir::{LayoutResult, Op, PointF, RenderError, Resources, Surface};
+
+/// 一次绘制「还算不算数」：宿主开始画别的一块时把一个计数加一，正在画的那块
+/// 拿着开始时的那个数；两个数不同，就是宿主已经不要它了。
+///
+/// 只在一张图解码之前问一次：解码是这条路上最贵的一步（几十毫秒），在它前面
+/// 退出，锁就不用替一块没人看的带子握到画完。
+#[derive(Clone, Copy)]
+pub struct Cancel<'a> {
+    generation: &'a AtomicU64,
+    mine: u64,
+}
+
+impl<'a> Cancel<'a> {
+    pub fn new(generation: &'a AtomicU64) -> Self {
+        Self {
+            generation,
+            mine: generation.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.generation.load(Ordering::Relaxed) != self.mine
+    }
+}
+
+/// 一次窗口绘制怎么画。默认是老行为：整块、图也画。
+#[derive(Clone, Copy, Default)]
+pub struct WindowOptions<'a> {
+    /// 跳过图片：图片的位置留纸色，一块带子只剩字形，几毫秒就画完。
+    /// 图解好之后用 `skip_images = false` 重画同一块，读者看到的是「先字、
+    /// 图随后」，而不是「先一张白纸」。
+    pub skip_images: bool,
+    /// 宿主已经换代就别再往下画（见 [`Cancel`]）。
+    pub cancel: Option<Cancel<'a>>,
+}
+
+impl WindowOptions<'_> {
+    /// 现在该不该跳过一张图：这一版本来就不画图，或者宿主已经不要了。
+    fn skips_images(&self) -> bool {
+        self.skip_images || self.cancel.is_some_and(|cancel| cancel.is_cancelled())
+    }
+}
 
 pub fn paint(
     ir: &LayoutResult,
@@ -18,6 +62,7 @@ pub fn paint(
         res,
         origin,
         None,
+        WindowOptions::default(),
     );
     // 后端可能在 `glyph_run*` 里只累积覆盖率（同色字形批一次合成），
     // 这一步把它落进像素。返回之后读像素的宿主不必自己收尾。
@@ -46,6 +91,22 @@ pub fn paint_window(
     surface: &mut dyn Surface,
     res: &mut dyn Resources,
 ) -> Result<(), RenderError> {
+    paint_window_with(ir, page, top, surface, res, WindowOptions::default())
+}
+
+/// 同 [`paint_window`]，但可以只画字、或者中途收工。
+///
+/// 画出来的仍然是同一块：`skip_images` 只是把 `Op::Image` 换成什么都不画，
+/// 字形、边框、链接的位置一个都不动，所以同一块位置上先画文字版、后画完整版
+/// 是像素级的替换，不会错行。
+pub fn paint_window_with(
+    ir: &LayoutResult,
+    page: u32,
+    top: f32,
+    surface: &mut dyn Surface,
+    res: &mut dyn Resources,
+    opts: WindowOptions<'_>,
+) -> Result<(), RenderError> {
     let page = ir.page(page).ok_or(RenderError::NoSuchPage(page))?;
     let origin = PointF::new(page.origin.x - page.inset.left, top);
     let scale = surface.scale();
@@ -69,6 +130,7 @@ pub fn paint_window(
         res,
         origin,
         band,
+        opts,
     );
     surface.finish();
     Ok(())
@@ -162,6 +224,7 @@ fn paint_ops(
     res: &mut dyn Resources,
     origin: PointF,
     band: Option<Band>,
+    opts: WindowOptions<'_>,
 ) {
     for op in ops {
         match op {
@@ -201,6 +264,11 @@ fn paint_ops(
                         continue;
                     }
                 }
+                // 一张图要解几十毫秒，是滚动这条路上最贵的一步：先问一句
+                // 还要不要它，不要就一个字都不解。
+                if opts.skips_images() {
+                    continue;
+                }
                 surface.image(*id, rect.shifted(-origin.x, -origin.y), *fit, res)
             }
             Op::Unresolved(u) => {
@@ -223,7 +291,7 @@ fn paint_ops(
                     None => None,
                 };
                 surface.push_clip(rect.shifted(-origin.x, -origin.y));
-                paint_ops(ir, ops, surface, res, origin, inner);
+                paint_ops(ir, ops, surface, res, origin, inner, opts);
                 surface.pop_clip();
             }
             Op::Link { rect, href } => {

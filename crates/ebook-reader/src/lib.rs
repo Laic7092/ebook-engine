@@ -25,3 +25,4 @@ pub use ebook_ir::{
 pub use ebook_layout::SelectionRect;
 pub use ebook_layout::{BlockWindow, Mode};
 pub use ebook_render;
+pub use ebook_render::{Cancel, WindowOptions};
