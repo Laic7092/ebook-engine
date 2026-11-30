@@ -1356,6 +1356,98 @@ impl Engine {
         Ok(out)
     }
 
+    /// 预热一块带子里的图片：解码到缓存，不画。
+    ///
+    /// 画带子时一张全屏图要解几十毫秒，而引擎一次只画一块 —— 读者滑到那张
+    /// 图的那一刻，就是他等一次解码的那一刻。先解好放进缓存，画的时候就只剩
+    /// 一次拷贝，滑动途中不会再为一张图停下来。
+    ///
+    /// 和 `scroll_slice` 一样按绝对 y 找章、只实测碰到的那一章；返回这次**真
+    /// 解了**几张图（已经在缓存里的算 0，所以同一块带子再问一次是 0）。
+    pub fn scroll_prefetch(
+        &mut self,
+        y: f32,
+        height: f32,
+        scale: f32,
+    ) -> Result<usize, EngineError> {
+        if !y.is_finite() || !height.is_finite() || height <= 0.0 {
+            return Err(EngineError::Render(format!(
+                "window {y}+{height} is not a box"
+            )));
+        }
+        self.scroll_check()?;
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let viewport = self
+            .scroll
+            .as_ref()
+            .map(|session| session.viewport)
+            .ok_or(EngineError::NoScroll)?;
+        let style = self
+            .scroll
+            .as_ref()
+            .map(|session| session.style)
+            .ok_or(EngineError::NoScroll)?;
+        let y = ((y.max(0.0) * scale).round() / scale).max(0.0);
+        let count = self.chapter_count();
+        let Some(mut index) = self.scroll_index_at(y)? else {
+            return Ok(0);
+        };
+        let mut warmed = 0;
+        while index < count {
+            self.scroll_measure(index)?;
+            let (top, chapter_height) = {
+                let session = self.scroll.as_ref().ok_or(EngineError::NoScroll)?;
+                (session.index.top(index), session.index.height(index))
+            };
+            if top >= y + height {
+                break;
+            }
+            let segment_start = top.max(y);
+            let segment_end = (top + chapter_height).min(y + height);
+            if segment_end > segment_start {
+                self.focus(index, Mode::Scroll, viewport, style)?;
+                warmed += self.prefetch_window(
+                    0,
+                    segment_start - top,
+                    segment_end - segment_start,
+                    scale,
+                )?;
+            }
+            if top + chapter_height >= y + height {
+                break;
+            }
+            index += 1;
+        }
+        Ok(warmed)
+    }
+
+    /// 当前页一段窗口里的图片，解码进缓存（不画）。
+    fn prefetch_window(
+        &mut self,
+        page: u32,
+        top: f32,
+        height: f32,
+        scale: f32,
+    ) -> Result<usize, EngineError> {
+        let layout = self.last.take().ok_or(EngineError::NoLayout)?;
+        let result = prefetch_bitmap(
+            &layout,
+            &self.backend,
+            &mut self.images,
+            self.limits,
+            page,
+            top,
+            height,
+            scale,
+        );
+        self.last = Some(layout);
+        result
+    }
+
     /// 全书流坐标 → 原文位置（跨章）。`y` 落在章与章之间的空白时按该章末尾算。
     pub fn scroll_hit(&mut self, x: f32, y: f32) -> Result<Option<ScrollLoc>, EngineError> {
         self.scroll_check()?;
@@ -1973,6 +2065,7 @@ fn render_bitmap(
             srcs: Vec::new(),
             cache: images,
             budget: limits.image_cache_bytes,
+            decoded: 0,
         };
         let mut scaled = ScaledSurface::new(&mut surface, scale);
         let painted = match window {
@@ -1991,6 +2084,40 @@ fn render_bitmap(
     })
 }
 
+/// 预热一块带子里的图片：和 `render_bitmap` 用同一份资源视图（同一个缓存键、
+/// 同一份预算），只是没有 surface —— 一个像素都不画。
+#[allow(clippy::too_many_arguments)]
+fn prefetch_bitmap(
+    layout: &LastLayout,
+    backend: &Backend,
+    images: &mut ImageCache,
+    limits: Limits,
+    page: u32,
+    top: f32,
+    height: f32,
+    scale: f32,
+) -> Result<usize, EngineError> {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let mut res = PageResources {
+        font: None,
+        bold: false,
+        book: backend,
+        images: &layout.doc.images,
+        srcs: Vec::new(),
+        cache: images,
+        budget: limits.image_cache_bytes,
+        decoded: 0,
+    };
+    let _touched = ebook_render::prefetch_window(&layout.ir, page, top, height, scale, &mut res)
+        .map_err(|_| EngineError::Render(format!("page {page}")))?;
+    // 真解了几张：缓存里已经有的不算 —— 宿主想知道的是这一问值不值得。
+    Ok(res.decoded)
+}
+
 /// 一页的资源视图：字形来自 `FontBook`，图片来自当前书的归档。
 struct PageResources<'a> {
     font: Option<&'a mut FontBook>,
@@ -2001,6 +2128,9 @@ struct PageResources<'a> {
     srcs: Vec<(ImageId, Option<String>)>,
     cache: &'a mut ImageCache,
     budget: usize,
+    /// How many pictures this view has decoded (a band that is drawn and a band
+    /// that is only warmed share the code; the warm pass reports this).
+    decoded: usize,
 }
 
 impl PageResources<'_> {
@@ -2046,6 +2176,7 @@ impl Resources for PageResources<'_> {
         if let Some(hit) = self.cache.get(&src, tw, th) {
             return Some(hit);
         }
+        self.decoded += 1;
         let decoded = self
             .book
             .asset_owned(&src)

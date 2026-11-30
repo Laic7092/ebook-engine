@@ -1218,6 +1218,21 @@ pub extern "C" fn eb_plain_scroll_chapter(engine: *mut EbEngine, index: u32) -> 
     .unwrap_or(none)
 }
 
+/// 预热一块带子里的图片：解码进缓存，不画。返回解了几张（已经是缓存的算 0），
+/// 出错回 `-1`。宿主在读者停下来的时候，问一遍他下面那一两屏 —— 等他滑到
+/// 那里，画带子就只剩一次拷贝。
+#[no_mangle]
+pub extern "C" fn eb_plain_scroll_prefetch(
+    engine: *mut EbEngine,
+    y: f32,
+    height: f32,
+    scale: f32,
+) -> i32 {
+    with_engine(engine, |engine| engine.scroll_prefetch(y, height, scale))
+        .and_then(Result::ok)
+        .map_or(-1, |warmed| warmed as i32)
+}
+
 /// 全书流坐标总长（滚动容器的 contentSize）。首次调用会量完全书；出错回 `-1`。
 #[no_mangle]
 pub extern "C" fn eb_plain_scroll_total_height(engine: *mut EbEngine) -> f32 {

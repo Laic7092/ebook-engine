@@ -217,6 +217,56 @@ fn hits_and_anchors_are_in_book_flow_coordinates() {
 }
 
 #[test]
+fn prefetching_a_band_decodes_its_pictures_once() {
+    let Some(mut engine) = open_epub() else {
+        eprintln!("fixtures/demo.epub 不在，跳过");
+        return;
+    };
+    // 宿主要给图片缓存留地方（App 里是 64 MiB）：缓存装不下整本书的图，
+    // 预热就只是把解码挪到另一个时刻，不解决问题。
+    engine.set_limits(ebook_reader::Limits {
+        image_cache_bytes: 128 * 1024 * 1024,
+        ..engine.limits()
+    });
+    engine.scroll_begin(viewport(), Style::default()).unwrap();
+    let chapters = engine.scroll_chapters().unwrap();
+
+    // 每章的图先解出来放着 —— 画带子的时候就只剩拷贝。
+    let mut warmed = 0usize;
+    for chapter in &chapters {
+        warmed += engine
+            .scroll_prefetch(chapter.top, chapter.height, 2.0)
+            .unwrap();
+    }
+    assert!(warmed > 0, "demo.epub 里有插图");
+
+    // 再问一次：缓存里已经有了，一张都不用解（否则预热就只是换个地方等）。
+    let twice = chapters
+        .iter()
+        .map(|chapter| {
+            engine
+                .scroll_prefetch(chapter.top, chapter.height, 2.0)
+                .unwrap()
+        })
+        .sum::<usize>();
+    assert_eq!(twice, 0);
+
+    // 预热不动像素：同一块带子照旧画得出来，而且是同一张。
+    let first = engine
+        .scroll_slice(chapters[0].top, 240.0, 2.0, 0, 0, false)
+        .unwrap();
+    let again = engine
+        .scroll_slice(chapters[0].top, 240.0, 2.0, 0, 0, false)
+        .unwrap();
+    assert_eq!(first.rgba, again.rgba);
+    assert_eq!(first.width, 800);
+
+    // 没有画的窗口上预热是 0，不是错误。
+    assert_eq!(engine.scroll_prefetch(-5.0, 100.0, 2.0).unwrap(), 0);
+    assert!(engine.scroll_prefetch(0.0, 0.0, 2.0).is_err());
+}
+
+#[test]
 fn a_text_book_scrolls_too() {
     let mut engine = Engine::open(txt(), "demo.txt").unwrap();
     engine.scroll_begin(viewport(), Style::default()).unwrap();

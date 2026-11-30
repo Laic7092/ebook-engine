@@ -419,6 +419,9 @@ uint32_t eb_plain_scroll_chapter_count(EbEngine *engine);
 /* 一章：起点/高度/成没成。高度按视口高向上取整（至少一屏）。ok == 0 表示
  * 下标越界或这一章排不出来。 */
 EbScrollChapter eb_plain_scroll_chapter(EbEngine *engine, uint32_t index);
+/* 预热一块带子里的图片：解码进缓存、不画。返回解了几张（已在缓存里的算 0），
+ * 出错 -1。宿主在读者停住时问他下面那一两屏，滑到那里就只剩一次拷贝。 */
+int32_t eb_plain_scroll_prefetch(EbEngine *engine, float y, float height, float scale);
 /* 全书流坐标总长（滚动容器的 contentSize）；首次调用量完全书，-1 错。 */
 float eb_plain_scroll_total_height(EbEngine *engine);
 /* 全书流坐标落在哪一章（-1 超出内容或没有会话）。 */

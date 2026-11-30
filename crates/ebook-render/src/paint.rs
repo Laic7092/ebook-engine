@@ -74,6 +74,59 @@ pub fn paint_window(
     Ok(())
 }
 
+/// 预热一块带子里的图片：只解码进缓存，不画。
+///
+/// 画带子时解码一张全屏图要几十毫秒（整幅解码 + 面积平均降采样），而引擎
+/// 一次只画一块。读者滑到那张图的那一刻，就是他等一次解码的那一刻。先按同样
+/// 的窗口把图解出来放进 `res` 的缓存里，真正画的时候只剩一次拷贝。
+///
+/// 走的是和 [`paint_window`] 同一份 op 列表、同一个窗口判断，只有一点不同：
+/// 裁剪块里的图也一起预热（裁剪影响的是像素，不是要解哪张图），这样一次
+/// 预热就够画好几块带子。
+pub fn prefetch_window(
+    ir: &LayoutResult,
+    page: u32,
+    top: f32,
+    height: f32,
+    scale: f32,
+    res: &mut dyn Resources,
+) -> Result<usize, RenderError> {
+    let page = ir.page(page).ok_or(RenderError::NoSuchPage(page))?;
+    if !top.is_finite() || !height.is_finite() || height <= 0.0 {
+        return Ok(0);
+    }
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let band = Band {
+        top,
+        bottom: top + height,
+    };
+    let mut warmed = 0;
+    prefetch_ops(ir.display.op_slice(page.ops), band, scale, res, &mut warmed);
+    Ok(warmed)
+}
+
+fn prefetch_ops(ops: &[Op], band: Band, scale: f32, res: &mut dyn Resources, warmed: &mut usize) {
+    for op in ops {
+        match op {
+            Op::Image { id, rect, .. } => {
+                if band.intersects(rect.y, rect.bottom()) {
+                    // 和 `ScaledSurface` 转发给后端的是同一个尺寸，缓存键才对得上。
+                    let target = ebook_ir::SizeF::new(rect.w * scale, rect.h * scale);
+                    if res.image(*id, target).is_some() {
+                        *warmed += 1;
+                    }
+                }
+            }
+            Op::Clip { ops, .. } => prefetch_ops(ops, band, scale, res, warmed),
+            _ => {}
+        }
+    }
+}
+
 /// 排版流坐标里可见的一段 `[top, bottom)`。`None` 表示整页都要画。
 #[derive(Clone, Copy, Debug)]
 struct Band {
