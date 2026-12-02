@@ -1,5 +1,5 @@
 use core::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
@@ -220,6 +220,29 @@ impl Metrics {
     }
 }
 
+/// 整形计划缓存：`(font, direction, script, language)` → 编译好的 `ShapePlan`。
+///
+/// `ShapePlan` 是**拥有所有权的**（不含借用），所以可以安全地长期保存。
+/// 它的构造要遍历 GSUB/GPOS 的特性表，是每条 run 的固定成本；中文书的
+/// 回退字体切换会把段落切成很多 run，这一项能占到整章排版时间的一半。
+type PlanKey = (
+    u16,
+    harfrust::Direction,
+    Option<harfrust::Script>,
+    Option<harfrust::Language>,
+);
+
+#[derive(Default)]
+struct Plans(RefCell<HashMap<PlanKey, harfrust::ShapePlan>>);
+
+impl fmt::Debug for Plans {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Plans")
+            .field(&self.0.borrow().len())
+            .finish()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct FontBook {
     faces: Vec<Metrics>,
@@ -245,11 +268,34 @@ pub struct FontBook {
     shapes: RefCell<BTreeMap<ShapeKey, (f32, Vec<ShapeGlyph>)>>,
     /// 整形缓存的近似字节数，与 `shapes` 同步维护。
     shape_bytes: Cell<usize>,
+    /// 真正调用 harfrust 的次数与累计入参字节数（缓存命中不计）。
+    /// 只用于诊断与基准：它回答“一个章节到底整形了几次”。
+    shape_calls: Cell<u64>,
+    shape_input_bytes: Cell<u64>,
+    /// 每 `(字体, 方向, 脚本, 语言)` 编译一次整形计划；见 [`Plans`]。
+    plans: Plans,
+    /// 复用的 harfrust 缓冲：一次整形一条 run，`clear` 比新建省分配。
+    shape_buffer: RefCell<harfrust::Buffer>,
 }
 
 impl FontBook {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 自上次 [`Self::reset_shape_counters`] 以来，真正进入 harfrust 的整形次数。
+    pub fn shape_calls(&self) -> u64 {
+        self.shape_calls.get()
+    }
+
+    /// 这些整形调用累计读入的 UTF-8 字节数。
+    pub fn shape_input_bytes(&self) -> u64 {
+        self.shape_input_bytes.get()
+    }
+
+    pub fn reset_shape_counters(&self) {
+        self.shape_calls.set(0);
+        self.shape_input_bytes.set(0);
     }
 
     pub fn add(&mut self, bytes: Vec<u8>) -> Option<FontId> {
@@ -349,6 +395,7 @@ impl FontBook {
     pub fn clear_caches(&self) {
         self.rasters.borrow_mut().clear();
         self.shapes.borrow_mut().clear();
+        self.plans.0.borrow_mut().clear();
         self.raster_bytes.set(0);
         self.shape_bytes.set(0);
     }
@@ -550,6 +597,13 @@ impl FontBook {
         }
         // 先只确认逻辑 id 有效，不解析 `Face`：命中缓存时不应再做一次字体解析。
         let index = self.real_index(id)?;
+        // 相位量化：`dx`/`dy` 原样入键时，每个字形实例都是新条目（实测命中率
+        // 13%）。亚像素位置只影响轮廓平移量，量化到 1/2 px 的几何误差 ≤0.25px，
+        // 肉眼不可见，但同一字形的相位只剩 2 种（y 取整），缓存才装得下。
+        let dx = (dx * 2.0).round() * 0.5;
+        // 垂直相位直接归零：一行字共用一个基线，按行量化后仍是几十个取值，
+        // 每个字形会被复制几十份；整数化后所有行共用一份，肉眼也看不出来。
+        let dy = 0.0f32;
         let key = RasterKey::new(id, gid, px, dx, dy);
         if let Some(cached) = self.rasters.borrow().get(&key) {
             return cached.clone();
@@ -1122,8 +1176,12 @@ impl TextMeasurer for FontBook {
         let Some(hb_font) = metrics.hb_font.as_ref() else {
             return shape_per_char(self, text, font, size, out);
         };
+        self.shape_calls.set(self.shape_calls.get() + 1);
+        self.shape_input_bytes
+            .set(self.shape_input_bytes.get() + text.len() as u64);
         let shaper = harfrust::ShaperFont::new(hb_font);
-        let mut buffer = harfrust::Buffer::new();
+        let mut buffer = self.shape_buffer.borrow_mut();
+        buffer.clear();
         buffer.push_str(text);
         // 语言优先级：宿主注入 > 文本猜。脚本交给 guess，猜不到就是 Zyyy。
         if let Some(lang) = self.lang.as_deref().or_else(|| guess_language(text)) {
@@ -1132,12 +1190,27 @@ impl TextMeasurer for FontBook {
             }
         }
         buffer.guess_segment_properties();
-        let rtl = buffer.direction() == harfrust::Direction::RightToLeft;
-        // 字体损坏等情况下 harfrust 直接报错（HarfBuzz 会退回 dummy shaper），
-        // 这里退回逐字 advance，排版不至于整段失败。
-        if harfrust::shape(&shaper, &mut buffer, harfrust::ShapeOptions::new()).is_err() {
+        let direction = buffer.direction();
+        let script = buffer.script();
+        let language = buffer.language().cloned();
+        let rtl = direction == harfrust::Direction::RightToLeft;
+        // 编译一次整形计划，之后同 (字体, 方向, 脚本, 语言) 的 run 直接复用。
+        // 没有这一层时，每条 run 都要重扫一遍 GSUB/GPOS 特性表。
+        let plan_key = (font.0, direction, script, language.clone());
+        let mut plans = self.plans.0.borrow_mut();
+        let plan = plans.entry(plan_key).or_insert_with(|| {
+            harfrust::ShapePlan::new(hb_font, direction, script, language.as_ref(), &[])
+        });
+        if harfrust::shape(
+            &shaper,
+            &mut buffer,
+            harfrust::ShapeOptions::new().plan(Some(plan)),
+        )
+        .is_err()
+        {
             return shape_per_char(self, text, font, size, out);
         }
+        drop(plans);
         let scale = size / metrics.units_per_em;
         let mut total = 0.0f32;
         let mut glyphs: Vec<ShapeGlyph> = Vec::with_capacity(buffer.len());

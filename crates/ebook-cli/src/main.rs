@@ -22,7 +22,7 @@ fn main() -> ExitCode {
         Some("layout") => layout(&args[1..]),
         _ => {
             eprintln!(
-                "usage: ebook layout <file> [--width N] [--height N] [--margin N] [--page N] [--spine N] [--ir PATH] [--svg PATH] [--ppm PATH] [--stats] [--hit X,Y] [--select P:L:B-P:L:B] [--anchor ID]"
+                "usage: ebook layout <file> [--width N] [--height N] [--margin N] [--page N] [--spine N] [--ir PATH] [--svg PATH] [--ppm PATH] [--stats] [--hit X,Y] [--select P:L:B-P:L:B] [--anchor ID] [--font PATH]..."
             );
             ExitCode::from(2)
         }
@@ -53,6 +53,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut hit_at: Option<(f32, f32)> = None;
     let mut select_at: Option<String> = None;
     let mut anchor_at: Option<String> = None;
+    let mut extra_fonts: Vec<String> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -98,6 +99,10 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             "--ppm" => {
                 ppm_out = Some(need(args, i + 1, arg)?.to_string());
+                i += 1;
+            }
+            "--font" => {
+                extra_fonts.push(need(args, i + 1, arg)?.to_string());
                 i += 1;
             }
             "--stats" => want_stats = true,
@@ -153,6 +158,13 @@ fn run(args: &[String]) -> Result<(), String> {
 
     // 内嵌字体是排版入参：family/weight/style 原样搬进 FontBook。
     let mut fonts = load_fonts(&opened.book);
+    // 外部字体：没有内嵌字体的书（或要强制统一度量时）也能排。
+    for path in &extra_fonts {
+        let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        if let Err(error) = fonts.try_add(bytes) {
+            eprintln!("font {path}: {error}");
+        }
+    }
     if !fonts.is_empty() {
         fonts.set_language(doc.meta.lang.as_deref());
     }
@@ -223,6 +235,11 @@ fn run(args: &[String]) -> Result<(), String> {
             s.text_bytes,
             s.layout_bytes,
             ir.truncated
+        );
+        println!(
+            "shape_calls={} shape_input_bytes={}",
+            fonts.shape_calls(),
+            fonts.shape_input_bytes()
         );
     }
 

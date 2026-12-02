@@ -72,13 +72,15 @@ pub(crate) fn shape_run(
     glyphs: &mut Vec<ShapeGlyph>,
     clusters: &mut Vec<Cluster>,
     char_cluster: &mut Vec<u32>,
+    starts: &mut Vec<u32>,
 ) -> f32 {
+    // 直接让 measurer 追加到 `glyphs`：少一次临时 Vec 与一次全量拷贝。
     let scrap_start = glyphs.len();
-    let mut scrap: Vec<ShapeGlyph> = Vec::new();
-    let total = measurer.shape(text, font, size, &mut scrap);
+    let total = measurer.shape(text, font, size, glyphs);
+    let scrap_len = glyphs.len() - scrap_start;
 
-    // 字符起点表：簇的 `ch` 只能落在字符边界上。
-    let mut starts: Vec<u32> = Vec::with_capacity(text.chars().count());
+    // 字符起点表：簇的 `ch` 只能落在字符边界上。缓冲由调用方复用。
+    starts.clear();
     for (offset, _) in text.char_indices() {
         starts.push(offset as u32);
     }
@@ -89,20 +91,18 @@ pub(crate) fn shape_run(
         }
     };
 
-    glyphs.extend_from_slice(&scrap);
-
     // 按 `ch` 切簇。RTL run 由后端在返回前翻回逻辑顺序，所以这里可以假设单调。
     let mut first_char = 0usize;
     let mut index = 0usize;
-    while index < scrap.len() {
-        let byte = scrap[index].ch;
+    while index < scrap_len {
+        let byte = glyphs[scrap_start + index].ch;
         let head = char_of(byte);
         let mut end = index + 1;
-        while end < scrap.len() && scrap[end].ch == byte {
+        while end < scrap_len && glyphs[scrap_start + end].ch == byte {
             end += 1;
         }
-        let next_head = if end < scrap.len() {
-            char_of(scrap[end].ch)
+        let next_head = if end < scrap_len {
+            char_of(glyphs[scrap_start + end].ch)
         } else {
             starts.len()
         };

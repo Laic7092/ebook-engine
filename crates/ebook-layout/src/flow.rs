@@ -235,6 +235,8 @@ const TAB_SIZE: usize = 8;
 struct Shaped {
     glyphs: Vec<ShapeGlyph>,
     clusters: Vec<Cluster>,
+    /// `shape_run` 的字符起点表，跨 run 复用，避免每条 run 再分配一次。
+    starts: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1183,6 +1185,12 @@ impl<'a> FlowCtx<'a> {
     /// 分组键是 `(piece, font, covers)`：同一段文本里字体切换、缺字都会切开 run，
     /// 后面的断行与绘制都直接复用这里的簇宽，保证量到的和画出来的是一份数据。
     fn shape_chars(&self, pieces: &[Piece], chars: &mut [Ch], shaped: &mut Shaped) {
+        // 每条 run 都要拼一次文本、记两张大表；这些缓冲按 run 复用，
+        // 不在热路径上反复分配。
+        let mut text = String::new();
+        let mut abs: Vec<u32> = Vec::new();
+        let mut map: Vec<u32> = Vec::new();
+        let mut spacing: Vec<f32> = Vec::new();
         let mut i = 0usize;
         while i < chars.len() {
             if chars[i].c == '\n' {
@@ -1231,15 +1239,15 @@ impl<'a> FlowCtx<'a> {
                 j += 1;
             }
 
-            let mut text = String::new();
-            let mut abs: Vec<u32> = Vec::with_capacity(j - i);
+            text.clear();
+            abs.clear();
             for ch in &chars[i..j] {
                 text.push(ch.c);
                 abs.push(pieces[ch.piece as usize].span.start + ch.off);
             }
 
             let base = shaped.clusters.len() as u32;
-            let mut map: Vec<u32> = Vec::with_capacity(j - i);
+            map.clear();
             if covered {
                 crate::shape::shape_run(
                     self.env.measurer,
@@ -1250,10 +1258,12 @@ impl<'a> FlowCtx<'a> {
                     &mut shaped.glyphs,
                     &mut shaped.clusters,
                     &mut map,
+                    &mut shaped.starts,
                 );
                 // 字距按字符累加到所属簇；簇宽以"整形 + 字距"为准。
                 let cluster_count = shaped.clusters.len() - base as usize;
-                let mut spacing: Vec<f32> = alloc::vec![0.0; cluster_count];
+                spacing.clear();
+                spacing.resize(cluster_count, 0.0);
                 for (k, ch) in chars[i..j].iter().enumerate() {
                     let extra = style.text.letter_spacing
                         + if ch.c == ' ' {

@@ -275,7 +275,7 @@ fn centroid(bitmap: &ebook_ir::GlyphBitmap, vertical: bool) -> f64 {
 }
 
 #[test]
-fn subpixel_offset_shifts_centroid_by_the_same_fraction() {
+fn subpixel_phases_quantize_to_half_pixel_steps() {
     let mut book = book();
     let id = FontId(0);
     let gid = book.glyph_id('A', id);
@@ -288,23 +288,31 @@ fn subpixel_offset_shifts_centroid_by_the_same_fraction() {
     let dx = centroid(&half, false) - centroid(&base, false);
     assert!((dx - 0.5).abs() < 0.02, "dx centroid moved {dx}");
 
-    // 位图边界会随相位翻转，但覆盖率的重心必须连续。
-    for phase in [0.1f32, 0.25, 0.5, 0.75, 0.9] {
+    // 相位量化到 1/2 像素（缓存才装得下，见 `rasterize_at`）：重心跟着量化后
+    // 的相位走，几何误差不超过 0.25 像素。
+    for (phase, want) in [
+        (0.1f32, 0.0),
+        (0.25, 0.5),
+        (0.5, 0.5),
+        (0.75, 1.0),
+        (0.9, 1.0),
+    ] {
         let shifted = book
             .glyph_alpha_at(id, gid, 48.0, phase, 0.0)
             .expect("bitmap");
         let delta = centroid(&shifted, false) - centroid(&base, false);
         assert!(
-            (delta - phase as f64).abs() < 0.02,
-            "phase {phase} moved {delta}"
+            (delta - want).abs() < 0.02,
+            "phase {phase} moved {delta}, want {want}"
         );
     }
 
+    // 垂直相位归零：基线不做亚像素区分，重心不移动。
     let down = book
         .glyph_alpha_at(id, gid, 48.0, 0.0, 0.5)
         .expect("bitmap");
     let dy = centroid(&down, true) - centroid(&base, true);
-    assert!((dy - 0.5).abs() < 0.02, "dy centroid moved {dy}");
+    assert!(dy.abs() < 0.02, "dy centroid moved {dy}");
 }
 
 #[test]

@@ -164,6 +164,9 @@ pub struct RgbaSurface {
     /// 裁剪栈，每一项已经是整条栈的交集，只存像素中心的整数范围。
     clips: Vec<Clip>,
     tone: Option<Tone>,
+    /// 这张表面的像素是否全部不透明。新建时是白纸（是）；只有 `clear`
+    /// 铺了半透明底色才会变成否。字形混合快路径靠它省掉每像素的 `dst.a` 判断。
+    opaque: bool,
     /// 覆盖字形的颜色：正文墨色由调用方定（夜纸上的浅色字），排版时的颜色
     /// （书里的黑色）只是默认。`None` 时用 `GlyphRun` 自己的颜色。
     ink: Option<Rgba8>,
@@ -244,6 +247,7 @@ impl RgbaSurface {
             pixels: vec![Rgba8::WHITE; len],
             clips: Vec::new(),
             tone: None,
+            opaque: true,
             ink: None,
             ink_base: None,
             // 只有打开字形批处理时才分配；默认逐字形混合用不到这张 1 字节/像素
@@ -305,6 +309,7 @@ impl RgbaSurface {
         // 底色必须在所有已累积的字形之下。
         self.flush_mask();
         self.pixels.fill(color);
+        self.opaque = color.a == 255;
     }
 
     /// 设置墨色/伽马修正。`None`（默认）保持既有 sRGB 混合行为。
@@ -546,6 +551,9 @@ impl RgbaSurface {
         by0: i64,
         by1: i64,
     ) {
+        if self.tone.is_none() && self.opaque {
+            return self.blend_glyph_opaque(color, bitmap, gx, gy, bx0, bx1, by0, by1);
+        }
         let w = bitmap.w as usize;
         let tone = self.tone;
         let width = self.width as usize;
@@ -573,9 +581,74 @@ impl RgbaSurface {
                     self.pixels[index] = Rgba8::new(color.r, color.g, color.b, 255);
                 } else {
                     let dst = self.pixels[index];
-                    let out = self.blend(dst, Rgba8::new(color.r, color.g, color.b, alpha));
-                    self.pixels[index] = out;
+                    // 白纸 + 无色调是正文的常态：直接展开 `blend` 的
+                    // 不透明目标分支，省掉每像素一次函数调用与色调判断。
+                    if dst.a == 255 && tone.is_none() {
+                        let inv = 255 - alpha;
+                        let (a, inv) = (alpha as u32, inv as u32);
+                        self.pixels[index] = Rgba8::new(
+                            div255(color.r as u32 * a + dst.r as u32 * inv) as u8,
+                            div255(color.g as u32 * a + dst.g as u32 * inv) as u8,
+                            div255(color.b as u32 * a + dst.b as u32 * inv) as u8,
+                            255,
+                        );
+                    } else {
+                        let out = self.blend(dst, Rgba8::new(color.r, color.g, color.b, alpha));
+                        self.pixels[index] = out;
+                    }
                 }
+            }
+        }
+    }
+
+    /// 白纸 + 无色调的快路径：目标像素一定不透明，于是不判 `dst.a`、不查
+    /// `tone`，掩码与像素都按切片迭代（边界检查在循环外），每像素只剩一次
+    /// 查表、一次乘加。
+    #[allow(clippy::too_many_arguments)]
+    fn blend_glyph_opaque(
+        &mut self,
+        color: Rgba8,
+        bitmap: &GlyphBitmap,
+        gx: i64,
+        gy: i64,
+        bx0: i64,
+        bx1: i64,
+        by0: i64,
+        by1: i64,
+    ) {
+        if color.a == 0 || bx1 <= bx0 || by1 <= by0 {
+            return;
+        }
+        // `color.a` 整条 run 不变：先把 256 种覆盖率对应的 alpha 算好。
+        let mut lut = [0u8; 256];
+        for (coverage, slot) in lut.iter_mut().enumerate() {
+            *slot = mul_alpha(color.a, coverage as u8);
+        }
+        let w = bitmap.w as usize;
+        let width = self.width as usize;
+        let len = (bx1 - bx0) as usize;
+        let (cr, cg, cb) = (color.r as u32, color.g as u32, color.b as u32);
+        for by in by0..by1 {
+            let src_start = by as usize * w + bx0 as usize;
+            let src = &bitmap.alpha[src_start..src_start + len];
+            let dst_start = (gy + by) as usize * width + (gx + bx0) as usize;
+            let dst = &mut self.pixels[dst_start..dst_start + len];
+            for (coverage, out) in src.iter().zip(dst.iter_mut()) {
+                let alpha = lut[*coverage as usize] as u32;
+                if alpha == 0 {
+                    continue;
+                }
+                if alpha == 255 {
+                    *out = Rgba8::new(color.r, color.g, color.b, 255);
+                    continue;
+                }
+                let inv = 255 - alpha;
+                *out = Rgba8::new(
+                    div255(cr * alpha + out.r as u32 * inv) as u8,
+                    div255(cg * alpha + out.g as u32 * inv) as u8,
+                    div255(cb * alpha + out.b as u32 * inv) as u8,
+                    255,
+                );
             }
         }
     }

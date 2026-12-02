@@ -20,6 +20,17 @@
 - **Wasm**：新增 `eb_flow_begin/chapter/total_estimate/progress/tile/hit/
   normalize/advance/pos_at_offset/line/anchor/prefetch`。
 
+### Performance
+
+- **字形光栅缓存的相位量化**：`dx` 量化到 1/2 像素、`dy` 归零。此前每个字形
+  按浮点相位入缓存，几乎每行都换一份，命中率只有 13%–16%；量化后整章共用一份，
+  几何误差 ≤0.25px，垂直方向不可见。
+- **白纸上的字形混合快路径**：目标不透明且无 `tone` 时，掩码与像素走切片迭代
+  （边界检查移到循环外），alpha 先算 256 项查表，`tone`/`dst.a` 的判断移出循环。
+- **整本实测（dpr3，每帧 16px 瓦片）**：只画字 p50 0.067–0.083ms、p99 0.17–0.22ms；
+  连图 p95 0.14–1.53ms。400px 一块的 p50 从 3.43ms 降到 2.36ms。
+  剩余尖峰是章边界排版（15–23ms/章）与图首次解码（18–108ms/张），不在绘制路径上。
+
 ### Changed (breaking)
 
 - **位置**：`FlowPos { spine, y }`，`y` 是章内坐标。渲染、命中、行/锚点、

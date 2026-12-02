@@ -67,7 +67,8 @@ fn raster_key_separates_size_and_phase() {
         .rasterize_at(id, gid, 12.0, 0.0, 0.5)
         .expect("dy bitmap");
     assert_ne!(at_12, shifted_x, "dx 必须进键");
-    assert_ne!(at_12, shifted_y, "dy 必须进键");
+    // 垂直相位不进键：基线不做亚像素区分，dy 一律归零（见 `rasterize_at`）。
+    assert_eq!(at_12, shifted_y, "dy 不参与键");
     assert_eq!(
         shifted_x,
         book.rasterize_at(id, gid, 12.0, 0.5, 0.0)
