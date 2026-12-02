@@ -142,6 +142,10 @@ export function createReader(options) {
   let flowPercent = 0;
   let flowChapterHeight = 0;
   let flowToken = 0;
+  let flowTiles = new Map();
+  let flowTilePending = new Set();
+  let flowPrefetchPending = new Set();
+  let flowPrefetchDone = new Set();
   let chapter = 0;
   let page = 0;
   let tocItems = [];
@@ -919,6 +923,13 @@ export function createReader(options) {
 
   // ---- 连续流 -------------------------------------------------------------
 
+  // 宿主只负责“什么时候要下一块”；每块的高度由视口决定，引擎负责块内
+  // 的测章、跨章拼接、图片解码和取消。滚动时只要相邻两块都在，就只
+  // drawImage，不进入引擎。
+  const FLOW_TILE_KEEP = 8;
+  const FLOW_TILE_FRACTION = 0.5;
+  const FLOW_TILE_PIXELS = 12_000_000;
+
   function flowKey(dims) {
     return [
       dims.width,
@@ -932,6 +943,40 @@ export function createReader(options) {
       settings.letterSpacing,
       ALIGN_CODES[settings.align] ?? 0,
     ].join("|");
+  }
+
+  function flowTileKey(spine, y, dpr, dims) {
+    return `${spine}:${Math.round(y * 1000)}:${dpr}:${flowKey(dims)}`;
+  }
+
+  function flowTileHeight(dims, dpr) {
+    const wanted = Math.max(1, Math.floor(dims.height * FLOW_TILE_FRACTION));
+    const pixels = Math.max(
+      1,
+      Math.round(dims.width * dpr) * Math.round(wanted * dpr),
+    );
+    if (pixels <= FLOW_TILE_PIXELS) {
+      return wanted;
+    }
+    // 极端 DPR/窗口下继续变矮；相邻块仍然按整数倍排布。
+    return Math.max(1, Math.floor((wanted * FLOW_TILE_PIXELS) / pixels));
+  }
+
+  function flowTileRange(dims, dpr) {
+    const height = flowTileHeight(dims, dpr);
+    const viewport = Math.max(1, dims.height);
+    const first = Math.floor(flowPos.y / height + 1e-6);
+    const last = Math.floor((flowPos.y + viewport - 1e-4) / height);
+    return { height, first, last };
+  }
+
+  function invalidateFlowTile() {
+    flowToken += 1;
+    flowTiles.clear();
+    flowTilePending.clear();
+    flowPrefetchPending.clear();
+    flowPrefetchDone.clear();
+    flowChapterHeight = 0;
   }
 
   async function ensureFlow(dims) {
@@ -955,8 +1000,255 @@ export function createReader(options) {
       throw new Error("连续流初始化失败");
     }
     const total = await engine.flowTotalEstimate().catch(() => 0);
+    invalidateFlowTile();
     flowDims = dims;
     flow = { key, count, total };
+  }
+
+  function sizeFlowCanvas(dims, dpr) {
+    const pixelW = Math.round(dims.width * dpr);
+    const pixelH = Math.round(dims.height * dpr);
+    if (canvas.width !== pixelW || canvas.height !== pixelH) {
+      canvas.width = pixelW;
+      canvas.height = pixelH;
+    }
+    canvas.style.width = `${dims.width}px`;
+    canvas.style.height = `${dims.height}px`;
+  }
+
+  function flowTileAt(spine, y, dims, dpr) {
+    return flowTiles.get(flowTileKey(spine, y, dpr, dims)) || null;
+  }
+
+  function flowTileCovers(dims, dpr) {
+    const range = flowTileRange(dims, dpr);
+    if (range.last < range.first) {
+      return false;
+    }
+    for (let index = range.first; index <= range.last; index += 1) {
+      if (!flowTileAt(flowPos.spine, index * range.height, dims, dpr)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function drawFlowTiles(dims, dpr) {
+    const range = flowTileRange(dims, dpr);
+    const width = Math.round(dims.width * dpr);
+    let drew = false;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    for (let index = range.first; index <= range.last; index += 1) {
+      const tile = flowTileAt(flowPos.spine, index * range.height, dims, dpr);
+      if (!tile) {
+        continue;
+      }
+      const top = Math.round((index * range.height - flowPos.y) * dpr);
+      // 源和目标同尺寸；不缩放，字形像素相位不会因为块边界改变。
+      ctx.drawImage(
+        tile.canvas,
+        0,
+        0,
+        tile.canvas.width,
+        tile.canvas.height,
+        0,
+        top,
+        width,
+        tile.canvas.height,
+      );
+      drew = true;
+    }
+    return drew && flowTileCovers(dims, dpr);
+  }
+
+  function updateFlowReadout(dims, dpr) {
+    const range = flowTileRange(dims, dpr);
+    const tile = flowTileAt(flowPos.spine, range.first * range.height, dims, dpr);
+    if (tile && flow && flow.total > 0) {
+      flowPercent = clamp(
+        tile.progress + (flowPos.y - tile.y) / flow.total,
+        0,
+        1,
+      );
+    }
+    const last = book ? book.spine.length - 1 : 0;
+    if (labelEl) {
+      labelEl.textContent = `第 ${chapter + 1} 章 · 连续流`;
+    }
+    if (titleEl && book && book.title) {
+      document.title = `${book.title} · ${Math.round(flowPercent * 100)}%`;
+    }
+    if (progressEl) {
+      progressEl.textContent = `${(flowPercent * 100).toFixed(1)}%`;
+    }
+    if (seekEl) {
+      seekEl.value = String(Math.round(flowPercent * 1000));
+    }
+    prevEl.disabled = flowPos.spine === 0 && flowPos.y <= 0.5;
+    nextEl.disabled =
+      flowPos.spine === last &&
+      flowChapterHeight > 0 &&
+      flowPos.y >= flowChapterHeight - 0.5;
+  }
+
+  async function requestFlowTile(spine, y, height, dims, dpr) {
+    if (!flow || !book) {
+      return;
+    }
+    const key = flowTileKey(spine, y, dpr, dims);
+    if (flowTiles.has(key) || flowTilePending.has(key)) {
+      return;
+    }
+    const token = flowToken;
+    flowTilePending.add(key);
+    try {
+      const image = await engine.flowTile(
+        spine,
+        y,
+        height,
+        dpr,
+        0,
+        0,
+        Boolean(settings.bold),
+      ).catch(() => null);
+      if (!image || token !== flowToken) {
+        return;
+      }
+      const snap = document.createElement("canvas");
+      snap.width = image.width;
+      snap.height = image.height;
+      const snapCtx = snap.getContext("2d");
+      if (!snapCtx || typeof snapCtx.putImageData !== "function") {
+        return;
+      }
+      snapCtx.putImageData(image, 0, 0);
+      const info = await engine.flowChapter(spine).catch(() => null);
+      const progress = await engine.flowProgress(spine, y).catch(() => 0);
+      if (token !== flowToken) {
+        return;
+      }
+      if (spine === flowPos.spine) {
+        flowChapterHeight = info ? Number(info.height) || 0 : flowChapterHeight;
+      }
+      flowTiles.set(key, {
+        spine,
+        y,
+        height,
+        dpr,
+        canvas: snap,
+        progress: clamp(Number(progress) || 0, 0, 1),
+      });
+      if (flowTiles.size > FLOW_TILE_KEEP) {
+        for (const stale of flowTiles.keys()) {
+          if (flowTiles.size <= FLOW_TILE_KEEP) {
+            break;
+          }
+          if (stale !== key && !stale.startsWith(`${flowPos.spine}:`)) {
+            flowTiles.delete(stale);
+          }
+        }
+      }
+      drawFlowTiles(dims, dpr);
+      updateFlowReadout(dims, dpr);
+      ensureFlowTiles(dims, dpr);
+    } finally {
+      flowTilePending.delete(key);
+    }
+  }
+
+  function requestFlowPrefetch(spine, y, height, dims, dpr) {
+    if (!flow || !book) {
+      return;
+    }
+    const key = flowTileKey(spine, y, dpr, dims);
+    if (flowPrefetchDone.has(key) || flowPrefetchPending.has(key)) {
+      return;
+    }
+    const token = flowToken;
+    flowPrefetchPending.add(key);
+    engine
+      .flowPrefetch(spine, y, height, dpr)
+      .then(() => {
+        if (token === flowToken) {
+          flowPrefetchDone.add(key);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        flowPrefetchPending.delete(key);
+      });
+  }
+
+  // 下一章的首屏也提前量出来：章节首次排版往往比画一屏贵一个数量级。
+  function prefetchNextChapter(dims, dpr) {
+    if (!flow || !book || flowChapterHeight <= 0) {
+      return;
+    }
+    const next = flowPos.spine + 1;
+    if (next >= book.spine.length) {
+      return;
+    }
+    if (flowPos.y + dims.height * 2 < flowChapterHeight) {
+      return;
+    }
+    requestFlowPrefetch(next, 0, dims.height, dims, dpr);
+  }
+
+  // 需要当前块和下一块；离块尾足够近时再要第三块，避免在边界上等。
+  function ensureFlowTiles(dims, dpr) {
+    if (!flow || !book) {
+      return;
+    }
+    const range = flowTileRange(dims, dpr);
+    for (let index = range.first; index <= range.last; index += 1) {
+      const y = index * range.height;
+      if (!flowTileAt(flowPos.spine, y, dims, dpr)) {
+        requestFlowTile(flowPos.spine, y, range.height, dims, dpr).catch(() => {});
+      }
+    }
+    // 往后多备两块：视线到边界时，下一块已经在队列里或已经画好。
+    for (let index = range.last + 1; index <= range.last + 2; index += 1) {
+      const y = index * range.height;
+      if (!flowTileAt(flowPos.spine, y, dims, dpr)) {
+        requestFlowPrefetch(flowPos.spine, y, range.height, dims, dpr);
+        requestFlowTile(flowPos.spine, y, range.height, dims, dpr).catch(
+          () => {},
+        );
+      }
+    }
+    prefetchNextChapter(dims, dpr);
+  }
+
+  async function renderFlow() {
+    if (!flow || !book) {
+      return;
+    }
+    const dims = layoutDims();
+    const dpr = pageDpr();
+    sizeFlowCanvas(dims, dpr);
+    if (renderDpr !== dpr) {
+      invalidateFlowTile();
+    }
+    renderDpr = dpr;
+    drawFlowTiles(dims, dpr);
+    updateFlowReadout(dims, dpr);
+    ensureFlowTiles(dims, dpr);
+  }
+
+  function drawFlowNow() {
+    if (!flow || !book) {
+      return;
+    }
+    const dims = layoutDims();
+    const dpr = pageDpr();
+    sizeFlowCanvas(dims, dpr);
+    if (renderDpr !== dpr) {
+      invalidateFlowTile();
+    }
+    renderDpr = dpr;
+    drawFlowTiles(dims, dpr);
+    updateFlowReadout(dims, dpr);
+    ensureFlowTiles(dims, dpr);
   }
 
   async function layoutFlowChapter(index, target) {
@@ -1003,8 +1295,12 @@ export function createReader(options) {
     if (!pos || pos.spine === 0xffffffff) {
       pos = { spine: chapter, y: 0 };
     }
+    const movedChapter = flowPos.spine !== pos.spine;
     flowPos = { spine: pos.spine, y: pos.y };
     chapter = flowPos.spine;
+    if (movedChapter) {
+      invalidateFlowTile();
+    }
     highlightToc();
     await renderFlow();
     saveProgressSoon();
@@ -1049,82 +1345,20 @@ export function createReader(options) {
       if (!pos || pos.spine === 0xffffffff) {
         return;
       }
+      const movedChapter = flowPos.spine !== pos.spine;
       flowPos = { spine: pos.spine, y: pos.y };
       chapter = flowPos.spine;
+      if (movedChapter) {
+        flowChapterHeight = 0;
+      }
       highlightToc();
-      await renderFlow();
+      drawFlowNow();
       saveProgressSoon();
     } catch (error) {
       setStatus(String(error.message || error));
     } finally {
       turning = false;
     }
-  }
-
-  async function renderFlow() {
-    if (!flow || !book) {
-      return;
-    }
-    const dims = layoutDims();
-    const dpr = pageDpr();
-    const pixelW = Math.round(dims.width * dpr);
-    const pixelH = Math.round(dims.height * dpr);
-    if (canvas.width !== pixelW || canvas.height !== pixelH) {
-      canvas.width = pixelW;
-      canvas.height = pixelH;
-    }
-    canvas.style.width = `${dims.width}px`;
-    canvas.style.height = `${dims.height}px`;
-    if (renderDpr !== dpr) {
-      clearPageCache();
-    }
-    renderDpr = dpr;
-    const token = ++renderToken;
-    flowToken += 1;
-    const info = await engine.flowChapter(flowPos.spine).catch(() => null);
-    const image = await engine.flowTile(
-      flowPos.spine,
-      flowPos.y,
-      dims.height,
-      dpr,
-      0,
-      0,
-      Boolean(settings.bold),
-    ).catch(() => null);
-    if (token !== renderToken || !flow) {
-      return;
-    }
-    if (image) {
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.putImageData(image, 0, 0);
-    }
-    flowChapterHeight = info ? Number(info.height) || 0 : 0;
-    const percent = await engine.flowProgress(flowPos.spine, flowPos.y).catch(() => 0);
-    if (token !== renderToken) {
-      return;
-    }
-    flowPercent = clamp(Number(percent) || 0, 0, 1);
-    flow.total = await engine.flowTotalEstimate().catch(() => flow.total);
-    selection.clear();
-    if (labelEl) {
-      labelEl.textContent = `第 ${chapter + 1} 章 · 连续流`;
-    }
-    if (titleEl && book.title) {
-      document.title = `${book.title} · ${Math.round(flowPercent * 100)}%`;
-    }
-    if (progressEl) {
-      progressEl.textContent = `${(flowPercent * 100).toFixed(1)}%`;
-    }
-    if (seekEl) {
-      seekEl.value = String(Math.round(flowPercent * 1000));
-    }
-    const last = book.spine.length - 1;
-    prevEl.disabled = flowPos.spine === 0 && flowPos.y <= 0.5;
-    nextEl.disabled =
-      flowPos.spine === last &&
-      flowChapterHeight > 0 &&
-      flowPos.y >= flowChapterHeight - 0.5;
-    engine.flowPrefetch(flowPos.spine, flowPos.y, dims.height, dpr).catch(() => {});
   }
 
   // 引擎只送页盒子/行区间/进度，整份 IR 不再过线程。
@@ -2336,6 +2570,11 @@ export function createReader(options) {
       flowPos = { spine: 0, y: 0 };
       flowPercent = 0;
       flowChapterHeight = 0;
+      flowToken += 1;
+      flowTiles = new Map();
+      flowTilePending = new Set();
+      flowPrefetchPending = new Set();
+      flowPrefetchDone = new Set();
       layoutDimsUsed = null;
       searchToken += 1;
       if (searchTimer) {
@@ -2427,6 +2666,11 @@ export function createReader(options) {
     flowDims = null;
     flowPos = { spine: 0, y: 0 };
     flowPercent = 0;
+    flowToken += 1;
+    flowTiles = new Map();
+    flowTilePending = new Set();
+    flowPrefetchPending = new Set();
+    flowPrefetchDone = new Set();
     searchToken += 1;
     if (searchTimer) {
       clearTimeout(searchTimer);

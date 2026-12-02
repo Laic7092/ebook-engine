@@ -267,17 +267,32 @@ check(
   "scroll mode paints a full viewport",
   Boolean(flowPaint) &&
     text("page-label").includes("连续流") &&
-    flowPaint.height === Math.round(globalThis.window.innerHeight * 2),
+    flowPaint.height >=
+      Math.round(
+        globalThis.window.innerHeight *
+          0.5 *
+          (globalThis.window.devicePixelRatio || 1),
+      ),
   flowPaint ? `${flowPaint.width}x${flowPaint.height}` : "no paint",
 );
 const beforeWheel = paints.length;
-pageCanvas.dispatchEvent({ type: "wheel", deltaY: 420, preventDefault() {} });
+pageCanvas.dispatchEvent({ type: "wheel", deltaY: 900, preventDefault() {} });
 await settle();
 await settle();
 check(
   "wheel advances the continuous flow",
   paints.length > beforeWheel,
   `${beforeWheel} -> ${paints.length}`,
+);
+await settle();
+const afterWheel = paints.length;
+pageCanvas.dispatchEvent({ type: "wheel", deltaY: 120, preventDefault() {} });
+await settle();
+await settle();
+check(
+  "scrolling inside cached tiles does not repaint",
+  paints.length === afterWheel,
+  `${afterWheel} -> ${paints.length}`,
 );
 readingMode.value = "paged";
 readingMode.dispatchEvent({ type: "change" });
