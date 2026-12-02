@@ -14,9 +14,7 @@
 
 接口契约见 [docs/api.md](docs/api.md)，设计论证与不变量见
 [docs/design.md](docs/design.md)，限额与默认值见 [docs/limits.md](docs/limits.md)，
-中文文本政策见 [docs/text-rules.md](docs/text-rules.md)，已知缺口与兼容性审计见
-[docs/gaps.md](docs/gaps.md)，性能审计与优化路线见
-[docs/performance.md](docs/performance.md)。
+中文文本政策见 [docs/text-rules.md](docs/text-rules.md)。
 
 ```
 format  ──>  StyledDoc  ──>  layout  ──>  LayoutResult  ──>  render
@@ -111,7 +109,7 @@ op 坐标是**排版流坐标**，不是页面内坐标。`Page.origin` 表示�
 
 ## 现状与限制
 
-完整的缺口清单、证据与建议修复顺序见 [docs/gaps.md](docs/gaps.md)。这里只列当前最影响使用的几条：
+这里只列当前最影响使用的几条：
 
 - 只做横排；`WritingMode` 字段保留。
 - 文字只能来自已注册的字体：缺字（例如没装中文字体）时该段直接空白，
