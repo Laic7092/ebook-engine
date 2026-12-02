@@ -408,6 +408,7 @@ uint8_t *eb_plain_page_bytes(EbEngine *engine, uint32_t page, float scale, uint3
  * 位置是 (spine, y) 的章内坐标，不是全书 y。全书总高只用于滚动条，且明确
  * 是估计值。开始后所有 flow_* 调用都用 EbFlowPos；宿主不再维护“章节 top 表”。
  * 上下留白会被置 0（滚动容器自己留），左右保留。 */
+/* 开始滚动会话；回章节数（>= 0），出错为负。 */
 int32_t eb_plain_flow_begin(EbEngine *engine, const EbLayoutOptions *options);
 uint32_t eb_plain_flow_chapter_count(EbEngine *engine);
 /* 实测一章的内容高度。ok == 0 表示下标越界或这一章排不出来。 */
@@ -438,6 +439,10 @@ uint8_t *eb_plain_flow_tile_bytes(EbEngine *engine, const EbFlowTileOptions *opt
                                   size_t *out_len);
 /* 画面换代：正在画的那一块在解下一张图之前停下。不取引擎锁。 */
 void eb_plain_flow_cancel(EbEngine *engine);
+
+/* 预热这一块里的图片：解码进缓存，不画。回这次真解了几张，-1 句柄/参数错。
+ * 先 skip_images 画字，再在读者走到之前把图解掉，走到时那块只剩 blit。 */
+int32_t eb_plain_flow_prefetch(EbEngine *engine, EbFlowPos pos, float height, float scale);
 
 /* ---- 位置与交互 ---- */
 

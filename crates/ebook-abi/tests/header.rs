@@ -139,6 +139,31 @@ fn header_version_matches_the_library() {
 }
 
 #[test]
+fn every_options_version_matches_the_header() {
+    // 头文件是宿主唯一看到的东西：它的 `#define` 和库里的常量必须是同一个数，
+    // 否则每一个照头文件填 options 的宿主都会在第一次 layout 时被拒绝。
+    let pairs = [
+        (
+            "EB_LAYOUT_OPTIONS_VERSION",
+            ebook_abi::plain::EB_LAYOUT_OPTIONS_VERSION,
+        ),
+        (
+            "EB_FLOW_TILE_OPTIONS_VERSION",
+            ebook_abi::plain::EB_FLOW_TILE_OPTIONS_VERSION,
+        ),
+    ];
+    for (name, want) in pairs {
+        let prefix = format!("#define {name} ");
+        let declared = HEADER
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(prefix.as_str()))
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .unwrap_or_else(|| panic!("头文件没有 {name}"));
+        assert_eq!(declared, want, "{name} 漂移");
+    }
+}
+
+#[test]
 fn struct_sizes_match_the_header_kinds() {
     use std::mem::size_of;
     assert_eq!(

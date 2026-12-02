@@ -184,7 +184,7 @@ pub struct EbLayoutOptions {
     pub profile: u32,
 }
 
-pub const EB_LAYOUT_OPTIONS_VERSION: u32 = 1;
+pub const EB_LAYOUT_OPTIONS_VERSION: u32 = 2;
 
 /// 连续滚动的位置：章 + 章内流坐标（点）。
 #[repr(C)]
@@ -1332,6 +1332,39 @@ pub unsafe extern "C" fn eb_plain_flow_tile_bytes(
     let (ptr, len) = crate::into_raw(raw_bytes(&bitmap));
     unsafe { *out_len = len };
     ptr
+}
+
+/// 预热这一块里的图片：解码进缓存，不画。返回这次真解了几张，-1 句柄/参数错。
+///
+/// 宿主用它把"图"从"字"里分出来：先 `skip_images` 画字（几毫秒），再在
+/// 读者要走到之前把这几个位置的图先解掉（一张几十毫秒），走到时那块就只剩 blit。
+#[no_mangle]
+pub extern "C" fn eb_plain_flow_prefetch(
+    engine: *mut EbEngine,
+    pos: EbFlowPos,
+    height: f32,
+    scale: f32,
+) -> i32 {
+    guard(|| {
+        let warmed = with_engine(engine, |core| {
+            core.flow_prefetch(
+                ebook_reader::FlowPos {
+                    spine: pos.spine,
+                    y: pos.y,
+                },
+                height,
+                scale,
+            )
+        });
+        match warmed {
+            Some(Ok(count)) => count as i32,
+            Some(Err(error)) => {
+                crate::set_last_error(format!("{error:?}"));
+                -1
+            }
+            None => -1,
+        }
+    })
 }
 
 /// 画面换代：正在画的那一块在解下一张图之前停下。不取引擎锁。
