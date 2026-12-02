@@ -15,7 +15,8 @@
 接口契约见 [docs/api.md](docs/api.md)，设计论证与不变量见
 [docs/design.md](docs/design.md)，限额与默认值见 [docs/limits.md](docs/limits.md)，
 中文文本政策见 [docs/text-rules.md](docs/text-rules.md)，已知缺口与兼容性审计见
-[docs/gaps.md](docs/gaps.md)。
+[docs/gaps.md](docs/gaps.md)，性能审计与优化路线见
+[docs/performance.md](docs/performance.md)。
 
 ```
 format  ──>  StyledDoc  ──>  layout  ──>  LayoutResult  ──>  render
