@@ -59,18 +59,23 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # 四个 Apple target 全在 Intel 的镜像上交叉编译：静态库只要求
+          # clang 能生成那个架构的目标文件，不需要一台 Apple 芯片的机器。
+          # `macos-latest` 现在是 macOS 26 的 arm64 池，GitHub 那边容量最紧，
+          # 排队十几分钟后还可能直接判 "not acquired by Runner" —— v0.10.0
+          # 就是这样整个发布挂掉的。`macos-13` 已经退役。
           - target: ios-arm64
             triple: aarch64-apple-ios
-            os: macos-latest
+            os: macos-15-intel
           - target: ios-simulator-arm64
             triple: aarch64-apple-ios-sim
-            os: macos-latest
+            os: macos-15-intel
           - target: macos-arm64
             triple: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
           - target: macos-x64
             triple: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
           - target: linux-x64
             triple: x86_64-unknown-linux-gnu
             os: ubuntu-latest
@@ -153,14 +158,34 @@ jobs:
           path: target/${{ matrix.triple }}/native/${{ env.ARCHIVE }}
           retention-days: 7
 
+  # 少一个 target 也要发：artifact 是各 job 自己上传的，一个稀缺的 runner
+  # 排队到超时，不该让另外九个已经建好的库一起消失（v0.10.0 就是这样，
+  # 一个资产都没发出去）。缺了哪个写在 job summary 里，重跑那个 job 之后
+  # 再 upload 补上即可。
   release:
     needs: build
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: assets
           merge-multiple: true
+
+      - name: What is missing
+        run: |
+          set -euo pipefail
+          all="ios-arm64 ios-simulator-arm64 macos-arm64 macos-x64 linux-x64 android-arm64 android-armv7 android-x64 windows-x64 windows-x64-gnu"
+          missing=""
+          for target in $all; do
+            if [ ! -f "assets/libebook_abi-$target.tar.gz" ]; then missing="$missing $target"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "### 缺的 target:$missing" >> "$GITHUB_STEP_SUMMARY"
+            echo "missing:$missing"
+          else
+            echo "all targets built" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Checksums
         run: |
@@ -174,8 +199,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --title "${GITHUB_REF_NAME}" \
-            --generate-notes \
-            assets/libebook_abi-*.tar.gz assets/SHA256SUMS
+          # 重跑一次这个 job 是补上缺的那个 target 的办法：发布已经在了就
+          # 往上加，而不是失败。
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" \
+              --repo "${GITHUB_REPOSITORY}" --clobber \
+              assets/libebook_abi-*.tar.gz assets/SHA256SUMS
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "${GITHUB_REF_NAME}" \
+              --generate-notes \
+              assets/libebook_abi-*.tar.gz assets/SHA256SUMS
+          fi
