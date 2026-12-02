@@ -54,10 +54,8 @@ fn page_meta_and_fragment_line_describe_the_current_chapter() {
             (page[0], page[1], page[2], page[3], page[4], page[5]);
         // 页面盒子就是排版入参：宽高与页边距必须原样回来。
         assert!((w + left + right - WIDTH).abs() < 0.5, "page {index} width");
-        assert!(
-            (h + top + bottom - HEIGHT).abs() < 0.5,
-            "page {index} height"
-        );
+        // 突出版心的页会比版心高一点（孤行/寡行修复），只要求不低于视口。
+        assert!(h + top + bottom >= HEIGHT - 0.5, "page {index} height");
         assert!(left >= 0.0 && top >= 0.0, "page {index} insets");
         // 行区间连续、有序，最后一个页码正好覆盖全章所有行。
         assert!(page[7] > 0.0, "page {index} has no lines");

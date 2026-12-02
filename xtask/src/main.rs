@@ -18,13 +18,15 @@ use ebook_raster::RgbaSurface;
 // Rust 1.100.0 实测：core 326,698 B，core+epub 706,186 B。全文搜索
 // （ebook-search + wasm 搜索面板 + ABI 变体）让 core+epub 比 0.4.1 的
 // 679,015 B 增加约 21 KB；0.6.0 的版式档案、页级/行级 DP 与孤字修复再加约
-// 6.5 KB（量表在 `quality` feature 后面，不进 wasm）。预算从 680 KiB 抬到 700 KiB。
+// 6.5 KB（量表在 `quality` feature 后面，不进 wasm）。web 改为直接链接
+// `ebook-reader::Engine`（不再维护第二套阅读器）并带上连续流，core+epub 再增
+// 约 10 KB gzip；预算从 700 KiB 抬到 720 KiB。
 // 构成上 code 占 gzip 的 73%、data 占 25%；其中 epub 适配器独占约 450 KB
 // （zune-jpeg ~30 KB、wuff+brotli ~25 KB、roxmltree ~12 KB）。这些零件都在
 // Web 上真干活（引擎自己解 JPEG、自己解 woff2），做条件编译会掉功能，换不来
 // 1% 的体积，所以这里抬高预算而不是加 feature。
 // 顺带记录已排除的调参项：opt-level="s" 反而 +33 KB；wasm-opt -Oz 只 -0.3% gzip。
-const GZIP_BUDGET: usize = 700 * 1024;
+const GZIP_BUDGET: usize = 720 * 1024;
 fn target_dir() -> PathBuf {
     std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)

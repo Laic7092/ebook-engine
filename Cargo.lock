@@ -225,13 +225,10 @@ dependencies = [
 name = "ebook-web"
 version = "0.10.0"
 dependencies = [
- "ebook-font",
  "ebook-format",
  "ebook-ir",
  "ebook-layout",
- "ebook-raster",
- "ebook-render",
- "ebook-search",
+ "ebook-reader",
  "postcard",
  "serde",
  "wasm-bindgen",

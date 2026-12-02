@@ -223,22 +223,23 @@ golden test 失去意义，跨端一致性也无法证明。
 
 ## 9. wasm 边界
 
-`ebook-web` 只做三件事：把字节交给格式层、把 IR 字节交给 JS、把字体注册进
-`FontBook`。IR 是唯一的数据契约：
+`ebook-web` 只是 `ebook_reader::Engine` 的 wasm 适配层：书、字体、排版、分页、
+连续流、搜索、命中/选区/进度全部由同一个 `Engine` 提供，浏览器与 native
+（`ebook-abi`）不再各写一套阅读器。
 
-- header `EBIR` + major/minor 固定 8 字节；
-- body 是 postcard 位置编码；
-- JS 解码器手写，字段顺序必须与 Rust 完全一致；
+- 普通阅读路径只把页元数据（页盒、行区间、进度）和整页 RGBA 交给 JS；
+  JS 不解析 CSS，也不重新断行。
+- `eb_layout*` 返回 IR 字节，供 `contract` 和调试使用；IR 仍是 native/wasm
+  的字节契约（`EBIR` + postcard）。
+- `eb_flow_*` 把同一个 `Engine` 的连续流暴露给 wasm：位置是 `(spine, y)`，
+  `eb_flow_tile` 返回一屏 RGBA，`eb_flow_hit` / `eb_flow_line` /
+  `eb_flow_anchor` / `eb_flow_progress` 都走章内坐标。
+- `web/reader.js` 只把引擎位图 `putImageData` 到 canvas，并维护页号、
+  工具栏、书架路由；它不画字形、不解码图片、不做主题调色。
+- `web/app.js` 负责书架/阅读页路由与导入，`web/library.js` 渲染书架，
+  `web/db.js` 封装 IndexedDB（不可用时退化成内存），TXT 的编码检测在
+  `web/text.js`，分章仍由引擎的格式层完成。
 - `web/encode.js` 只用于 contract 的“解出来再编回去”，不参与阅读器主路径。
-
-`web/reader.js` 只按 `GlyphRun.text` 画文本，按 `Page.origin/inset` 平移画布；
-它不解释 CSS，也不重新断行。字体描述由 `eb_font_desc` 从 `FontBook` 取出，
-交给 canvas 的 `font` 字符串，保证量出来的和画出来的用同一份字体。
-`web/app.js` 负责书架/阅读页路由与导入，`web/library.js` 渲染书架，
-`web/db.js` 封装 IndexedDB（不可用时退化成内存），TXT 的编码检测在
-`web/text.js`，分章仍在 `ebook-format::txt::TxtReader`。界面是移动优先的
-响应式布局：阅读页用实际可视区域作为排版约束，手机用底部面板，桌面用侧边抽屉，
-移动端工具栏在阅读时自动隐藏，轻点页面显示或收起；工具栏是覆盖层，显隐不会改变排版约束或触发重排。
 
 ---
 

@@ -9,18 +9,15 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = []
-epub = []
+epub = ["dep:ebook-reader"]
 # 显式开启内置英文断字词典；默认不把 en.pat 打进 wasm。
-hyphen-en = ["ebook-font/hyphen-en"]
+hyphen-en = ["ebook-reader/hyphen-en"]
 
 [dependencies]
 ebook-ir.workspace = true
 ebook-layout.workspace = true
 ebook-format.workspace = true
-ebook-search.workspace = true
-ebook-font.workspace = true
-ebook-raster.workspace = true
-ebook-render.workspace = true
+ebook-reader = { workspace = true, optional = true }
 serde.workspace = true
 postcard.workspace = true
 

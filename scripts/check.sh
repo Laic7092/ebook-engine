@@ -76,6 +76,16 @@ if ! cargo test -p ebook-font --features hyphen-en --test embedded; then
 	status=1
 fi
 
+section "web epub feature"
+if ! cargo clippy -p ebook-web --all-targets --features epub -- -D warnings; then
+	echo "FAIL: clippy (ebook-web, epub)" >&2
+	status=1
+fi
+if ! cargo test -p ebook-web --features epub; then
+	echo "FAIL: cargo test (ebook-web, epub)" >&2
+	status=1
+fi
+
 section "cargo run -p xtask -- all"
 if ! cargo run -p xtask -- all; then
 	echo "FAIL: xtask all" >&2

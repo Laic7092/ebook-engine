@@ -101,6 +101,23 @@ export function createEngine(options = {}) {
     return value;
   }
 
+  function image(value) {
+    if (!value || value.length < 8) {
+      return null;
+    }
+    const view = new DataView(value.buffer, value.byteOffset, value.byteLength);
+    const width = view.getUint32(0, true);
+    const height = view.getUint32(4, true);
+    if (!width || !height || value.length < 8 + width * height * 4) {
+      return null;
+    }
+    const data = new Uint8ClampedArray(value.buffer, value.byteOffset + 8, width * height * 4);
+    if (typeof ImageData === "function") {
+      return new ImageData(data, width, height);
+    }
+    return { width, height, data };
+  }
+
   return {
     /** 启动 worker 并实例化 wasm（首屏用它预热，失败会抛）。 */
     ready() {
@@ -150,21 +167,46 @@ export function createEngine(options = {}) {
      * 页号越界/未排版时为 `null`。
      */
     async bitmap(page, dpr, ink = 0, paper = 0, bold = false) {
-      const bytes = await send("bitmap", { page, dpr, ink, paper, bold });
-      if (!bytes || bytes.length < 8) {
-        return null;
-      }
-      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      const width = view.getUint32(0, true);
-      const height = view.getUint32(4, true);
-      if (!width || !height || bytes.length < 8 + width * height * 4) {
-        return null;
-      }
-      const data = new Uint8ClampedArray(bytes.buffer, bytes.byteOffset + 8, width * height * 4);
-      if (typeof ImageData === "function") {
-        return new ImageData(data, width, height);
-      }
-      return { width, height, data };
+      return image(await send("bitmap", { page, dpr, ink, paper, bold }));
+    },
+    /** 建立连续流会话；返回章数。参数与 `layout` 同形。 */
+    flowBegin(params) {
+      return send("flowBegin", params);
+    },
+    /** 一章的实测高度：`{spine,ok,height,estimated}`。 */
+    flowChapter(spine) {
+      return send("flowChapter", { spine });
+    },
+    /** 滚动条用的全书估计总高；没有 flow 会话时为 -1。 */
+    flowTotalEstimate() {
+      return send("flowTotalEstimate", {});
+    },
+    flowProgress(spine, y) {
+      return send("flowProgress", { spine, y });
+    },
+    /** 连续流一屏：返回 `ImageData`，与 `bitmap` 同形。 */
+    async flowTile(spine, y, height, dpr, ink = 0, paper = 0, bold = false) {
+      return image(
+        await send("flowTile", { spine, y, height, dpr, ink, paper, bold }),
+      );
+    },
+    flowHit(spine, y, x, viewportY) {
+      return send("flowHit", { spine, y, x, viewportY });
+    },
+    flowNormalize(spine, y) {
+      return send("flowNormalize", { spine, y });
+    },
+    flowAdvance(spine, y, dy) {
+      return send("flowAdvance", { spine, y, dy });
+    },
+    flowLine(spine, line) {
+      return send("flowLine", { spine, line });
+    },
+    flowAnchor(spine, fragment) {
+      return send("flowAnchor", { spine, fragment });
+    },
+    flowPrefetch(spine, y, height, dpr) {
+      return send("flowPrefetch", { spine, y, height, dpr });
     },
     hit(page, x, y) {
       return send("hit", { page, x, y });
@@ -186,8 +228,8 @@ export function createEngine(options = {}) {
       return send("search", { query, limit });
     },
     /** 搜索命中（node + offset）→ 当前排版里的行号；定位不到时为 `null`。 */
-    searchLocate(node, offset) {
-      return send("searchLocate", { node, offset });
+    searchLocate(spine, node, offset) {
+      return send("searchLocate", { spine, node, offset });
     },
     /** 当前章的 `#fragment` → 行号，没有这个锚点时为 `null`。 */
     fragmentLine(fragment) {

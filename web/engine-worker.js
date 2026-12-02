@@ -1,11 +1,11 @@
-// 引擎 worker：整个 wasm 实例（BOOK / FONT / LAST）只活在这个线程里。
+// 引擎 worker：整个 wasm 实例（一个 `ebook_reader::Engine`）只活在这个线程里。
 //
 // 主线程不 import wasm 了：开书、注册字体、排版、整页光栅、命中/选区/链接
 // 查询都在这里完成，回去的只有页元数据、位图和已经校验过的对象。这样开书
 // 只解析一次、字体只注册一次，切章时主线程没有解析/排版/光栅的长任务。
 //
 // 消息按到达顺序串行处理（`chain`）：排版和取位图之间不会插进别的请求，
-// 否则位图可能读到上一章的 `LAST`。
+// 否则位图可能读到上一章的排版状态。
 
 import init, {
   eb_base_font_size,
@@ -16,6 +16,17 @@ import init, {
   eb_font_face_count,
   eb_font_reset,
   eb_fragment_line,
+  eb_flow_advance,
+  eb_flow_anchor,
+  eb_flow_begin,
+  eb_flow_chapter,
+  eb_flow_hit,
+  eb_flow_line,
+  eb_flow_normalize,
+  eb_flow_prefetch,
+  eb_flow_progress,
+  eb_flow_tile,
+  eb_flow_total_estimate,
   eb_hit,
   eb_last_error,
   eb_layout_style,
@@ -216,8 +227,72 @@ const handlers = {
     return { value: decodeSearch(eb_search(msg.query || "", msg.limit || 0)) };
   },
   searchLocate(msg) {
-    const line = eb_search_locate(msg.node, msg.offset);
+    const line = eb_search_locate(msg.spine, msg.node, msg.offset);
     return { value: line === 0xffffffff ? null : line };
+  },
+  flowBegin(msg) {
+    const count = eb_flow_begin(
+      msg.width,
+      msg.height,
+      msg.left,
+      msg.right,
+      msg.top,
+      msg.bottom,
+      msg.fontScale,
+      msg.lineScale,
+      msg.letter,
+      msg.align,
+    );
+    if (count < 0) {
+      throw new Error(eb_last_error() || "连续流排版失败");
+    }
+    return { value: count };
+  },
+  flowChapter(msg) {
+    return { value: JSON.parse(eb_flow_chapter(msg.spine)) };
+  },
+  flowTotalEstimate() {
+    return { value: eb_flow_total_estimate() };
+  },
+  flowProgress(msg) {
+    return { value: eb_flow_progress(msg.spine, msg.y) };
+  },
+  flowTile(msg) {
+    const bytes = eb_flow_tile(
+      msg.spine,
+      msg.y,
+      msg.height,
+      msg.dpr,
+      msg.ink || 0,
+      msg.paper || 0,
+      Boolean(msg.bold),
+    );
+    if (!bytes || !bytes.length) {
+      return { value: null };
+    }
+    if (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
+      return { value: bytes, transfer: [bytes.buffer] };
+    }
+    const copy = bytes.slice();
+    return { value: copy, transfer: [copy.buffer] };
+  },
+  flowHit(msg) {
+    return { value: JSON.parse(eb_flow_hit(msg.spine, msg.y, msg.x, msg.viewportY)) };
+  },
+  flowNormalize(msg) {
+    return { value: JSON.parse(eb_flow_normalize(msg.spine, msg.y)) };
+  },
+  flowAdvance(msg) {
+    return { value: JSON.parse(eb_flow_advance(msg.spine, msg.y, msg.dy)) };
+  },
+  flowLine(msg) {
+    return { value: JSON.parse(eb_flow_line(msg.spine, msg.line)) };
+  },
+  flowAnchor(msg) {
+    return { value: JSON.parse(eb_flow_anchor(msg.spine, msg.fragment || "")) };
+  },
+  flowPrefetch(msg) {
+    return { value: eb_flow_prefetch(msg.spine, msg.y, msg.height, msg.dpr) };
   },
   resolveLink(msg) {
     return { value: decodeResolvedLink(eb_resolve_link(msg.href)) };

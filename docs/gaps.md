@@ -184,17 +184,15 @@ native/wasm 有逐字节 parity，错误输入有 fuzz 和 limits 兜底。
 ### G-13 Web 宿主的内存拷贝与预算
 
 - **状态**：部分
-- **已修复**：`open_book` 不再 `Box::leak`。书字节的所有权登记在 `BOOK_BYTES`，
-  换书/`close_book()` 时先丢掉借用者再按原样回收；`eb_close_book` 已导出。
-  回归用例见 `crates/ebook-web/src/lib.rs` 的 `interaction_json_shapes`。
-- **仍未修复**：`register_font` / `asset_bytes` / `layout_cached` 仍有多处
-  `to_vec` / `clone`（字体会整份复制，`layout_cached` 同时持有 `doc` 与 `ir`）；
-  宿主没有显式内存总预算。
+- **已修复**：web 不再把书字节 `Box::leak`，也不再有 `BOOK_BYTES` 手工回收：
+  `ebook-web` 直接持有 `ebook_reader::Engine`，书字节与 `EpubReader` 的借用
+  由引擎自己管理，换书/`eb_close_book` 直接 drop。
+- **仍未修复**：`register_font` 仍把字体字节复制进 `FontBook`；一屏跨章时
+  `Engine` 可以同时保留当前章与邻章 IR；wasm 宿主还没有显式内存总预算。
 - **影响**：频繁换字体/图片或同时保留多章 IR 时，wasm 线性内存峰值偏高。
-- **证据**：`crates/ebook-web/src/lib.rs` 的 `register_font`、`asset_bytes`、
-  `layout_cached`。
-- **修复**：`FontBook` 接受 `Vec<u8>` 所有权；`layout_cached` 用 `move` 而不是
-  clone；宿主层加总预算（见 G-16）。
+- **证据**：`crates/ebook-reader/src/engine.rs` 的 `register_font`、
+  `chapters` 缓存。
+- **修复**：字体注册接受所有权或共享 `Arc<[u8]>`；宿主层加总预算（见 G-16）。
 
 ### G-15 parsed face 没有缓存
 

@@ -144,8 +144,7 @@ export function createReader(options) {
   let hintTimer = 0;
   // 绘制完全在引擎里：这里只记当前 DPR，用来判定缓存是否还有效。
   let renderDpr = 1;
-  // 字体状态按“这本书需要哪套字体”复用：同一套字体换书不再重置 FontBook，
-  // atlas 与 font id 都保持有效，热开书省掉首帧的整页光栅化。
+  // 当前这本书需要哪套字体。字体只活在当前 `Engine` 里；换书后重新注册。
   let fontState = null;
   // 首屏已经画出来之后，字体后台加载不再往状态栏刷进度，避免“就绪”又被
   // “字体 1.2 / 1.5 MB”盖掉。
@@ -805,7 +804,7 @@ export function createReader(options) {
       return;
     }
     await layoutChapter(hit.spine, 0);
-    const line = await engine.searchLocate(hit.node, hit.offset);
+    const line = await engine.searchLocate(hit.spine, hit.node, hit.offset);
     if (line === null || line === undefined) {
       setStatus("命中位置不在这一章");
       return;
@@ -1515,18 +1514,17 @@ export function createReader(options) {
     return isCjkInfo(info) ? "default:cjk" : "default:latin";
   }
 
-  // 同步决定这本书需要哪套字体。字体变了才重置 FontBook；
-  // 同一套字体换书则全部复用，热开书不再重付首帧光栅化。
+  // 同步决定这本书需要哪套字体。每次开书都是新的 `Engine`，
+  // 字体必须重新注册；热开书由字体缓存承担。
   async function planFonts(info, record) {
     const key = fontKeyFor(info, record);
-    if (fontState && fontState.key === key && fontState.ok) {
-      return { key, kind: fontState.kind, reuse: true };
-    }
     const kind = key.startsWith("embedded:")
       ? "embedded"
       : key === "default:cjk"
         ? "cjk"
         : "latin";
+    // 每次开书都是新的 `Engine`：字体只活在当前引擎里，不能把上一本的
+    // `fontState` 当成“已注册”。同 key 也要重新注册，热开书由字体缓存承担。
     await engine.fontReset();
     builtinEl.checked = false;
     fontProgressVisible = true;
@@ -1892,7 +1890,7 @@ export function createReader(options) {
         if (builtinEl.checked) {
           setStatus("正在加载内置字体");
           await loadFont(await fetchFirst(FONT_URLS));
-          // 手动换过字体：下次开书重建 FontBook，不能沿用旧的字体身份。
+          // 手动换过字体：下次开书重新注册，不能沿用旧的字体身份。
           fontState = null;
         } else {
           await engine.fontReset();
@@ -1943,7 +1941,7 @@ export function createReader(options) {
       if (!raw || !raw.length) {
         throw new Error("书籍数据不存在");
       }
-      // 开书只在 worker 里发生一次：BOOK 在那边成为唯一权威，主线程拿
+      // 开书只在 worker 里发生一次：`Engine` 在那边成为唯一权威，主线程拿
       // 元数据（目录/章节/内嵌字体表）就够画界面了。
       let openedText = "";
       if (record.format === "txt") {

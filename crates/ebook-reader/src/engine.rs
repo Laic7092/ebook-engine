@@ -1922,6 +1922,19 @@ impl Engine {
         }
     }
 
+    /// 丢掉所有已注册字体，回到“没有字体”的排版状态。
+    ///
+    /// 字体变了，旧 IR/断行/高度都不可复用；调用方随后重新注册字体并重排。
+    pub fn reset_fonts(&mut self) {
+        self.font = None;
+        self.font_error = None;
+        self.font_rev = self.font_rev.wrapping_add(1);
+        self.last = None;
+        self.chapters.clear();
+        self.flow_cache.clear();
+        self.flow_inputs = None;
+    }
+
     /// 把书里第 `index` 个内嵌字体按 `@font-face` 的 family/weight/style 装进来。
     ///
     /// 惰性打开的书在这里才解压字体字节：宿主没用到这个字体就不付内存。
