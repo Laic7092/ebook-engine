@@ -24,13 +24,10 @@
 //!
 //! 平台侧只读它：iOS 包成 `CGImage`，GTK 包成 `GdkMemoryTexture`。
 //!
-//! 滚动模式（`eb_plain_layout` 的 `scroll = 1`）：整章排成一页，`eb_plain_content_height`
-//! 给出内容高度，`eb_plain_page_slice_raw` 按 `y`/`height` 把一片写成同格式的
-//! EQP1。宿主只分配瓦片大小的位图，不分配整章。
-//!
-//! 跨章滚动（`eb_plain_scroll_begin`）：章节起点、全书总高、跨章瓦片
-//! （`eb_plain_scroll_band_raw` / `_band_bytes`）、命中与锚点换算都由引擎给，
-//! 宿主不用自己维护“章节 top 表”。
+//! 连续流（`eb_plain_flow_begin`）：位置是 `(spine, y)` 的章内坐标；章高由
+//! `eb_plain_flow_chapter` 实测，全书总高只是滚动条用的估计值。跨章瓦片
+//! （`eb_plain_flow_tile` / `_tile_bytes`）、命中、行/锚点换算都由引擎给，
+//! 宿主不用自己维护“章节 top 表”，也不用把位置存成全书 `y`。
 //!
 //! 所有出位图的入口都收 `ink` / `paper`，是 `0xRRGGBBAA`：`ink == 0` 不修正墨色，
 //! `paper == 0` 是白纸。`ink != 0` 只替换**默认字色**（正文主导色，通常就是
@@ -59,13 +56,14 @@ pub const EB_STRUCT_PAGE_INFO: u32 = 1;
 pub const EB_STRUCT_LOC: u32 = 2;
 pub const EB_STRUCT_SELECTION_RECT: u32 = 3;
 pub const EB_STRUCT_LINK: u32 = 4;
-pub const EB_STRUCT_SCROLL_CHAPTER: u32 = 5;
-pub const EB_STRUCT_SCROLL_LOC: u32 = 6;
+pub const EB_STRUCT_FLOW_POS: u32 = 5;
+pub const EB_STRUCT_FLOW_CHAPTER: u32 = 6;
 pub const EB_STRUCT_METADATA: u32 = 7;
 pub const EB_STRUCT_IMAGE_INFO: u32 = 8;
 pub const EB_STRUCT_LAYOUT_OPTIONS: u32 = 9;
-pub const EB_STRUCT_SCROLL_SLICE_OPTIONS: u32 = 10;
+pub const EB_STRUCT_FLOW_TILE_OPTIONS: u32 = 10;
 pub const EB_STRUCT_SELECTION: u32 = 11;
+pub const EB_STRUCT_FLOW_HIT: u32 = 12;
 
 pub const EB_CAP_EPUB: u32 = 1;
 pub const EB_CAP_TXT: u32 = 2;
@@ -160,7 +158,7 @@ pub struct EbMetadata {
     pub cover_href: *const c_char,
 }
 
-/// 一次排版/滚动会话的全部参数。`size` 由宿主填 `sizeof(EbLayoutOptions)`，
+/// 一次排版/flow 会话的全部参数。`size` 由宿主填 `sizeof(EbLayoutOptions)`，
 /// `version` 填 `EB_LAYOUT_OPTIONS_VERSION`；以后加字段只增大 `size`。
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -168,8 +166,6 @@ pub struct EbLayoutOptions {
     pub size: u32,
     pub version: u32,
     pub spine: u32,
-    /// 0 = 分页，1 = 整章一页滚动流。
-    pub scroll: u32,
     pub width: f32,
     pub height: f32,
     pub top: f32,
@@ -190,22 +186,60 @@ pub struct EbLayoutOptions {
 
 pub const EB_LAYOUT_OPTIONS_VERSION: u32 = 1;
 
-/// 排一章并取一个滚动窗口的参数。内嵌完整的 `EbLayoutOptions`。
+/// 连续滚动的位置：章 + 章内流坐标（点）。
 #[repr(C)]
-#[derive(Clone, Copy)]
-pub struct EbScrollSliceOptions {
-    pub size: u32,
-    pub version: u32,
-    pub layout: EbLayoutOptions,
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EbFlowPos {
+    pub spine: u32,
     pub y: f32,
-    pub slice_height: f32,
-    pub scale: f32,
-    pub ink: u32,
-    pub paper: u32,
-    pub bold: bool,
 }
 
-pub const EB_SCROLL_SLICE_OPTIONS_VERSION: u32 = 1;
+/// 连续滚动的一章。`estimated == 0` 时 `height` 是实测值。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct EbFlowChapter {
+    /// 1 这一章排好了；0 排不出来（`height` 按 0 计）。
+    pub ok: i32,
+    pub spine: u32,
+    pub height: f32,
+    /// 1 估计值，0 实测值。
+    pub estimated: i32,
+}
+
+/// 连续滚动的命中。`ok == 0` 表示没有命中。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct EbFlowHit {
+    pub ok: i32,
+    pub spine: u32,
+    pub line: u32,
+    pub byte: u32,
+    /// 该行行盒顶边在章内流坐标里的位置。
+    pub y: f32,
+}
+
+/// 画一屏 flow 的参数。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct EbFlowTileOptions {
+    pub size: u32,
+    pub version: u32,
+    /// 视口顶边在章内的位置。
+    pub pos: EbFlowPos,
+    /// 视口高（点）。
+    pub height: f32,
+    /// 设备像素比。
+    pub scale: f32,
+    /// 0xRRGGBBAA；0 = 不修正。
+    pub ink: u32,
+    /// 0 = 白纸。
+    pub paper: u32,
+    pub bold: bool,
+    /// 只画字，图片留纸色；用于“先字后图”。
+    pub skip_images: bool,
+}
+
+pub const EB_FLOW_TILE_OPTIONS_VERSION: u32 = 1;
 
 /// 当前章的一张图片。`id` 就是 `eb_plain_image_full_write` / `_bytes` 的入参。
 #[repr(C)]
@@ -220,34 +254,6 @@ pub struct EbImageInfo {
     /// 归档内路径，宿主按它取原始字节。
     pub src: *const c_char,
     pub alt: *const c_char,
-}
-
-/// 滚动会话里的一章（`extern struct`，按值回传）。
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct EbScrollChapter {
-    /// 1 这一章排好了；0 排不出来（`height` 按 0 计，不影响后面的章）。
-    pub ok: i32,
-    /// 章节下标；越界下标回 `u32::MAX`。
-    pub spine: u32,
-    /// 全书流坐标里的起点（前面所有章的高度之和）。
-    pub top: f32,
-    /// 内容高度。
-    pub height: f32,
-}
-
-/// 滚动模式下的命中（`extern struct`，按值回传）。
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct EbScrollLoc {
-    /// 命中的章；-1 没有。
-    pub spine: i32,
-    /// 全章行号。
-    pub line: u32,
-    /// 行内字节偏移。
-    pub byte: u32,
-    /// 该行行盒顶边在全书流坐标里的位置。
-    pub y: f32,
 }
 
 /// 句柄上唯一不是「请求-响应」的状态：封面解压缓存。
@@ -290,7 +296,7 @@ fn with_engine<T>(
 }
 
 /// 同 [`with_engine`]，但把句柄上的换代计数交给闭包：长任务（画一块带子）
-/// 带走开始时的计数，宿主中途 `eb_plain_scroll_cancel` 一下，它就能在解下一
+/// 带走开始时的计数，宿主中途 `eb_plain_flow_cancel` 一下，它就能在解下一
 /// 张图之前收工，锁不必替一块没人要的带子握到画完。
 fn with_engine_cancellable<T>(
     engine: *mut EbEngine,
@@ -483,16 +489,16 @@ pub extern "C" fn eb_plain_chapter_rev(engine: *mut EbEngine, spine: u32) -> u64
     .unwrap_or(0)
 }
 
-/// 导出高度索引到 `path`。返回写入字节数；-1 没有滚动会话/句柄错，-3 写失败。
+/// 导出高度索引到 `path`。返回写入字节数；-1 没有 flow 配置/句柄错，-3 写失败。
 #[no_mangle]
-pub extern "C" fn eb_plain_scroll_index_write(engine: *mut EbEngine, path: *const c_char) -> i32 {
+pub extern "C" fn eb_plain_flow_index_write(engine: *mut EbEngine, path: *const c_char) -> i32 {
     guard(|| {
         let Some(path) = c_path(path) else {
             return -1;
         };
-        let bytes = with_engine(engine, |engine| engine.scroll_index_export().ok());
+        let bytes = with_engine(engine, |engine| engine.flow_index_export().ok());
         let Some(Some(bytes)) = bytes else {
-            crate::set_last_error("还没有滚动会话");
+            crate::set_last_error("还没有 flow 配置");
             return -1;
         };
         if let Err(error) = std::fs::write(&path, bytes.as_slice()) {
@@ -505,7 +511,7 @@ pub extern "C" fn eb_plain_scroll_index_write(engine: *mut EbEngine, path: *cons
 
 /// 从 `path` 导入高度索引。1 成功，0 键/章数不匹配或文件不可读，-1 句柄/参数错。
 #[no_mangle]
-pub extern "C" fn eb_plain_scroll_index_read(engine: *mut EbEngine, path: *const c_char) -> i32 {
+pub extern "C" fn eb_plain_flow_index_read(engine: *mut EbEngine, path: *const c_char) -> i32 {
     guard(|| {
         let Some(path) = c_path(path) else {
             return -1;
@@ -513,7 +519,7 @@ pub extern "C" fn eb_plain_scroll_index_read(engine: *mut EbEngine, path: *const
         let Ok(bytes) = std::fs::read(&path) else {
             return 0;
         };
-        match with_engine(engine, |engine| engine.scroll_index_import(&bytes)) {
+        match with_engine(engine, |engine| engine.flow_index_import(&bytes)) {
             None => -1,
             Some(Ok(true)) => 1,
             Some(Ok(false)) => 0,
@@ -969,7 +975,7 @@ fn style_of(options: &EbLayoutOptions) -> Style {
     }
 }
 
-fn apply_layout(engine: *mut EbEngine, options: &EbLayoutOptions) -> i32 {
+fn viewport_style(options: &EbLayoutOptions) -> (Viewport, Style) {
     let mut viewport = Viewport::new(options.width, options.height);
     viewport.insets = EdgesF {
         top: options.top,
@@ -977,13 +983,13 @@ fn apply_layout(engine: *mut EbEngine, options: &EbLayoutOptions) -> i32 {
         bottom: options.bottom,
         left: options.left,
     };
-    let style = style_of(options);
+    (viewport, style_of(options))
+}
+
+fn apply_layout(engine: *mut EbEngine, options: &EbLayoutOptions) -> i32 {
+    let (viewport, style) = viewport_style(options);
     let result = with_engine(engine, |core| {
-        if options.scroll != 0 {
-            core.layout_scroll(options.spine as usize, viewport, style)
-        } else {
-            core.layout(options.spine as usize, viewport, style)
-        }
+        core.layout(options.spine as usize, viewport, style)
     });
     match result {
         Some(Ok(())) => 0,
@@ -1005,18 +1011,10 @@ pub extern "C" fn eb_plain_last_spine(engine: *mut EbEngine) -> i32 {
     .unwrap_or(-1)
 }
 
-/// 排出来的页数。滚动模式下是 1（整章一页）。
+/// 排出来的页数。
 #[no_mangle]
 pub extern "C" fn eb_plain_page_count(engine: *mut EbEngine) -> u32 {
     with_engine(engine, |engine| engine.page_count()).unwrap_or(0)
-}
-
-/// 滚动模式的内容高度（本章流坐标总长）；分页模式/没排版时 0。
-///
-/// 宿主用它决定滚动容器的 contentSize；瓦片 y 就在 `[0, height)` 里。
-#[no_mangle]
-pub extern "C" fn eb_plain_content_height(engine: *mut EbEngine) -> f32 {
-    with_engine(engine, |engine| engine.content_height()).unwrap_or(0.0)
 }
 
 /// 一页的逻辑尺寸与本章进度。
@@ -1040,6 +1038,326 @@ pub extern "C" fn eb_plain_page_info(engine: *mut EbEngine, page: u32) -> EbPage
         })
     })
     .unwrap_or(none)
+}
+
+// ---------------------------------------------------------------- 连续滚动
+
+/// 开始/重设 flow：设置 viewport/style，建立全章高度估计。不排版任何章。
+///
+/// 返回章节数（>=1）；-1 句柄/参数错，-2 空书。
+///
+/// # Safety
+/// `options` 必须可读至少 `size` 字节。
+#[no_mangle]
+pub unsafe extern "C" fn eb_plain_flow_begin(
+    engine: *mut EbEngine,
+    options: *const EbLayoutOptions,
+) -> i32 {
+    guard(|| {
+        let Some(options) = layout_options(options) else {
+            return -1;
+        };
+        let (viewport, style) = viewport_style(options);
+        match with_engine(engine, |core| core.flow_begin(viewport, style)) {
+            Some(Ok(count)) => count as i32,
+            Some(Err(error)) => {
+                crate::set_last_error(format!("{error:?}"));
+                -2
+            }
+            None => -1,
+        }
+    })
+}
+
+/// 书的章节数（flow 的章下标范围就是它）。
+#[no_mangle]
+pub extern "C" fn eb_plain_flow_chapter_count(engine: *mut EbEngine) -> u32 {
+    with_engine(engine, |core| core.chapter_count() as u32).unwrap_or(0)
+}
+
+/// 实测一章的内容高度。会排版这一章。
+#[no_mangle]
+pub extern "C" fn eb_plain_flow_chapter(engine: *mut EbEngine, spine: u32) -> EbFlowChapter {
+    let none = EbFlowChapter {
+        ok: 0,
+        spine,
+        height: 0.0,
+        estimated: 0,
+    };
+    with_engine(engine, |core| core.flow_chapter(spine as usize))
+        .and_then(Result::ok)
+        .map_or(none, |chapter| EbFlowChapter {
+            ok: chapter.ok as i32,
+            spine: chapter.spine,
+            height: chapter.height,
+            estimated: chapter.estimated as i32,
+        })
+}
+
+/// 一章的估计高度；不排版。
+#[no_mangle]
+pub extern "C" fn eb_plain_flow_estimate(engine: *mut EbEngine, spine: u32) -> EbFlowChapter {
+    let none = EbFlowChapter {
+        ok: 0,
+        spine,
+        height: 0.0,
+        estimated: 1,
+    };
+    with_engine(engine, |core| core.flow_estimate(spine as usize))
+        .and_then(Result::ok)
+        .map_or(none, |chapter| EbFlowChapter {
+            ok: chapter.ok as i32,
+            spine: chapter.spine,
+            height: chapter.height,
+            estimated: chapter.estimated as i32,
+        })
+}
+
+/// 全书估计总高（滚动条 contentSize）。不排整本书。
+#[no_mangle]
+pub extern "C" fn eb_plain_flow_total_estimate(engine: *mut EbEngine) -> f32 {
+    with_engine(engine, |core| core.flow_total_estimate())
+        .and_then(Result::ok)
+        .unwrap_or(-1.0)
+}
+
+/// 位置 + 步进（点）→ 新位置。宿主做跟手滑动时用。
+#[no_mangle]
+pub extern "C" fn eb_plain_flow_advance(
+    engine: *mut EbEngine,
+    pos: EbFlowPos,
+    dy: f32,
+) -> EbFlowPos {
+    let none = EbFlowPos {
+        spine: u32::MAX,
+        y: -1.0,
+    };
+    with_engine(engine, |core| {
+        core.flow_advance(
+            ebook_reader::FlowPos {
+                spine: pos.spine,
+                y: pos.y,
+            },
+            dy,
+        )
+    })
+    .and_then(Result::ok)
+    .map_or(none, |pos| EbFlowPos {
+        spine: pos.spine,
+        y: pos.y,
+    })
+}
+
+/// 行号 → 位置（行盒顶边）。没有这一行时 `spine == UINT32_MAX`。
+#[no_mangle]
+pub extern "C" fn eb_plain_flow_line(engine: *mut EbEngine, spine: u32, line: u32) -> EbFlowPos {
+    let none = EbFlowPos {
+        spine: u32::MAX,
+        y: -1.0,
+    };
+    with_engine(engine, |core| core.flow_line(spine as usize, line))
+        .and_then(Result::ok)
+        .flatten()
+        .map_or(none, |pos| EbFlowPos {
+            spine: pos.spine,
+            y: pos.y,
+        })
+}
+
+/// `#fragment` 锚点 → 位置。没有这个锚点时 `spine == UINT32_MAX`。
+///
+/// # Safety
+/// `fragment` 必须是 NUL 结尾的可读字符串。
+#[no_mangle]
+pub unsafe extern "C" fn eb_plain_flow_anchor(
+    engine: *mut EbEngine,
+    spine: u32,
+    fragment: *const c_char,
+) -> EbFlowPos {
+    let none = EbFlowPos {
+        spine: u32::MAX,
+        y: -1.0,
+    };
+    let Some(fragment) = c_path(fragment) else {
+        return none;
+    };
+    with_engine(engine, |core| core.flow_anchor(spine as usize, &fragment))
+        .and_then(Result::ok)
+        .flatten()
+        .map_or(none, |pos| EbFlowPos {
+            spine: pos.spine,
+            y: pos.y,
+        })
+}
+
+/// 位置 + 视口内点 → 原文位置。
+#[no_mangle]
+pub extern "C" fn eb_plain_flow_hit(
+    engine: *mut EbEngine,
+    pos: EbFlowPos,
+    x: f32,
+    viewport_y: f32,
+) -> EbFlowHit {
+    let none = EbFlowHit {
+        ok: 0,
+        spine: u32::MAX,
+        line: 0,
+        byte: 0,
+        y: -1.0,
+    };
+    with_engine(engine, |core| {
+        core.flow_hit(
+            ebook_reader::FlowPos {
+                spine: pos.spine,
+                y: pos.y,
+            },
+            x,
+            viewport_y,
+        )
+    })
+    .and_then(Result::ok)
+    .flatten()
+    .map_or(none, |hit| EbFlowHit {
+        ok: 1,
+        spine: hit.spine,
+        line: hit.line,
+        byte: hit.byte,
+        y: hit.y,
+    })
+}
+
+/// 位置 → 全书进度 0..=1（估计；只用于进度条）。
+#[no_mangle]
+pub extern "C" fn eb_plain_flow_progress(engine: *mut EbEngine, pos: EbFlowPos) -> f32 {
+    with_engine(engine, |core| {
+        core.flow_progress(ebook_reader::FlowPos {
+            spine: pos.spine,
+            y: pos.y,
+        })
+    })
+    .and_then(Result::ok)
+    .unwrap_or(-1.0)
+}
+
+/// 画一屏 flow，写成 `EQP1`。返回 0 成功，-1 句柄/路径错，-2 画不出来，
+/// [`EB_FLOW_CANCELLED`](crate::EB_FLOW_CANCELLED) 被取消（未落盘）。
+///
+/// # Safety
+/// `options` 必须可读至少 `size` 字节。
+#[no_mangle]
+pub unsafe extern "C" fn eb_plain_flow_tile(
+    engine: *mut EbEngine,
+    options: *const EbFlowTileOptions,
+    path: *const c_char,
+) -> i32 {
+    guard(|| {
+        let Some(path) = c_path(path) else {
+            crate::set_last_error("位图路径为空");
+            return -1;
+        };
+        let Some(options) = flow_tile_options(options) else {
+            return -2;
+        };
+        let drawn = with_engine_cancellable(engine, |core, cancel| {
+            let opts = WindowOptions {
+                skip_images: options.skip_images,
+                cancel: Some(cancel),
+            };
+            core.flow_tile_with(
+                ebook_reader::FlowPos {
+                    spine: options.pos.spine,
+                    y: options.pos.y,
+                },
+                options.height,
+                options.scale,
+                options.ink,
+                options.paper,
+                options.bold,
+                opts,
+            )
+        });
+        match drawn {
+            Some(Ok(Some(bitmap))) => write_raw(&path, &bitmap),
+            Some(Ok(None)) => crate::EB_FLOW_CANCELLED,
+            Some(Err(error)) => {
+                crate::set_last_error(format!("{error:?}"));
+                -2
+            }
+            None => -1,
+        }
+    })
+}
+
+/// 同上，但把 `EQP1` 字节交给宿主；用 `eb_free(ptr, *out_len)` 释放。
+///
+/// # Safety
+/// `options` 必须可读至少 `size` 字节；`out_len` 必须可写。
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[no_mangle]
+pub unsafe extern "C" fn eb_plain_flow_tile_bytes(
+    engine: *mut EbEngine,
+    options: *const EbFlowTileOptions,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if out_len.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe { *out_len = 0 };
+    let Some(options) = flow_tile_options(options) else {
+        return std::ptr::null_mut();
+    };
+    let Some(Ok(bitmap)) = with_engine_cancellable(engine, |core, cancel| {
+        let opts = WindowOptions {
+            skip_images: options.skip_images,
+            cancel: Some(cancel),
+        };
+        core.flow_tile_with(
+            ebook_reader::FlowPos {
+                spine: options.pos.spine,
+                y: options.pos.y,
+            },
+            options.height,
+            options.scale,
+            options.ink,
+            options.paper,
+            options.bold,
+            opts,
+        )
+    }) else {
+        return std::ptr::null_mut();
+    };
+    let Some(bitmap) = bitmap else {
+        return std::ptr::null_mut();
+    };
+    let (ptr, len) = crate::into_raw(raw_bytes(&bitmap));
+    unsafe { *out_len = len };
+    ptr
+}
+
+/// 画面换代：正在画的那一块在解下一张图之前停下。不取引擎锁。
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[no_mangle]
+pub extern "C" fn eb_plain_flow_cancel(engine: *mut EbEngine) {
+    if engine.is_null() {
+        return;
+    }
+    // SAFETY: 句柄由 open/new_book 返回；cancel 只读这个原子计数，不取引擎锁。
+    unsafe { &*engine }.cancel.fetch_add(1, Ordering::Relaxed);
+}
+
+fn flow_tile_options<'a>(options: *const EbFlowTileOptions) -> Option<&'a EbFlowTileOptions> {
+    if options.is_null() {
+        crate::set_last_error("flow tile options 为空");
+        return None;
+    }
+    let options = unsafe { &*options };
+    if options.version != EB_FLOW_TILE_OPTIONS_VERSION
+        || options.size < core::mem::size_of::<EbFlowTileOptions>() as u32
+    {
+        crate::set_last_error("flow tile options 版本或大小不匹配");
+        return None;
+    }
+    Some(options)
 }
 
 /// 光栅化一页，写成 `EQP1` 原始位图文件。0 好。
@@ -1074,396 +1392,7 @@ pub extern "C" fn eb_plain_page_raw(
     })
 }
 
-/// 光栅化滚动流的一个窗口，写成 `EQP1`：`y`/`height` 是点，`scale` 是设备
-/// 像素比。滚动模式的瓦片就是它；同一个 y 再来一次会得到逐字节相同的文件。
-///
-/// `ink` / `paper` 见模块文档：`0` = 不修正 / 白纸，`ink` 只替换默认字色。
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub extern "C" fn eb_plain_page_slice_raw(
-    engine: *mut EbEngine,
-    page: u32,
-    y: f32,
-    height: f32,
-    scale: f32,
-    ink: u32,
-    paper: u32,
-    bold: bool,
-    path: *const c_char,
-) -> i32 {
-    guard(|| {
-        let Some(path) = c_path(path) else {
-            crate::set_last_error("位图路径为空");
-            return -1;
-        };
-        let bitmap = match with_engine(engine, |engine| {
-            engine.bitmap_window(page, y, height, scale, ink, paper, bold)
-        }) {
-            Some(Ok(bitmap)) => bitmap,
-            Some(Err(error)) => {
-                crate::set_last_error(format!("{error:?}"));
-                return -2;
-            }
-            None => return -1,
-        };
-        write_raw(&path, &bitmap)
-    })
-}
-
-/// 排一章并取一个滚动窗口，一次调用完成。
-///
-/// 宿主在后台线程取瓦片时，`layout_scroll` 和 `bitmap_window` 必须在同一次
-/// 锁里：否则另一次调用可能在这两步之间换掉“最近一次排版”，画出来的就是
-/// 另一章。
-///
-/// # Safety
-/// `options` 必须指向 `EbScrollSliceOptions` 且可读 `size` 字节。
-#[no_mangle]
-pub unsafe extern "C" fn eb_plain_scroll_slice_raw(
-    engine: *mut EbEngine,
-    options: *const EbScrollSliceOptions,
-    path: *const c_char,
-) -> i32 {
-    guard(|| {
-        let Some(path) = c_path(path) else {
-            crate::set_last_error("位图路径为空");
-            return -1;
-        };
-        if options.is_null() {
-            crate::set_last_error("scroll slice options 为空");
-            return -1;
-        }
-        let options = unsafe { &*options };
-        if options.version != EB_SCROLL_SLICE_OPTIONS_VERSION
-            || options.size < core::mem::size_of::<EbScrollSliceOptions>() as u32
-            || options.layout.version != EB_LAYOUT_OPTIONS_VERSION
-            || options.layout.size < core::mem::size_of::<EbLayoutOptions>() as u32
-        {
-            crate::set_last_error("scroll slice options 版本或大小不匹配");
-            return -2;
-        }
-        let mut viewport = Viewport::new(options.layout.width, options.layout.height);
-        viewport.insets = EdgesF {
-            top: options.layout.top,
-            right: options.layout.right,
-            bottom: options.layout.bottom,
-            left: options.layout.left,
-        };
-        let style = style_of(&options.layout);
-        let result = with_engine(engine, |core| {
-            core.layout_scroll(options.layout.spine as usize, viewport, style)?;
-            core.bitmap_window(
-                0,
-                options.y,
-                options.slice_height,
-                options.scale,
-                options.ink,
-                options.paper,
-                options.bold,
-            )
-        });
-        match result {
-            Some(Ok(bitmap)) => write_raw(&path, &bitmap),
-            Some(Err(error)) => {
-                crate::set_last_error(format!("{error:?}"));
-                -2
-            }
-            None => -1,
-        }
-    })
-}
-
 // ---------------------------------------------------------------- 连续滚动
-
-/// 开始（或重设）一次**跨章连续滚动**会话；返回章节数。
-///
-/// `options.scroll` 忽略，其余 viewport/style 同 `eb_plain_layout`。
-/// `-1` 句柄/参数错，`-2` 引擎错。
-///
-/// # Safety
-/// `options` 必须可读至少 `size` 字节。
-#[no_mangle]
-pub unsafe extern "C" fn eb_plain_scroll_begin(
-    engine: *mut EbEngine,
-    options: *const EbLayoutOptions,
-) -> i32 {
-    guard(|| {
-        let Some(options) = layout_options(options) else {
-            return -2;
-        };
-        let mut viewport = Viewport::new(options.width, options.height);
-        viewport.insets = EdgesF {
-            top: options.top,
-            right: options.right,
-            bottom: options.bottom,
-            left: options.left,
-        };
-        let style = style_of(options);
-        match with_engine(engine, |core| core.scroll_begin(viewport, style)) {
-            Some(Ok(count)) => count as i32,
-            Some(Err(error)) => {
-                crate::set_last_error(format!("{error:?}"));
-                -2
-            }
-            None => -1,
-        }
-    })
-}
-
-/// 书的章节数（滚动会话的章下标范围就是它；0 句柄/空书）。
-#[no_mangle]
-pub extern "C" fn eb_plain_scroll_chapter_count(engine: *mut EbEngine) -> u32 {
-    with_engine(engine, |engine| engine.chapter_count() as u32).unwrap_or(0)
-}
-
-/// 滚动会话里的一章：起点、高度、成没成。越界下标回 `ok == 0`。
-#[no_mangle]
-pub extern "C" fn eb_plain_scroll_chapter(engine: *mut EbEngine, index: u32) -> EbScrollChapter {
-    let none = EbScrollChapter {
-        ok: 0,
-        spine: u32::MAX,
-        top: 0.0,
-        height: 0.0,
-    };
-    with_engine(engine, |engine| {
-        engine
-            .scroll_chapter(index as usize)
-            .map_or(none, |chapter| EbScrollChapter {
-                ok: i32::from(chapter.ok),
-                spine: chapter.spine as u32,
-                top: chapter.top,
-                height: chapter.height,
-            })
-    })
-    .unwrap_or(none)
-}
-
-/// 预热一块带子里的图片：解码进缓存，不画。返回解了几张（已经是缓存的算 0），
-/// 出错回 `-1`。宿主在读者停下来的时候，问一遍他下面那一两屏 —— 等他滑到
-/// 那里，画带子就只剩一次拷贝。
-#[no_mangle]
-pub extern "C" fn eb_plain_scroll_prefetch(
-    engine: *mut EbEngine,
-    y: f32,
-    height: f32,
-    scale: f32,
-) -> i32 {
-    with_engine(engine, |engine| engine.scroll_prefetch(y, height, scale))
-        .and_then(Result::ok)
-        .map_or(-1, |warmed| warmed as i32)
-}
-
-/// 全书流坐标总长（滚动容器的 contentSize）。首次调用会量完全书；出错回 `-1`。
-#[no_mangle]
-pub extern "C" fn eb_plain_scroll_total_height(engine: *mut EbEngine) -> f32 {
-    with_engine(engine, |engine| engine.scroll_total_height())
-        .and_then(Result::ok)
-        .unwrap_or(-1.0)
-}
-
-/// 全书流坐标 `y` 落在哪一章（`-1` 超出内容或没有会话）。
-#[no_mangle]
-pub extern "C" fn eb_plain_scroll_spine_at(engine: *mut EbEngine, y: f32) -> i32 {
-    with_engine(engine, |engine| engine.scroll_spine_at(y))
-        .and_then(Result::ok)
-        .flatten()
-        .map_or(-1, |(spine, _)| spine as i32)
-}
-
-/// 某一章在全书流坐标里的起点；取不到回 `-1`。
-#[no_mangle]
-pub extern "C" fn eb_plain_scroll_chapter_top(engine: *mut EbEngine, spine: u32) -> f32 {
-    with_engine(engine, |engine| engine.scroll_chapter(spine as usize))
-        .and_then(Result::ok)
-        .map_or(-1.0, |chapter| chapter.top)
-}
-
-/// 光栅化全书流坐标的一段，写成 `EQP1`。可能跨章，章缝不会错行。
-///
-/// `ink` / `paper` 见模块文档：`0` = 不修正 / 白纸，`ink` 只替换默认字色。
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub extern "C" fn eb_plain_scroll_band_raw(
-    engine: *mut EbEngine,
-    y: f32,
-    height: f32,
-    scale: f32,
-    ink: u32,
-    paper: u32,
-    bold: bool,
-    path: *const c_char,
-) -> i32 {
-    eb_plain_scroll_band_raw_ex(engine, y, height, scale, ink, paper, bold, false, path)
-}
-
-/// 替宿主把「画面换代了」说一声：正在画的那一块在解下一张图之前停下，`
-/// `eb_plain_scroll_band_raw_ex` 回 [`EB_CANCELLED`](crate::EB_CANCELLED) 且
-/// 不写文件。不取引擎锁，所以可以在锁被别人握着的时候调。
-///
-/// 宿主每开始画一块就调一次：滑动时新的那一块不必排在旧的那块的一整幅图
-/// 后面 —— 旧的那块已经没人看了。
-#[no_mangle]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn eb_plain_scroll_cancel(engine: *mut EbEngine) {
-    if engine.is_null() {
-        return;
-    }
-    // SAFETY: 同上。
-    let engine = unsafe { &*engine };
-    engine.cancel.fetch_add(1, Ordering::Relaxed);
-}
-
-/// 同 [`eb_plain_scroll_band_raw`]，但可以只画字、或者被取消。
-///
-/// `skip_images != 0`：一块带子只画字形，图片的位置留纸色。画文字是几毫秒，
-/// 所以读者滑到一块新带子的那一刻就能看见字；图在后台解好之后用
-/// `skip_images == 0` 重画同一块，显示出来的是「先字、图随后」，而不是「先
-/// 一张白纸」。返回 0 写成功，-1 句柄/路径错，-2 画不出来，-3 被取消。
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub extern "C" fn eb_plain_scroll_band_raw_ex(
-    engine: *mut EbEngine,
-    y: f32,
-    height: f32,
-    scale: f32,
-    ink: u32,
-    paper: u32,
-    bold: bool,
-    skip_images: bool,
-    path: *const c_char,
-) -> i32 {
-    guard(|| {
-        let Some(path) = c_path(path) else {
-            crate::set_last_error("位图路径为空");
-            return -1;
-        };
-        let opts = WindowOptions {
-            skip_images,
-            cancel: None,
-        };
-        let drawn = with_engine_cancellable(engine, |engine, cancel| {
-            let opts = WindowOptions {
-                cancel: Some(cancel),
-                ..opts
-            };
-            engine.scroll_slice_with(y, height, scale, ink, paper, bold, opts)
-        });
-        match drawn {
-            Some(Ok(Some(bitmap))) => write_raw(&path, &bitmap),
-            // 半路被取消了：这块位置已经没人要，不落盘（落了就是屏幕上停
-            // 着一段旧位置）。
-            Some(Ok(None)) => crate::EB_CANCELLED,
-            Some(Err(error)) => {
-                crate::set_last_error(format!("{error:?}"));
-                -2
-            }
-            None => -1,
-        }
-    })
-}
-
-/// 同上，但把 `EQP1` 字节直接交给宿主（用 `eb_free(ptr, *out_len)` 释放）。
-///
-/// 能读内存的宿主（Swift/cgo）用它，就不必为了取瓦片先落一个文件、再自己做
-/// 文件命名与磁盘缓存。失败回 null 且 `*out_len == 0`。
-///
-/// `ink` / `paper` 见模块文档：`0` = 不修正 / 白纸，`ink` 只替换默认字色。
-///
-/// # Safety
-/// `out_len` 必须指向可写的一个 `size_t`。
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub extern "C" fn eb_plain_scroll_band_bytes(
-    engine: *mut EbEngine,
-    y: f32,
-    height: f32,
-    scale: f32,
-    ink: u32,
-    paper: u32,
-    bold: bool,
-    out_len: *mut usize,
-) -> *mut u8 {
-    if out_len.is_null() {
-        return std::ptr::null_mut();
-    }
-    unsafe { *out_len = 0 };
-    catch_unwind(AssertUnwindSafe(|| {
-        match with_engine(engine, |engine| {
-            engine.scroll_slice(y, height, scale, ink, paper, bold)
-        }) {
-            Some(Ok(bitmap)) => {
-                let (ptr, len) = crate::into_raw(raw_bytes(&bitmap));
-                unsafe { *out_len = len };
-                ptr
-            }
-            Some(Err(error)) => {
-                crate::set_last_error(format!("{error:?}"));
-                std::ptr::null_mut()
-            }
-            None => std::ptr::null_mut(),
-        }
-    }))
-    .unwrap_or_else(|_| {
-        crate::set_last_error("内部 panic");
-        std::ptr::null_mut()
-    })
-}
-
-/// 全书流坐标 → 原文位置（跨章）。
-#[no_mangle]
-pub extern "C" fn eb_plain_scroll_hit(engine: *mut EbEngine, x: f32, y: f32) -> EbScrollLoc {
-    let none = EbScrollLoc {
-        spine: -1,
-        line: 0,
-        byte: 0,
-        y: 0.0,
-    };
-    with_engine(engine, |engine| engine.scroll_hit(x, y))
-        .and_then(Result::ok)
-        .flatten()
-        .map_or(none, |hit| EbScrollLoc {
-            spine: hit.spine as i32,
-            line: hit.line,
-            byte: hit.byte,
-            y: hit.y,
-        })
-}
-
-/// 行号 → 全书流坐标（行盒顶边）；取不到回 `-1`。
-#[no_mangle]
-pub extern "C" fn eb_plain_scroll_line_y(engine: *mut EbEngine, spine: u32, line: u32) -> f32 {
-    with_engine(engine, |engine| engine.scroll_line_y(spine as usize, line))
-        .and_then(Result::ok)
-        .flatten()
-        .unwrap_or(-1.0)
-}
-
-/// `#fragment` 锚点 → 全书流坐标；这一章没有这个锚点时回 `-1`。
-#[no_mangle]
-pub extern "C" fn eb_plain_scroll_anchor_y(
-    engine: *mut EbEngine,
-    spine: u32,
-    fragment: *const c_char,
-) -> f32 {
-    let Some(fragment) = c_path(fragment) else {
-        return -1.0;
-    };
-    with_engine(engine, |engine| {
-        engine.scroll_anchor_y(spine as usize, &fragment)
-    })
-    .and_then(Result::ok)
-    .flatten()
-    .unwrap_or(-1.0)
-}
-
-/// 全书流坐标 → 滚动进度 0..=1；出错回 `-1`。首次调用会量完全书。
-#[no_mangle]
-pub extern "C" fn eb_plain_scroll_progress(engine: *mut EbEngine, y: f32) -> f32 {
-    with_engine(engine, |engine| engine.scroll_progress(y))
-        .and_then(Result::ok)
-        .unwrap_or(-1.0)
-}
 
 /// `EQP1` 字节：`"EQP1" | u32 width | u32 height | RGBA8`。
 fn eqp1_bytes(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
@@ -1560,35 +1489,6 @@ pub extern "C" fn eb_plain_page_bytes(
     let Some(bitmap) =
         with_engine(engine, |core| core.bitmap(page, scale, ink, paper, bold)).and_then(Result::ok)
     else {
-        return std::ptr::null_mut();
-    };
-    let (ptr, len) = crate::into_raw(raw_bytes(&bitmap));
-    unsafe { *out_len = len };
-    ptr
-}
-
-/// 当前页一段 `EQP1` 字节（滚动分页模式）。宿主用 `eb_free` 释放。
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-#[no_mangle]
-pub extern "C" fn eb_plain_page_slice_bytes(
-    engine: *mut EbEngine,
-    page: u32,
-    y: f32,
-    height: f32,
-    scale: f32,
-    ink: u32,
-    paper: u32,
-    bold: bool,
-    out_len: *mut usize,
-) -> *mut u8 {
-    if out_len.is_null() {
-        return std::ptr::null_mut();
-    }
-    unsafe { *out_len = 0 };
-    let Some(bitmap) = with_engine(engine, |core| {
-        core.bitmap_window(page, y, height, scale, ink, paper, bold)
-    })
-    .and_then(Result::ok) else {
         return std::ptr::null_mut();
     };
     let (ptr, len) = crate::into_raw(raw_bytes(&bitmap));

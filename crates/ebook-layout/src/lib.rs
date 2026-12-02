@@ -117,9 +117,9 @@ pub enum Mode {
     /// 分页：`pages` 覆盖整章，宿主一页一页地翻。
     #[default]
     Paged,
-    /// 滚动：整章排成**一页**，`Page.origin` 为 0，`Page.size.h` 是内容高度。
-    /// 宿主按任意 `y` 取窗口（`ebook_render::paint_window`）画成瓦片。
-    Scroll,
+    /// 连续流：整章排成**一页**，`Page.origin` 为 0，`Page.size.h` 是内容高度。
+    /// 宿主按 `(spine, y)` 取窗口（`ebook_render::paint_flow_part`）画成瓦片。
+    Flow,
 }
 
 /// 一次排版的选项。零值表示“全部走默认”：`Limits` 里为 0 的字段由
@@ -167,19 +167,19 @@ impl LayoutOptions {
         }
     }
 
-    /// 滚动模式：整章一页，页高是实际内容高度。上下留白应由调用方传 0，
-    /// 左右留白仍留在页里；宿主在滚动容器上自己加顶部/底部留白，瓦片之间
+    /// 连续流：整章一页，页高是实际内容高度。上下留白应由调用方传 0，
+    /// 左右留白仍留在页里；宿主在容器上自己加顶部/底部留白，瓦片之间
     /// 才不会出现空白带。
-    pub fn scroll() -> Self {
+    pub fn flow() -> Self {
         Self {
             limits: Limits::default(),
-            mode: Mode::Scroll,
+            mode: Mode::Flow,
             window: None,
             profile: None,
         }
     }
 
-    /// 只排一个块窗口；通常和 `Mode::Scroll` 一起用。
+    /// 只排一个块窗口；通常和 `Mode::Flow` 一起用。
     pub fn window(mut self, from: NodeId, to: NodeId) -> Self {
         self.window = Some(BlockWindow { from, to });
         self
@@ -236,8 +236,8 @@ impl Layout {
     /// 与前两个入口相同，但盒树 + 断行 + 整形可以跨调用复用。
     ///
     /// 分页依赖页高，断行只依赖可用宽度：所以**换个页高、换个模式**（分页 ↔
-    /// 滚动）而宽度没变时，`flow` 直接命中，只剩分页与组装要跑。落地场景是
-    /// 手机地址栏收起、旋屏、以及宿主切换分页/滚动。
+    /// 连续流）而宽度没变时，`flow` 直接命中，只剩分页与组装要跑。落地场景是
+    /// 手机地址栏收起、旋屏、以及宿主切换分页/连续流。
     ///
     /// `rev` 是调用方的版本号，必须覆盖所有参与排版的**文档与字体字节**：
     /// 同一个 `rev` 下 `doc` 与 `env` 必须逐字节等价。改字、改样式、换字体、
@@ -314,7 +314,7 @@ impl Layout {
             Some(workers) => units_of_parallel(&built.items, workers),
             None => units_of(&built.items),
         };
-        // 滚动模式的页高：整章内容实际占的高度（最后一行/图片/块边框的底边），
+        // 连续流的页高：整章内容实际占的高度（最后一行/图片/块边框的底边），
         // 不是视口高度。块级 padding/border 不在行单元里，所以这里把装饰也
         // 算进去，否则滚动到底部时容器的下边框会被裁掉。
         let mut flow_height = units.iter().map(|unit| unit.y + unit.h).fold(0.0, f32::max);
@@ -341,12 +341,12 @@ impl Layout {
                 limits.max_pages as usize,
                 &typo.page,
             ),
-            Mode::Scroll => paginate::plan_scroll(),
+            Mode::Flow => paginate::plan_flow(),
         };
 
         let page_size = match opts.mode {
             Mode::Paged => content,
-            Mode::Scroll => SizeF::new(content.w, flow_height),
+            Mode::Flow => SizeF::new(content.w, flow_height),
         };
         let mut builder = paginate::PageBuilder::new(page_size, c.margin);
         let mut ops: Vec<Op> = Vec::new();
@@ -533,9 +533,9 @@ impl Layout {
         }
         builder.close(ops.len() as u32, lines.len() as u32);
 
-        // 滚动模式被 `max_lines` 截断时，页高只算真正产出的行，不把没排的
+        // 连续流被 `max_lines` 截断时，页高只算真正产出的行，不把没排的
         // 内容也算进去：宿主拿到的是一个可滚动的真实高度。
-        if opts.mode == Mode::Scroll && truncated {
+        if opts.mode == Mode::Flow && truncated {
             if let Some(page) = builder.pages.first_mut() {
                 page.size.h = lines
                     .iter()
@@ -703,7 +703,7 @@ fn split_decoration(
         Op::Border(border) => border.rect,
         _ => return,
     };
-    if mode == Mode::Scroll || starts.len() <= 1 {
+    if mode == Mode::Flow || starts.len() <= 1 {
         if let Some(first) = out.first_mut() {
             first.push(op.clone());
         }

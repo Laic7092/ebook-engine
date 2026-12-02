@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use ebook_ir::{
     Anchor, AnchorRange, BlockBox, EdgesF, FontId, GlyphBitmap, ImageData, ImageId, LayoutResult,
-    Location, NodeId, PointF, Resources, Rgba8, SizeF, StyledDoc,
+    Location, NodeId, PointF, Resources, Rgba8, SizeF, StyledDoc, Surface,
 };
 use ebook_layout::{
     BlockWindow, FlowCache, Layout, LayoutEnv, LayoutOptions, Mode, NoImageSizes, PageConstraint,
@@ -28,8 +28,8 @@ use ebook_search::{SearchCache, SearchOptions, SearchText};
 
 use crate::heights::{estimate_height, index_key, HeightIndex};
 use crate::types::{
-    Bitmap, EngineError, Limits, Locator, LocatorRange, MemoryUsage, PageBox, ScrollChapter,
-    ScrollLoc, ScrollMetrics, SearchHit, SearchResults, SelectionResult, Style, Viewport,
+    Bitmap, EngineError, FlowChapter, FlowHit, FlowMetrics, FlowPos, Limits, Locator, LocatorRange,
+    MemoryUsage, PageBox, SearchHit, SearchResults, SelectionResult, Style, Viewport,
 };
 
 /// 最近一次排版的产物。交互查询（命中/选区/进度/锚点）只认这一份。
@@ -229,50 +229,55 @@ const CHAPTER_CACHE_MIN: usize = 2;
 /// 重复搜索同一个词时不必重新解析。超出预算按 FIFO 淘汰。
 const SEARCH_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
-/// 连续滚动会话：全书高度索引 + 视口/样式。
+/// 连续滚动的配置与高度缓存。
 ///
-/// 高度是**分层**的：`scroll_begin` 为每章算一个估计值（只看章节字节数），
-/// 滚到某章才用排版结果替换该章的估计值。所以：
-/// - `scroll_total_height()` 不再排整本书；
-/// - `scroll_slice` / `scroll_hit` 只排相交的章；
-/// - 实测值可以导出/导入，下次打开直接恢复精度。
-struct ScrollSession {
+/// 这里**没有位置**：位置是 `FlowPos`，由宿主保存。高度表只服务滚动条/进度
+/// 条，估计值不会被用来定位内容。
+struct FlowState {
     viewport: Viewport,
     style: Style,
     font_rev: u32,
-    index: HeightIndex,
+    heights: HeightIndex,
 }
 
-impl ScrollSession {
-    fn new(viewport: Viewport, style: Style, font_rev: u32, index: HeightIndex) -> Self {
+impl FlowState {
+    fn new(viewport: Viewport, style: Style, font_rev: u32, heights: HeightIndex) -> Self {
         Self {
             viewport,
             style,
             font_rev,
-            index,
+            heights,
         }
     }
 
     fn count(&self) -> usize {
-        self.index.len()
+        self.heights.len()
     }
 
     fn matches(&self, viewport: Viewport, style: Style, font_rev: u32, count: usize) -> bool {
         self.viewport == viewport
             && self.style == style
             && self.font_rev == font_rev
-            && self.index.len() == count
+            && self.heights.len() == count
     }
 
-    fn chapter(&self, index: usize) -> ScrollChapter {
-        ScrollChapter {
-            spine: index,
-            top: self.index.top(index),
-            height: self.index.height(index),
-            ok: self.index.error(index).is_none(),
-            estimated: !self.index.is_measured(index),
+    fn chapter(&self, index: usize) -> FlowChapter {
+        FlowChapter {
+            spine: index as u32,
+            height: self.heights.height(index),
+            ok: self.heights.error(index).is_none(),
+            estimated: !self.heights.is_measured(index),
         }
     }
+}
+
+/// 一屏里的一段：哪一章的哪一段画到视口的哪个位置。
+#[derive(Clone, Copy, Debug)]
+struct FlowSegment {
+    spine: usize,
+    src_y: f32,
+    dst_y: f32,
+    height: f32,
 }
 
 /// 已打开的书。两种格式共用排版、字体、交互查询，只在"章从哪来、资产怎么取、
@@ -365,10 +370,10 @@ pub struct Engine {
     fingerprint: u64,
     font: Option<FontBook>,
     last: Option<LastLayout>,
-    /// 已经排过、暂时不在 `last` 里的章（滚动会话跨章用，LRU）。
+    /// 已经排过、暂时不在 `last` 里的章（flow 会话跨章用，LRU）。
     chapters: Vec<LastLayout>,
-    /// 连续滚动会话；`None` 表示还没开始。
-    scroll: Option<ScrollSession>,
+    /// 连续滚动配置与高度缓存；`None` 表示还没开始 flow 会话。
+    flow: Option<FlowState>,
     last_error: Option<String>,
     font_error: Option<String>,
     images: ImageCache,
@@ -414,7 +419,7 @@ impl Engine {
             font: None,
             last: None,
             chapters: Vec::new(),
-            scroll: None,
+            flow: None,
             last_error: None,
             font_error: None,
             images: ImageCache::default(),
@@ -440,7 +445,7 @@ impl Engine {
             font: None,
             last: None,
             chapters: Vec::new(),
-            scroll: None,
+            flow: None,
             last_error: None,
             font_error: None,
             images: ImageCache::default(),
@@ -481,9 +486,9 @@ impl Engine {
         };
         self.fingerprint = fingerprint;
         self.invalidate_stream_caches(None);
-        if let Some(session) = self.scroll.as_ref() {
-            let viewport = session.viewport;
-            let style = session.style;
+        if let Some(flow) = self.flow.as_ref() {
+            let viewport = flow.viewport;
+            let style = flow.style;
             let estimate = estimate_height(
                 self.backend.chapter_size(count - 1),
                 viewport,
@@ -491,9 +496,9 @@ impl Engine {
                 viewport.height,
             );
             let key = self.height_key(viewport, style);
-            if let Some(session) = self.scroll.as_mut() {
-                session.index.push_estimate(estimate);
-                session.index.set_key(key);
+            if let Some(flow) = self.flow.as_mut() {
+                flow.heights.push_estimate(estimate);
+                flow.heights.set_key(key);
             }
         }
         Ok(count)
@@ -534,9 +539,9 @@ impl Engine {
         };
         self.fingerprint = fingerprint;
         self.invalidate_stream_caches(Some(index));
-        if let Some(session) = self.scroll.as_ref() {
-            let viewport = session.viewport;
-            let style = session.style;
+        if let Some(flow) = self.flow.as_ref() {
+            let viewport = flow.viewport;
+            let style = flow.style;
             let estimate = estimate_height(
                 self.backend.chapter_size(index),
                 viewport,
@@ -544,9 +549,9 @@ impl Engine {
                 viewport.height,
             );
             let key = self.height_key(viewport, style);
-            if let Some(session) = self.scroll.as_mut() {
-                session.index.invalidate(index, estimate);
-                session.index.set_key(key);
+            if let Some(flow) = self.flow.as_mut() {
+                flow.heights.invalidate(index, estimate);
+                flow.heights.set_key(key);
             }
         }
         Ok(())
@@ -566,7 +571,7 @@ impl Engine {
             }
         };
         self.fingerprint = fingerprint;
-        self.scroll = None;
+        self.flow = None;
         self.invalidate_stream_caches(None);
         let _ = is_empty;
         Ok(())
@@ -666,16 +671,16 @@ impl Engine {
         self.layout_mode(spine, viewport, style, Mode::Paged)
     }
 
-    /// 把一章排成**一整页滚动流**：`Page.origin` 为 0，`Page.size.h` 是内容
-    /// 实际高度。`viewport.height` 不参与切页（它只决定视口宽高比，宿主取
-    /// 窗口用 `bitmap_window`）；上下留白应由调用方传 0，左右留白保留。
-    pub fn layout_scroll(
+    /// 把一章排成**一整页连续流**：`Page.origin` 为 0，`Page.size.h` 是内容
+    /// 实际高度。`viewport.height` 不参与切页（它只决定视口宽高比，宿主用
+    /// `flow_tile` 取窗口）；上下留白应由调用方传 0，左右留白保留。
+    pub fn layout_flow(
         &mut self,
         spine: usize,
         viewport: Viewport,
         style: Style,
     ) -> Result<(), EngineError> {
-        self.layout_mode(spine, viewport, style, Mode::Scroll)
+        self.layout_mode(spine, viewport, style, Mode::Flow)
     }
 
     fn layout_mode(
@@ -824,7 +829,7 @@ impl Engine {
         style: Style,
     ) -> Result<(), EngineError> {
         let window = BlockWindow { from, to };
-        let layout = self.build_layout(spine, Mode::Scroll, viewport, style, Some(window))?;
+        let layout = self.build_layout(spine, Mode::Flow, viewport, style, Some(window))?;
         if let Some(previous) = self.last.replace(layout) {
             self.remember(previous);
         }
@@ -1068,41 +1073,17 @@ impl Engine {
             .collect()
     }
 
-    /// 滚动模式的内容高度（本章流坐标总长）；分页模式/没排版时 0。
-    /// 分页模式请用 `pages()`——每页高度是视口内容盒，不是全书高度。
-    pub fn content_height(&self) -> f32 {
-        let Some(last) = self.last.as_ref() else {
-            return 0.0;
-        };
-        if last.mode != Mode::Scroll {
-            return 0.0;
-        }
-        last.ir.pages.first().map_or(0.0, |page| page.size.h)
-    }
-
-    /// 最近一次排版是不是滚动模式。
-    pub fn is_scroll(&self) -> bool {
-        self.last
-            .as_ref()
-            .is_some_and(|last| last.mode == Mode::Scroll)
-    }
-
     // ------------------------------------------------------- 连续滚动
 
-    /// 开始（或重设）一次**跨章连续滚动**会话。
+    /// 设置 flow 的视口/样式并建立高度估计。**不排版任何章，也不保存位置**。
     ///
-    /// 此后用 [`Engine::scroll_slice`] 按全书流坐标取瓦片、[`Engine::scroll_hit`]
-    /// 按流坐标命中、[`Engine::scroll_line_y`] / [`Engine::scroll_anchor_y`]
-    /// 把位置换成该滚到哪。
+    /// 位置由宿主保存为 [`FlowPos`]。这里只做两件事：记住 viewport/style，
+    /// 为每章算一个估计高度（只给滚动条）。上下 inset 置 0：滚动容器的上下
+    /// 留白由宿主负责，左右留白仍留在章里。
     ///
-    /// 这里**不排任何章**：只读 zip 中央目录/切章区间，为每章算一个估计高度。
-    /// 滚动条可以立刻显示；`scroll_chapter` / `scroll_slice` 滚到某章时才排版
-    /// 那一章并用实测值替换估计值。
-    ///
-    /// 上下留白会被置 0（滚动容器自己留，瓦片之间才没有空白带），左右保留。
     /// 同样的视口/样式/字体再调一次不会丢失已实测的高度；字体换了会把实测值
-    /// 退回估计值（旧高度属于旧字体），但**保留会话与滚动位置**。
-    pub fn scroll_begin(
+    /// 退回估计值（旧高度属于旧字体），但保留配置。
+    pub fn flow_begin(
         &mut self,
         mut viewport: Viewport,
         style: Style,
@@ -1114,23 +1095,22 @@ impl Engine {
         viewport.insets.top = 0.0;
         viewport.insets.bottom = 0.0;
         let keep = self
-            .scroll
+            .flow
             .as_ref()
-            .is_some_and(|session| session.matches(viewport, style, self.font_rev, count));
+            .is_some_and(|flow| flow.matches(viewport, style, self.font_rev, count));
         if !keep {
             let estimates = self.estimates(viewport, style);
-            let reuse = self.scroll.as_ref().is_some_and(|session| {
-                session.viewport == viewport && session.style == style && session.count() == count
+            let key = self.height_key(viewport, style);
+            let reuse = self.flow.as_ref().is_some_and(|flow| {
+                flow.viewport == viewport && flow.style == style && flow.count() == count
             });
             if reuse {
                 // 只有字体版本变了：保留章数/视口，实测高度作废、退回估计。
-                let key = self.height_key(viewport, style);
-                let session = self.scroll.as_mut().expect("checked above");
-                session.font_rev = self.font_rev;
-                session.index = HeightIndex::with_estimates(estimates, key);
+                let flow = self.flow.as_mut().expect("checked above");
+                flow.font_rev = self.font_rev;
+                flow.heights = HeightIndex::with_estimates(estimates, key);
             } else {
-                let key = self.height_key(viewport, style);
-                self.scroll = Some(ScrollSession::new(
+                self.flow = Some(FlowState::new(
                     viewport,
                     style,
                     self.font_rev,
@@ -1140,7 +1120,7 @@ impl Engine {
         }
         // 章节缓存可以跨会话复用；参数变了的条目留着只占内存。
         self.chapters.retain(|entry| {
-            entry.mode == Mode::Scroll
+            entry.mode == Mode::Flow
                 && entry.viewport == viewport
                 && entry.style == style
                 && entry.font_rev == self.font_rev
@@ -1148,123 +1128,380 @@ impl Engine {
         Ok(count)
     }
 
-    /// 滚动会话里的一章：起点（全书流坐标）、高度、这一章排没排成功。
-    ///
-    /// 只实测 `index` 这一章，不要求前面的章已经量过。`estimated` 为 `true`
-    /// 表示这一章仍是估计值（排版失败也会被当成“已量过”，避免反复重试）。
-    pub fn scroll_chapter(&mut self, index: usize) -> Result<ScrollChapter, EngineError> {
-        self.scroll_check()?;
+    /// 实测一章的内容高度。只排这一章；失败按 0 高记录，`ok` 会说明。
+    pub fn flow_chapter(&mut self, index: usize) -> Result<FlowChapter, EngineError> {
+        self.flow_check()?;
         let count = self.chapter_count();
         if index >= count {
             return Err(EngineError::ChapterOutOfRange(index as u32));
         }
-        self.scroll_measure(index)?;
-        let session = self.scroll.as_ref().ok_or(EngineError::NoScroll)?;
-        Ok(session.chapter(index))
+        self.flow_measure(index)?;
+        self.flow
+            .as_ref()
+            .map(|flow| flow.chapter(index))
+            .ok_or(EngineError::NoFlow)
     }
 
-    /// 全书章节表。会实测每一章（宿主要分摊开销请逐章 `scroll_chapter`，
-    /// 或者用 [`Engine::scroll_chapters_estimated`] 先拿估计表）。
-    pub fn scroll_chapters(&mut self) -> Result<Vec<ScrollChapter>, EngineError> {
-        self.scroll_check()?;
-        let count = self.chapter_count();
-        for index in 0..count {
-            self.scroll_measure(index)?;
+    /// 一章的估计高度，不排版。
+    pub fn flow_estimate(&mut self, index: usize) -> Result<FlowChapter, EngineError> {
+        self.flow_check()?;
+        let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
+        if index >= flow.count() {
+            return Err(EngineError::ChapterOutOfRange(index as u32));
         }
-        let session = self.scroll.as_ref().ok_or(EngineError::NoScroll)?;
-        Ok((0..count).map(|index| session.chapter(index)).collect())
+        Ok(flow.chapter(index))
     }
 
-    /// 全书章节表，但不触发排版：没实测的章用估计高度。
-    pub fn scroll_chapters_estimated(&mut self) -> Result<Vec<ScrollChapter>, EngineError> {
-        self.scroll_check()?;
-        let session = self.scroll.as_ref().ok_or(EngineError::NoScroll)?;
-        Ok((0..session.count())
-            .map(|index| session.chapter(index))
-            .collect())
+    /// 全书章节表，会实测每一章。
+    pub fn flow_chapters(&mut self) -> Result<Vec<FlowChapter>, EngineError> {
+        self.flow_check()?;
+        let count = self.chapter_count();
+        let mut out = Vec::with_capacity(count);
+        for index in 0..count {
+            self.flow_measure(index)?;
+            let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
+            out.push(flow.chapter(index));
+        }
+        Ok(out)
     }
 
-    /// 高度索引的当前状态：总高、已实测章数、总章数。
-    pub fn scroll_metrics(&mut self) -> Result<ScrollMetrics, EngineError> {
-        self.scroll_check()?;
-        let session = self.scroll.as_ref().ok_or(EngineError::NoScroll)?;
-        Ok(ScrollMetrics {
-            total: session.index.total(),
-            measured: session.index.measured_count() as u32,
-            count: session.count() as u32,
+    /// 全书章节表，但不排版：未实测的章用估计高度。
+    pub fn flow_chapters_estimated(&mut self) -> Result<Vec<FlowChapter>, EngineError> {
+        self.flow_check()?;
+        let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
+        Ok((0..flow.count()).map(|index| flow.chapter(index)).collect())
+    }
+
+    /// 高度索引的当前状态：估计总高、已实测章数、总章数。
+    pub fn flow_metrics(&mut self) -> Result<FlowMetrics, EngineError> {
+        self.flow_check()?;
+        let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
+        Ok(FlowMetrics {
+            total_estimate: flow.heights.total(),
+            measured: flow.heights.measured_count() as u32,
+            count: flow.count() as u32,
         })
     }
 
-    /// 导出已实测的高度表（键含书指纹/视口/样式/字体版本）。宿主持久化它，
-    /// 下次打开 `scroll_begin` 后 `scroll_index_import`，滚动条直接是上次的精度。
-    pub fn scroll_index_export(&mut self) -> Result<Vec<u8>, EngineError> {
-        self.scroll_check()?;
-        let session = self.scroll.as_ref().ok_or(EngineError::NoScroll)?;
-        Ok(session.index.export())
+    /// 全书估计总高（滚动条 contentSize）。**不排整本书**。
+    pub fn flow_total_estimate(&mut self) -> Result<f32, EngineError> {
+        self.flow_check()?;
+        let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
+        Ok(flow.heights.total())
+    }
+
+    /// 导出已实测的高度表。键含书指纹/视口/样式/字体版本。
+    pub fn flow_index_export(&mut self) -> Result<Vec<u8>, EngineError> {
+        self.flow_check()?;
+        let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
+        Ok(flow.heights.export())
     }
 
     /// 导入高度表。键或章数不匹配时返回 `false`，不部分应用。
-    pub fn scroll_index_import(&mut self, bytes: &[u8]) -> Result<bool, EngineError> {
-        self.scroll_check()?;
-        let session = self.scroll.as_mut().ok_or(EngineError::NoScroll)?;
-        Ok(session.index.import(bytes))
+    pub fn flow_index_import(&mut self, bytes: &[u8]) -> Result<bool, EngineError> {
+        self.flow_check()?;
+        let flow = self.flow.as_mut().ok_or(EngineError::NoFlow)?;
+        Ok(flow.heights.import(bytes))
     }
 
-    /// 全书流坐标总长（滚动容器的 contentSize）。
-    ///
-    /// 这是当前索引的总和：已实测的章用实测值，其余用估计值。**不会排整本书**。
-    /// 需要精确值就逐章 `scroll_chapter` 或用 [`Engine::scroll_chapters`]。
-    pub fn scroll_total_height(&mut self) -> Result<f32, EngineError> {
-        self.scroll_check()?;
-        let session = self.scroll.as_ref().ok_or(EngineError::NoScroll)?;
-        Ok(session.index.total())
+    /// 位置规范化：把 `y` 折回 `[0, height)`。只测相邻章。
+    pub fn flow_normalize(&mut self, pos: FlowPos) -> Result<FlowPos, EngineError> {
+        self.flow_check()?;
+        let count = self.chapter_count();
+        if count == 0 {
+            return Err(EngineError::NoBook);
+        }
+        let mut spine = pos.spine as usize;
+        if spine >= count {
+            spine = count - 1;
+        }
+        let mut y = if pos.y.is_finite() { pos.y } else { 0.0 };
+
+        // 向前走：y < 0 时用上一章的高度补。
+        let mut steps = 0usize;
+        while y < 0.0 && spine > 0 {
+            spine -= 1;
+            let h = self.flow_exact_height(spine)?;
+            y += h;
+            steps += 1;
+            if steps > count {
+                break;
+            }
+        }
+        if y < 0.0 {
+            y = 0.0;
+        }
+
+        // 向后走：y >= 本章高度时减去本章，进入下一章。
+        let mut steps = 0usize;
+        loop {
+            let h = self.flow_exact_height(spine)?;
+            if h <= 0.0 {
+                if spine + 1 < count {
+                    spine += 1;
+                    steps += 1;
+                    if steps > count {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+            if y < h {
+                break;
+            }
+            if spine + 1 >= count {
+                y = h;
+                break;
+            }
+            y -= h;
+            spine += 1;
+            steps += 1;
+            if steps > count {
+                break;
+            }
+        }
+
+        Ok(FlowPos {
+            spine: spine as u32,
+            y,
+        })
     }
 
-    /// 全书流坐标 `y` 落在哪一章：返回章下标与该章起点。不触发排版。
-    pub fn scroll_spine_at(&mut self, y: f32) -> Result<Option<(usize, f32)>, EngineError> {
-        self.scroll_check()?;
-        let Some(index) = self.scroll_index_at(y)? else {
+    /// 从 `pos` 步进 `dy` 点。宿主自己做手势/跟手滑动时用它；跨章会测相邻章。
+    pub fn flow_advance(&mut self, pos: FlowPos, dy: f32) -> Result<FlowPos, EngineError> {
+        let pos = self.flow_normalize(pos)?;
+        let count = self.chapter_count();
+        let mut spine = pos.spine as usize;
+        let mut y = pos.y;
+        if !dy.is_finite() || dy == 0.0 {
+            return Ok(FlowPos {
+                spine: spine as u32,
+                y,
+            });
+        }
+        if dy > 0.0 {
+            y += dy;
+            let mut steps = 0usize;
+            loop {
+                let h = self.flow_exact_height(spine)?;
+                if y < h || spine + 1 >= count {
+                    break;
+                }
+                y -= h;
+                spine += 1;
+                steps += 1;
+                if steps > count {
+                    break;
+                }
+            }
+            let h = self.flow_exact_height(spine)?;
+            if y > h {
+                y = h;
+            }
+        } else {
+            y += dy;
+            while y < 0.0 && spine > 0 {
+                spine -= 1;
+                y += self.flow_exact_height(spine)?;
+            }
+            if y < 0.0 {
+                y = 0.0;
+            }
+        }
+        Ok(FlowPos {
+            spine: spine as u32,
+            y,
+        })
+    }
+
+    /// 位置 → 估计全书偏移。只给滚动条/进度条，不参与内容定位。
+    pub fn flow_offset(&mut self, pos: FlowPos) -> Result<f32, EngineError> {
+        let pos = self.flow_normalize(pos)?;
+        self.flow_check()?;
+        let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
+        Ok(flow.heights.top(pos.spine as usize) + pos.y)
+    }
+
+    /// 估计全书偏移 → 位置。只给滚动条拖拽；未实测的章用估计值。
+    pub fn flow_pos_at_offset(&mut self, offset: f32) -> Result<FlowPos, EngineError> {
+        self.flow_check()?;
+        let count = self.chapter_count();
+        if count == 0 {
+            return Err(EngineError::NoBook);
+        }
+        let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
+        let total = flow.heights.total();
+        let offset = if offset.is_finite() {
+            offset.clamp(0.0, total.max(0.0))
+        } else {
+            0.0
+        };
+        let Some(spine) = flow.heights.locate(offset) else {
+            let last = count - 1;
+            return Ok(FlowPos {
+                spine: last as u32,
+                y: flow.heights.height(last),
+            });
+        };
+        let top = flow.heights.top(spine);
+        Ok(FlowPos {
+            spine: spine as u32,
+            y: (offset - top).max(0.0),
+        })
+    }
+
+    /// 一屏由哪几段组成。段按 `dst_y` 连续；只向后走。
+    fn flow_window(&mut self, pos: FlowPos, height: f32) -> Result<Vec<FlowSegment>, EngineError> {
+        if !height.is_finite() || height <= 0.0 {
+            return Err(EngineError::Render(format!(
+                "flow window height is not a box: {height}"
+            )));
+        }
+        let pos = self.flow_normalize(pos)?;
+        let count = self.chapter_count();
+        let mut segments = Vec::new();
+        let mut spine = pos.spine as usize;
+        let mut src_y = pos.y.max(0.0);
+        let mut dst_y = 0.0f32;
+        let mut remaining = height;
+        while remaining > 0.0 && spine < count {
+            let h = self.flow_exact_height(spine)?;
+            let take = (h - src_y).max(0.0).min(remaining);
+            if take > 0.0 {
+                segments.push(FlowSegment {
+                    spine,
+                    src_y,
+                    dst_y,
+                    height: take,
+                });
+                dst_y += take;
+                remaining -= take;
+            }
+            spine += 1;
+            src_y = 0.0;
+        }
+        Ok(segments)
+    }
+
+    /// 位置 + 视口内点 → 原文位置。`viewport_y` 以视口顶边为 0。
+    pub fn flow_hit(
+        &mut self,
+        pos: FlowPos,
+        x: f32,
+        viewport_y: f32,
+    ) -> Result<Option<FlowHit>, EngineError> {
+        let (viewport, style) = self.flow_config()?;
+        let height = viewport.height;
+        let segments = self.flow_window(pos, height)?;
+        let viewport_y = if viewport_y.is_finite() {
+            viewport_y.max(0.0)
+        } else {
+            0.0
+        };
+        let Some(segment) = segments.iter().find(|segment| {
+            viewport_y >= segment.dst_y && viewport_y < segment.dst_y + segment.height
+        }) else {
             return Ok(None);
         };
-        let top = self
-            .scroll
-            .as_ref()
-            .map_or(0.0, |session| session.index.top(index));
-        Ok(Some((index, top)))
+        let local_y = segment.src_y + (viewport_y - segment.dst_y);
+        self.focus(segment.spine, Mode::Flow, viewport, style)?;
+        let Some(hit) = self.hit(0, x, local_y) else {
+            return Ok(None);
+        };
+        let line_y = self.flow_line_y(0, hit.line).unwrap_or(local_y);
+        Ok(Some(FlowHit {
+            spine: segment.spine as u32,
+            line: hit.line,
+            byte: hit.byte,
+            y: line_y,
+        }))
     }
 
-    /// 光栅化整个滚动容器里的一段：`y`/`height` 是**全书流坐标**，跨章也画。
-    ///
-    /// 一种调用搞定一屏（或一枚瓦片）：引擎自己找出涉及的章、分别光栅化再拼
-    /// 到同一张位图，章缝不会错行。内容之外的区域是纸色。
-    ///
-    /// `y` 先按当前高度索引换算成「章 + 章内偏移」再排版该章：实测让总高变化
-    /// 时，同一块内容不会因为前面某章高了一行而跳走。宿主如果要绝对稳定，
-    /// 应当用 `scroll_line_y` / `scroll_anchor_y` 维护锚点。
-    #[allow(clippy::too_many_arguments)]
-    pub fn scroll_slice(
+    /// 行号 → 位置（行盒顶边）。目录/链接跳转用它。
+    pub fn flow_line(&mut self, spine: usize, line: u32) -> Result<Option<FlowPos>, EngineError> {
+        let (viewport, style) = self.flow_config()?;
+        let count = self.chapter_count();
+        if spine >= count {
+            return Err(EngineError::ChapterOutOfRange(spine as u32));
+        }
+        self.flow_measure(spine)?;
+        self.focus(spine, Mode::Flow, viewport, style)?;
+        Ok(self.flow_line_y(0, line).map(|y| FlowPos {
+            spine: spine as u32,
+            y,
+        }))
+    }
+
+    /// `#fragment` 锚点 → 位置（行盒顶边）。这一章没有这个锚点时返回 `None`。
+    pub fn flow_anchor(
         &mut self,
-        y: f32,
+        spine: usize,
+        fragment: &str,
+    ) -> Result<Option<FlowPos>, EngineError> {
+        let (viewport, style) = self.flow_config()?;
+        let count = self.chapter_count();
+        if spine >= count {
+            return Err(EngineError::ChapterOutOfRange(spine as u32));
+        }
+        self.flow_measure(spine)?;
+        self.focus(spine, Mode::Flow, viewport, style)?;
+        let Some(line) = self.fragment_line(fragment) else {
+            return Ok(None);
+        };
+        Ok(self.flow_line_y(0, line).map(|y| FlowPos {
+            spine: spine as u32,
+            y,
+        }))
+    }
+
+    /// 位置 → 全书进度 0..=1。用当前高度索引，不触发全书排版；只用于进度条。
+    pub fn flow_progress(&mut self, pos: FlowPos) -> Result<f32, EngineError> {
+        let pos = self.flow_normalize(pos)?;
+        self.flow_check()?;
+        let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
+        let total = flow.heights.total();
+        if total <= 0.0 {
+            return Ok(0.0);
+        }
+        let count = flow.count();
+        if pos.spine as usize + 1 == count && pos.y >= flow.heights.height(count - 1) {
+            // 书尾就是 1，不因为前面几章还是估计值而差一点。
+            return Ok(1.0);
+        }
+        let offset = flow.heights.top(pos.spine as usize) + pos.y;
+        Ok((offset / total).clamp(0.0, 1.0))
+    }
+
+    /// 画一屏。`pos` 是视口顶边，`height` 是视口高（点）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn flow_tile(
+        &mut self,
+        pos: FlowPos,
         height: f32,
         scale: f32,
         ink: u32,
         paper: u32,
         bold: bool,
     ) -> Result<Bitmap, EngineError> {
-        // 没有人换代，就不会是 `None`。
         Ok(self
-            .scroll_slice_with(y, height, scale, ink, paper, bold, WindowOptions::default())?
+            .flow_tile_with(
+                pos,
+                height,
+                scale,
+                ink,
+                paper,
+                bold,
+                WindowOptions::default(),
+            )?
             .expect("an uncancelled window draws"))
     }
 
-    /// 同 [`Engine::scroll_slice`]，但可以「只画字」或者中途收工。
-    ///
-    /// `Ok(None)` 表示宿主在半路换了代（读者已经滑到别处），这块带子不再算数：
-    /// 画出来的东西不能落盘，否则屏幕上会停着一段没人要的位置。
+    /// 同 [`Engine::flow_tile`]，但可以“只画字”或者中途收工。
     #[allow(clippy::too_many_arguments)]
-    pub fn scroll_slice_with(
+    pub fn flow_tile_with(
         &mut self,
-        y: f32,
+        pos: FlowPos,
         height: f32,
         scale: f32,
         ink: u32,
@@ -1272,27 +1509,24 @@ impl Engine {
         bold: bool,
         opts: WindowOptions<'_>,
     ) -> Result<Option<Bitmap>, EngineError> {
-        if !y.is_finite() || !height.is_finite() || height <= 0.0 {
+        if !height.is_finite() || height <= 0.0 {
             return Err(EngineError::Render(format!(
-                "window {y}+{height} is not a box"
+                "flow window height is not a box: {height}"
             )));
         }
-        self.scroll_check()?;
+        let (viewport, style) = self.flow_config()?;
         let scale = if scale.is_finite() && scale > 0.0 {
             scale.clamp(0.25, 4.0)
         } else {
             1.0
         };
-        let viewport = self
-            .scroll
-            .as_ref()
-            .map(|session| session.viewport)
-            .ok_or(EngineError::NoScroll)?;
-        let style = self
-            .scroll
-            .as_ref()
-            .map(|session| session.style)
-            .ok_or(EngineError::NoScroll)?;
+        // 视口顶边对齐到设备像素：相邻瓦片的字形亚像素相位相同。
+        let pos = self.flow_normalize(pos)?;
+        let pos = FlowPos {
+            spine: pos.spine,
+            y: (pos.y * scale).round() / scale,
+        };
+        let segments = self.flow_window(pos, height)?;
         let width = (viewport.width * scale).round().max(1.0) as u32;
         let rows = (height * scale).round().max(1.0) as u32;
         if (width as u64) * (rows as u64) > self.limits.max_page_pixels {
@@ -1301,335 +1535,165 @@ impl Engine {
                 height: rows,
             });
         }
-        // 先把整块铺成纸色：章节没覆盖到的行（章缝、末尾空白）就是纸。
-        let empty = if paper == 0 {
+
+        let mut surface = RgbaSurface::new(width, rows);
+        if ink != 0 {
+            surface.set_tone(Some(Tone::text(unpack_rgba(ink))));
+        }
+        surface.clear(if paper == 0 {
             Rgba8::WHITE
         } else {
             unpack_rgba(paper)
-        };
-        let mut out = Bitmap {
-            width,
-            height: rows,
-            rgba: Vec::with_capacity(width as usize * rows as usize * 4),
-        };
-        let pixel = [empty.r, empty.g, empty.b, empty.a];
-        for _ in 0..(width as usize * rows as usize) {
-            out.rgba.extend_from_slice(&pixel);
-        }
+        });
 
-        // 起点对齐设备像素：相邻两章的边界行由同一公式算出，不会重一行/漏一行。
-        let y = ((y.max(0.0) * scale).round() / scale).max(0.0);
-        let count = self.chapter_count();
-        // 绝对 y →（章，章内偏移）。只实测这一章；它前面的章仍可用估计值。
-        let Some(first) = self.scroll_index_at(y)? else {
-            return Ok(Some(out));
-        };
-        let local = {
-            let session = self.scroll.as_ref().ok_or(EngineError::NoScroll)?;
-            (y - session.index.top(first)).max(0.0)
-        };
-        self.scroll_measure(first)?;
-        let (y, mut index) = {
-            let session = self.scroll.as_ref().ok_or(EngineError::NoScroll)?;
-            let height = session.index.height(first).max(0.0);
-            let local = local.min(height);
-            let y = session.index.top(first) + local;
-            (y, session.index.locate(y).unwrap_or(count))
-        };
-
-        let stride = width as usize * 4;
-        while index < count {
-            // 宿主已经换了代：这一块不用画完，剩下的章不必再排版。
+        for segment in segments {
             if opts.cancel.is_some_and(|cancel| cancel.is_cancelled()) {
                 return Ok(None);
             }
-            self.scroll_measure(index)?;
-            let (top, chapter_height) = {
-                let session = self.scroll.as_ref().ok_or(EngineError::NoScroll)?;
-                (session.index.top(index), session.index.height(index))
-            };
-            if top >= y + height {
-                break;
+            self.focus(segment.spine, Mode::Flow, viewport, style)?;
+            let layout = self.last.take().ok_or(EngineError::NoLayout)?;
+            if ink != 0 {
+                surface.set_ink_replacing(Some(unpack_rgba(ink)), layout.text_color);
             }
-            let segment_start = top.max(y);
-            let segment_end = (top + chapter_height).min(y + height);
-            if segment_end > segment_start {
-                let row_from = (((segment_start - y) * scale).round() as i64).clamp(0, rows as i64);
-                let row_to =
-                    (((segment_end - y) * scale).round() as i64).clamp(row_from, rows as i64);
-                if row_to > row_from {
-                    let local_top = segment_start - top;
-                    let local_height = (row_to - row_from) as f32 / scale;
-                    self.focus(index, Mode::Scroll, viewport, style)?;
-                    let bitmap = self.bitmap_window_with(
-                        0,
-                        local_top,
-                        local_height,
-                        scale,
-                        ink,
-                        paper,
-                        bold,
-                        opts,
-                    )?;
-                    if bitmap.width == width {
-                        let copy = (bitmap.height as i64).min(row_to - row_from) as usize;
-                        let from = row_from as usize * stride;
-                        let bytes = copy * stride;
-                        if from + bytes <= out.rgba.len() && bitmap.rgba.len() >= bytes {
-                            out.rgba[from..from + bytes].copy_from_slice(&bitmap.rgba[..bytes]);
-                        }
-                    }
-                }
+            {
+                let mut res = PageResources {
+                    font: self.font.as_mut(),
+                    bold,
+                    book: &self.backend,
+                    images: &layout.doc.images,
+                    srcs: Vec::new(),
+                    cache: &mut self.images,
+                    budget: self.limits.image_cache_bytes,
+                    decoded: 0,
+                };
+                let mut scaled = ScaledSurface::new(&mut surface, scale);
+                ebook_render::paint_flow_part(
+                    &layout.ir,
+                    0,
+                    segment.src_y,
+                    segment.height,
+                    segment.dst_y,
+                    &mut scaled,
+                    &mut res,
+                    opts,
+                )
+                .map_err(|_| EngineError::Render(format!("flow spine {}", segment.spine)))?;
             }
-            if top + chapter_height >= y + height {
-                break;
-            }
-            index += 1;
+            self.last = Some(layout);
         }
-        if opts.cancel.is_some_and(|cancel| cancel.is_cancelled()) {
-            return Ok(None);
-        }
-        Ok(Some(out))
+        surface.finish();
+        Ok(Some(Bitmap {
+            width,
+            height: rows,
+            rgba: surface.into_rgba(),
+        }))
     }
 
-    /// 预热一块带子里的图片：解码到缓存，不画。
-    ///
-    /// 画带子时一张全屏图要解几十毫秒，而引擎一次只画一块 —— 读者滑到那张
-    /// 图的那一刻，就是他等一次解码的那一刻。先解好放进缓存，画的时候就只剩
-    /// 一次拷贝，滑动途中不会再为一张图停下来。
-    ///
-    /// 和 `scroll_slice` 一样按绝对 y 找章、只实测碰到的那一章；返回这次**真
-    /// 解了**几张图（已经在缓存里的算 0，所以同一块带子再问一次是 0）。
-    pub fn scroll_prefetch(
+    /// 预热一屏里的图片：解码进缓存，不画。返回这次真解了几张。
+    pub fn flow_prefetch(
         &mut self,
-        y: f32,
+        pos: FlowPos,
         height: f32,
         scale: f32,
     ) -> Result<usize, EngineError> {
-        if !y.is_finite() || !height.is_finite() || height <= 0.0 {
-            return Err(EngineError::Render(format!(
-                "window {y}+{height} is not a box"
-            )));
-        }
-        self.scroll_check()?;
+        let (viewport, style) = self.flow_config()?;
         let scale = if scale.is_finite() && scale > 0.0 {
             scale.clamp(0.25, 4.0)
         } else {
             1.0
         };
-        let viewport = self
-            .scroll
-            .as_ref()
-            .map(|session| session.viewport)
-            .ok_or(EngineError::NoScroll)?;
-        let style = self
-            .scroll
-            .as_ref()
-            .map(|session| session.style)
-            .ok_or(EngineError::NoScroll)?;
-        let y = ((y.max(0.0) * scale).round() / scale).max(0.0);
-        let count = self.chapter_count();
-        let Some(mut index) = self.scroll_index_at(y)? else {
-            return Ok(0);
+        let pos = self.flow_normalize(pos)?;
+        let pos = FlowPos {
+            spine: pos.spine,
+            y: (pos.y * scale).round() / scale,
         };
+        let segments = self.flow_window(pos, height)?;
         let mut warmed = 0;
-        while index < count {
-            self.scroll_measure(index)?;
-            let (top, chapter_height) = {
-                let session = self.scroll.as_ref().ok_or(EngineError::NoScroll)?;
-                (session.index.top(index), session.index.height(index))
-            };
-            if top >= y + height {
-                break;
-            }
-            let segment_start = top.max(y);
-            let segment_end = (top + chapter_height).min(y + height);
-            if segment_end > segment_start {
-                self.focus(index, Mode::Scroll, viewport, style)?;
-                warmed += self.prefetch_window(
-                    0,
-                    segment_start - top,
-                    segment_end - segment_start,
-                    scale,
-                )?;
-            }
-            if top + chapter_height >= y + height {
-                break;
-            }
-            index += 1;
+        for segment in segments {
+            self.focus(segment.spine, Mode::Flow, viewport, style)?;
+            let layout = self.last.take().ok_or(EngineError::NoLayout)?;
+            let part = prefetch_bitmap(
+                &layout,
+                &self.backend,
+                &mut self.images,
+                self.limits,
+                0,
+                segment.src_y,
+                segment.height,
+                scale,
+            );
+            self.last = Some(layout);
+            warmed += part?;
         }
         Ok(warmed)
     }
 
-    /// 当前页一段窗口里的图片，解码进缓存（不画）。
-    fn prefetch_window(
-        &mut self,
-        page: u32,
-        top: f32,
-        height: f32,
-        scale: f32,
-    ) -> Result<usize, EngineError> {
-        let layout = self.last.take().ok_or(EngineError::NoLayout)?;
-        let result = prefetch_bitmap(
-            &layout,
-            &self.backend,
-            &mut self.images,
-            self.limits,
-            page,
-            top,
-            height,
-            scale,
-        );
-        self.last = Some(layout);
-        result
+    /// flow 配置是否还在（字体换过之后会自动退回估计值，不会丢弃配置）。
+    pub fn has_flow(&self) -> bool {
+        self.flow.is_some()
     }
 
-    /// 全书流坐标 → 原文位置（跨章）。`y` 落在章与章之间的空白时按该章末尾算。
-    pub fn scroll_hit(&mut self, x: f32, y: f32) -> Result<Option<ScrollLoc>, EngineError> {
-        self.scroll_check()?;
-        let y = if y.is_finite() { y.max(0.0) } else { 0.0 };
-        let Some(index) = self.scroll_index_at(y)? else {
-            return Ok(None);
+    fn flow_config(&self) -> Result<(Viewport, Style), EngineError> {
+        let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
+        Ok((flow.viewport, flow.style))
+    }
+
+    fn flow_check(&mut self) -> Result<(), EngineError> {
+        let Some(flow) = self.flow.as_ref() else {
+            return Err(EngineError::NoFlow);
         };
-        self.scroll_measure(index)?;
-        let (top, height, viewport, style) = {
-            let session = self.scroll.as_ref().ok_or(EngineError::NoScroll)?;
-            (
-                session.index.top(index),
-                session.index.height(index),
-                session.viewport,
-                session.style,
-            )
-        };
-        self.focus(index, Mode::Scroll, viewport, style)?;
-        let local = (y - top).clamp(0.0, height.max(0.0));
-        let Some(hit) = self.hit(0, x, local) else {
-            return Ok(None);
-        };
-        let line_top = self.flow_line_y(0, hit.line).unwrap_or(local);
-        Ok(Some(ScrollLoc {
-            spine: index,
-            line: hit.line,
-            byte: hit.byte,
-            y: top + line_top,
-        }))
-    }
-
-    /// 行号 → 全书流坐标（行盒顶边）。滚动到某行就用它。
-    ///
-    /// 只实测 `spine` 这一章；它前面的章即使还是估计值也不影响返回值之外的章。
-    pub fn scroll_line_y(&mut self, spine: usize, line: u32) -> Result<Option<f32>, EngineError> {
-        let top = self.scroll_focus(spine)?;
-        Ok(self.flow_line_y(0, line).map(|y| top + y))
-    }
-
-    /// `#fragment` 锚点 → 全书流坐标（行盒顶边）。目录/书内链接跳转用它；
-    /// 这一章没有这个锚点时返回 `None`。
-    pub fn scroll_anchor_y(
-        &mut self,
-        spine: usize,
-        fragment: &str,
-    ) -> Result<Option<f32>, EngineError> {
-        let top = self.scroll_focus(spine)?;
-        let Some(line) = self.fragment_line(fragment) else {
-            return Ok(None);
-        };
-        Ok(self.flow_line_y(0, line).map(|y| top + y))
-    }
-
-    /// 全书流坐标 → 滚动进度 0..=1。用当前高度索引，不触发全书排版。
-    pub fn scroll_progress(&mut self, y: f32) -> Result<f32, EngineError> {
-        let total = self.scroll_total_height()?;
-        if total <= 0.0 || !y.is_finite() {
-            return Ok(0.0);
-        }
-        Ok((y / total).clamp(0.0, 1.0))
-    }
-
-    /// 滚动会话是否还在（字体换过之后会自动退回估计值，不会丢弃会话）。
-    pub fn has_scroll_session(&self) -> bool {
-        self.scroll.is_some()
-    }
-
-    fn scroll_check(&mut self) -> Result<(), EngineError> {
-        let Some(session) = self.scroll.as_ref() else {
-            return Err(EngineError::NoScroll);
-        };
-        if session.font_rev == self.font_rev {
+        if flow.font_rev == self.font_rev {
             return Ok(());
         }
-        // 字体变了：实测高度不可信，但会话/视口/滚动位置还在。退回估计值，
-        // 实测过的章会在下次滚到时重新量。
-        let viewport = session.viewport;
-        let style = session.style;
+        // 字体变了：实测高度不可信，但配置还在。退回估计值，重新量。
+        let viewport = flow.viewport;
+        let style = flow.style;
         let estimates = self.estimates(viewport, style);
         let key = self.height_key(viewport, style);
-        if let Some(session) = self.scroll.as_mut() {
-            session.font_rev = self.font_rev;
-            session.index = HeightIndex::with_estimates(estimates, key);
+        if let Some(flow) = self.flow.as_mut() {
+            flow.font_rev = self.font_rev;
+            flow.heights = HeightIndex::with_estimates(estimates, key);
         }
         Ok(())
     }
 
     /// 实测一章。只排这一章；失败按 0 高记录，不向调用方传播（`ok` 会说明）。
-    fn scroll_measure(&mut self, index: usize) -> Result<(), EngineError> {
-        self.scroll_check()?;
+    fn flow_measure(&mut self, index: usize) -> Result<(), EngineError> {
+        self.flow_check()?;
         let count = self.chapter_count();
         if index >= count {
             return Err(EngineError::ChapterOutOfRange(index as u32));
         }
         let (viewport, style, measured) = {
-            let session = self.scroll.as_ref().ok_or(EngineError::NoScroll)?;
-            (
-                session.viewport,
-                session.style,
-                session.index.is_measured(index),
-            )
+            let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
+            (flow.viewport, flow.style, flow.heights.is_measured(index))
         };
         if measured {
             return Ok(());
         }
-        let height = match self.focus(index, Mode::Scroll, viewport, style) {
+        let height = match self.focus(index, Mode::Flow, viewport, style) {
             Ok(()) => self
                 .last
                 .as_ref()
                 .and_then(|last| last.ir.pages.first())
-                .map_or(0.0, |page| ceil_to_viewport(page.size.h, viewport.height)),
+                .map_or(0.0, |page| page.size.h),
             Err(error) => {
-                if let Some(session) = self.scroll.as_mut() {
-                    session.index.set_error(index, error.to_string());
+                if let Some(flow) = self.flow.as_mut() {
+                    flow.heights.set_error(index, error.to_string());
                 }
                 return Ok(());
             }
         };
-        if let Some(session) = self.scroll.as_mut() {
-            session.index.set_measured(index, height);
+        if let Some(flow) = self.flow.as_mut() {
+            flow.heights.set_measured(index, height);
         }
         Ok(())
     }
 
-    /// 流坐标 `y` 落在哪一章。纯索引查询，不排版。
-    fn scroll_index_at(&mut self, y: f32) -> Result<Option<usize>, EngineError> {
-        self.scroll_check()?;
-        let y = if y.is_finite() { y.max(0.0) } else { 0.0 };
-        let session = self.scroll.as_ref().ok_or(EngineError::NoScroll)?;
-        Ok(session.index.locate(y))
-    }
-
-    /// 排版/聚焦一章并返回它在全书流坐标里的起点。
-    fn scroll_focus(&mut self, spine: usize) -> Result<f32, EngineError> {
-        self.scroll_check()?;
-        let count = self.chapter_count();
-        if spine >= count {
-            return Err(EngineError::ChapterOutOfRange(spine as u32));
-        }
-        self.scroll_measure(spine)?;
-        let (top, viewport, style) = {
-            let session = self.scroll.as_ref().ok_or(EngineError::NoScroll)?;
-            (session.index.top(spine), session.viewport, session.style)
-        };
-        self.focus(spine, Mode::Scroll, viewport, style)?;
-        Ok(top)
+    fn flow_exact_height(&mut self, index: usize) -> Result<f32, EngineError> {
+        self.flow_measure(index)?;
+        let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
+        Ok(flow.heights.height(index))
     }
 
     /// 为全书每一章算一个初始高度。只看章节字节数 + 视口 + 样式，不解压正文。
@@ -1680,82 +1744,10 @@ impl Engine {
             &mut self.images,
             self.limits,
             page,
-            None,
             scale,
             ink,
             paper,
             bold,
-            WindowOptions::default(),
-        );
-        self.last = Some(layout);
-        result
-    }
-
-    /// 光栅化**流坐标窗口**：从 `top` 起、`height` 点高的一片。
-    ///
-    /// 滚动模式的一枚瓦片就是它：`top` 是瓦片在本章流坐标里的起点，
-    /// surface 只有瓦片高，不会分配整章位图。宽度仍是整页宽。
-    /// `height` 不要求是视口高；同一个函数也可画分页页面的一段（分页页的
-    /// 内容 y 从 `page.origin` 起，宿主可先取 `pages()` 再换算）。
-    ///
-    /// 起点会对齐到设备像素栅格（偏差不超过半个设备像素）：相邻瓦片的字形
-    /// 亚像素相位因此相同，滚动时字形光栅缓存才能命中。
-    #[allow(clippy::too_many_arguments)]
-    pub fn bitmap_window(
-        &mut self,
-        page: u32,
-        top: f32,
-        height: f32,
-        scale: f32,
-        ink: u32,
-        paper: u32,
-        bold: bool,
-    ) -> Result<Bitmap, EngineError> {
-        self.bitmap_window_with(
-            page,
-            top,
-            height,
-            scale,
-            ink,
-            paper,
-            bold,
-            WindowOptions::default(),
-        )
-    }
-
-    /// 同 [`Engine::bitmap_window`]，但可以只画字、或者中途收工（见
-    /// [`WindowOptions`]）。
-    #[allow(clippy::too_many_arguments)]
-    pub fn bitmap_window_with(
-        &mut self,
-        page: u32,
-        top: f32,
-        height: f32,
-        scale: f32,
-        ink: u32,
-        paper: u32,
-        bold: bool,
-        opts: WindowOptions<'_>,
-    ) -> Result<Bitmap, EngineError> {
-        if !top.is_finite() || !height.is_finite() || height <= 0.0 {
-            return Err(EngineError::Render(format!(
-                "window {top}+{height} is not a box"
-            )));
-        }
-        let layout = self.last.take().ok_or(EngineError::NoLayout)?;
-        let result = render_bitmap(
-            &layout,
-            &mut self.font,
-            &self.backend,
-            &mut self.images,
-            self.limits,
-            page,
-            Some((top.max(0.0), height)),
-            scale,
-            ink,
-            paper,
-            bold,
-            opts,
         );
         self.last = Some(layout);
         result
@@ -2046,20 +2038,9 @@ fn unpack_rgba(value: u32) -> Rgba8 {
     )
 }
 
-/// 滚动列里的章高按视口高向上取整：每章至少占一屏，题记、单段小节不会和下一章
-/// 贴在一起。刚好整页的章别因浮点误差多出一屏；排版失败（0）仍是 0。
-fn ceil_to_viewport(height: f32, viewport: f32) -> f32 {
-    if !height.is_finite() || height <= 0.0 || !viewport.is_finite() || viewport <= 0.0 {
-        return height.max(0.0);
-    }
-    let pages = (height / viewport - 1.0e-4).ceil().max(1.0);
-    pages * viewport
-}
-
-/// 光栅化一份已经排好的章。
+/// 光栅化一份已经排好的章的一页。
 ///
-/// 不碰 `Engine` 的其它状态，所以滚动会话能把章节从缓存里取出来画，
-/// 而不要求它就是 `last`。
+/// 不碰 `Engine` 的其它状态；连续流不经过这里，直接走 `paint_flow_part`。
 #[allow(clippy::too_many_arguments)]
 fn render_bitmap(
     layout: &LastLayout,
@@ -2068,12 +2049,10 @@ fn render_bitmap(
     images: &mut ImageCache,
     limits: Limits,
     page: u32,
-    window: Option<(f32, f32)>,
     scale: f32,
     ink: u32,
     paper: u32,
     bold: bool,
-    opts: WindowOptions<'_>,
 ) -> Result<Bitmap, EngineError> {
     let info = layout
         .ir
@@ -2086,25 +2065,10 @@ fn render_bitmap(
     };
     let box_size = info.box_size();
     let width = (box_size.w * scale).round().max(1.0) as u32;
-    let height = match window {
-        Some((_, h)) => (h * scale).round().max(1.0) as u32,
-        None => (box_size.h * scale).round().max(1.0) as u32,
-    };
+    let height = (box_size.h * scale).round().max(1.0) as u32;
     if (width as u64) * (height as u64) > limits.max_page_pixels {
         return Err(EngineError::TooLarge { width, height });
     }
-    let top = match window {
-        // 对齐到设备像素栅格，字形相位就不随滚动位置变（见 `bitmap_window`）。
-        Some((top, _)) => {
-            let snapped = (top * scale).round() / scale;
-            if snapped.is_finite() {
-                snapped.max(0.0)
-            } else {
-                top
-            }
-        }
-        None => 0.0,
-    };
 
     let mut surface = RgbaSurface::new(width, height);
     if ink != 0 {
@@ -2133,13 +2097,7 @@ fn render_bitmap(
             decoded: 0,
         };
         let mut scaled = ScaledSurface::new(&mut surface, scale);
-        let painted = match window {
-            Some(_) => {
-                ebook_render::paint_window_with(&layout.ir, page, top, &mut scaled, &mut res, opts)
-            }
-            None => ebook_render::paint(&layout.ir, page, &mut scaled, &mut res),
-        };
-        if painted.is_err() {
+        if ebook_render::paint(&layout.ir, page, &mut scaled, &mut res).is_err() {
             return Err(EngineError::Render(format!("page {page}")));
         }
     }

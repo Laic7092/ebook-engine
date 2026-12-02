@@ -38,30 +38,35 @@ pub struct Loc {
     pub byte: u32,
 }
 
-/// 滚动会话里的一章：起点、高度、成没成。
+/// 连续滚动的位置：章 + 章内流坐标。
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct ScrollChapter {
+pub struct FlowPos {
     pub spine: u32,
-    pub top: f32,
+    pub y: f32,
+}
+
+/// 连续滚动的一章。
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct FlowChapter {
+    pub spine: u32,
     pub height: f32,
     pub ok: bool,
     /// `height` 还是估计值（还没有实测）。
     pub estimated: bool,
 }
 
-/// 高度索引状态：总高、已实测章数、总章数。
+/// 高度索引状态：估计总高、已实测章数、总章数。
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct ScrollMetrics {
-    pub total: f32,
+pub struct FlowMetrics {
+    pub total_estimate: f32,
     pub measured: u32,
     pub count: u32,
 }
 
-/// 滚动模式下的命中：章 + 章内位置 + 该行在全书流坐标里的 y。
+/// 连续滚动的命中：章 + 章内位置 + 该行在章内流坐标里的 y。
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct ScrollLoc {
-    /// `-1` = 没有命中。
-    pub spine: i32,
+pub struct FlowHit {
+    pub spine: u32,
     pub line: u32,
     pub byte: u32,
     pub y: f32,
@@ -254,21 +259,21 @@ pub enum Request {
     },
     /// 连不通时的探活（也让 ABI 的编码/释放路径有个便宜的测试）。
     Ping,
-    /// 开始（或重设）跨章连续滚动会话。上下留白由引擎置 0。
-    Scroll {
+    /// 开始/重设 flow。上下留白由引擎置 0。
+    FlowBegin {
         viewport: Viewport,
         style: Style,
     },
-    /// 全书章节表（会量完全书；想分摊开销就用 `ScrollChapter` 逐章取）。
-    ScrollChapters,
+    /// 全书章节表（会量完全书；想分摊开销就用 `FlowChapter` 逐章取）。
+    FlowChapters,
     /// 全书章节表，但不排版：未实测的章用估计高度。
-    ScrollChaptersEstimated,
+    FlowChaptersEstimated,
     /// 高度索引状态；不触发排版。
-    ScrollMetrics,
+    FlowMetrics,
     /// 导出高度索引（实测值 + 键）。
-    ScrollIndexExport,
+    FlowIndexExport,
     /// 导入高度索引；`false` = 键/章数不匹配。
-    ScrollIndexImport {
+    FlowIndexImport {
         bytes: Vec<u8>,
     },
     /// 流式书：尾部追加一章。
@@ -288,42 +293,49 @@ pub enum Request {
     ChapterRev {
         spine: u32,
     },
-    ScrollChapter {
+    FlowChapter {
         index: u32,
     },
-    /// 全书流坐标总长。
-    ScrollHeight,
-    /// 全书流坐标落在哪一章。
-    ScrollSpineAt {
-        y: f32,
+    /// 一章的估计高度。
+    FlowEstimate {
+        index: u32,
     },
-    /// 全书流坐标的一段（可能跨章）。
-    ScrollBand {
-        y: f32,
+    /// 全书估计总高。
+    FlowTotalEstimate,
+    /// 位置 + 步进。
+    FlowAdvance {
+        pos: FlowPos,
+        dy: f32,
+    },
+    /// 画一屏 flow。
+    FlowTile {
+        pos: FlowPos,
         height: f32,
         scale: f32,
         ink: u32,
         paper: u32,
         bold: bool,
+        skip_images: bool,
     },
-    /// 全书流坐标 → 原文位置。
-    ScrollHit {
+    /// 位置 → 原文位置（视口内点）。
+    FlowHit {
+        pos: FlowPos,
         x: f32,
         y: f32,
     },
-    /// 行号 → 全书流坐标。
-    ScrollLineY {
+    /// 行号 → 位置。
+    FlowLine {
         spine: u32,
         line: u32,
     },
-    /// `#fragment` → 全书流坐标。
-    ScrollAnchorY {
+    /// `#fragment` → 位置。
+    FlowAnchor {
         spine: u32,
         fragment: String,
     },
-    /// 全书流坐标 → 进度 0..=1。
-    ScrollProgress {
-        y: f32,
+    /// 位置 → 进度 0..=1。
+    FlowProgress {
+        pos: FlowPos,
     },
     /// 阅读顺序（manifest 过滤后的线性项）。
     Spine,
@@ -362,22 +374,20 @@ pub enum Response {
     Font(u32),
     Number(f32),
     Error(String),
-    /// 章节表（`Scroll` / `ScrollChapters`）。
-    ScrollChapters(Vec<ScrollChapter>),
+    /// 章节表（`FlowBegin` / `FlowChapters`）。
+    FlowChapters(Vec<FlowChapter>),
     /// 一章；`None` = 下标越界。
-    ScrollChapter(Option<ScrollChapter>),
-    /// 全书流坐标落在哪一章。
-    ScrollSpine(Option<u32>),
-    /// 滚动模式的命中。
-    ScrollHit(Option<ScrollLoc>),
-    /// 位置（行/锚点）换算出的全书流坐标。
-    Position(Option<f32>),
+    FlowChapter(Option<FlowChapter>),
+    /// 位置（行/锚点/步进）。
+    FlowPosition(Option<FlowPos>),
+    /// 连续滚动的命中。
+    FlowHit(Option<FlowHit>),
     /// 章数（append 之后）。
     Count(u32),
     /// 章节内容版本。
     Rev(u64),
     /// 高度索引状态。
-    ScrollMetrics(ScrollMetrics),
+    FlowMetrics(FlowMetrics),
     /// 高度索引字节。
     Index(Vec<u8>),
     /// 布尔结果（例如 import 是否匹配）。

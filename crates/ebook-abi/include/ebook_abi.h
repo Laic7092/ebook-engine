@@ -53,24 +53,25 @@ extern "C" {
  *     if (eb_abi_version() != EB_ABI_VERSION) { 拒绝加载 }
  *
  * 只新增函数不算破坏性变更。 */
-#define EB_ABI_VERSION 4
+#define EB_ABI_VERSION 5
 
-/* `eb_plain_scroll_band_raw_ex` 的回值：画到一半宿主换了代（见
- * `eb_plain_scroll_cancel`），这块位置已经没人要，未落盘。不当错误处理。 */
-#define EB_BAND_CANCELLED (-3)
+/* `eb_plain_flow_tile` 的回值：画到一半宿主换了代（见
+ * `eb_plain_flow_cancel`），这块位置已经没人要，未落盘。不当错误处理。 */
+#define EB_FLOW_CANCELLED (-3)
 
 /* `eb_struct_size` 的 kind。宿主可用它做二次校验（头文件与库同源）。 */
 #define EB_STRUCT_PAGE_INFO 1
 #define EB_STRUCT_LOC 2
 #define EB_STRUCT_SELECTION_RECT 3
 #define EB_STRUCT_LINK 4
-#define EB_STRUCT_SCROLL_CHAPTER 5
-#define EB_STRUCT_SCROLL_LOC 6
+#define EB_STRUCT_FLOW_POS 5
+#define EB_STRUCT_FLOW_CHAPTER 6
 #define EB_STRUCT_METADATA 7
 #define EB_STRUCT_IMAGE_INFO 8
 #define EB_STRUCT_LAYOUT_OPTIONS 9
-#define EB_STRUCT_SCROLL_SLICE_OPTIONS 10
+#define EB_STRUCT_FLOW_TILE_OPTIONS 10
 #define EB_STRUCT_SELECTION 11
+#define EB_STRUCT_FLOW_HIT 12
 
 /* `eb_plain_capabilities` 的位。 */
 #define EB_CAP_EPUB 1u
@@ -177,21 +178,28 @@ typedef struct EbSelection {
   const EbSelectionRect *rects;
 } EbSelection;
 
-/* 连续滚动会话里的一章。ok == 0 表示这一章排不出来（height 按 0 计）。 */
-typedef struct EbScrollChapter {
-  int32_t ok;
-  uint32_t spine;    /* 越界下标回 UINT32_MAX */
-  float top;         /* 全书流坐标里的起点 */
-  float height;      /* 内容高度 */
-} EbScrollChapter;
+/* 连续滚动的位置：章 + 章内流坐标（点）。 */
+typedef struct EbFlowPos {
+  uint32_t spine;
+  float y;
+} EbFlowPos;
 
-/* 滚动模式下的命中。spine == -1 表示没有。 */
-typedef struct EbScrollLoc {
-  int32_t spine;
-  uint32_t line;     /* 全章行号 */
-  uint32_t byte;     /* 行内字节偏移 */
-  float y;           /* 该行行盒顶边的全书流坐标 */
-} EbScrollLoc;
+/* 连续滚动的一章。estimated == 0 时 height 是实测值。 */
+typedef struct EbFlowChapter {
+  int32_t ok;
+  uint32_t spine;
+  float height;
+  int32_t estimated;   /* 1 估计值，0 实测值 */
+} EbFlowChapter;
+
+/* 连续滚动的命中。ok == 0 表示没有命中。 */
+typedef struct EbFlowHit {
+  int32_t ok;
+  uint32_t spine;
+  uint32_t line;       /* 全章行号 */
+  uint32_t byte;       /* 行内字节偏移 */
+  float y;             /* 该行行盒顶边在章内流坐标里的位置 */
+} EbFlowHit;
 
 /* 一次取齐的书目。字符串属于句柄，在 eb_plain_close 前一直有效。 */
 typedef struct EbMetadata {
@@ -224,7 +232,6 @@ typedef struct EbLayoutOptions {
   uint32_t size;
   uint32_t version;
   uint32_t spine;
-  uint32_t scroll;      /* 0 分页，1 整章一页滚动流 */
   float width;
   float height;
   float top;
@@ -246,22 +253,22 @@ typedef struct EbLayoutOptions {
   uint32_t profile;
 } EbLayoutOptions;
 
-#define EB_LAYOUT_OPTIONS_VERSION 1
+#define EB_LAYOUT_OPTIONS_VERSION 2
 
-/* 排一章并取一个滚动窗口。 */
-typedef struct EbScrollSliceOptions {
+/* 画一屏 flow。pos 是视口顶边，height 是视口高（点）。 */
+typedef struct EbFlowTileOptions {
   uint32_t size;
   uint32_t version;
-  EbLayoutOptions layout;
-  float y;
-  float slice_height;
-  float scale;
-  uint32_t ink;
-  uint32_t paper;
+  EbFlowPos pos;
+  float height;        /* 视口高，点 */
+  float scale;         /* 设备像素比 */
+  uint32_t ink;        /* 0xRRGGBBAA；0 = 不修正 */
+  uint32_t paper;      /* 0 = 白纸 */
   bool bold;
-} EbScrollSliceOptions;
+  bool skip_images;    /* 只画字，图片留纸色 */
+} EbFlowTileOptions;
 
-#define EB_SCROLL_SLICE_OPTIONS_VERSION 1
+#define EB_FLOW_TILE_OPTIONS_VERSION 1
 
 
 /* 标量面的版本检查（与上面两个同义，只是给不用 postcard 面的宿主）。 */
@@ -297,9 +304,9 @@ uint64_t eb_plain_chapter_rev(EbEngine *engine, uint32_t spine);
  *
  * 键是书指纹 + 视口 + 样式 + 字体版本；键或章数不匹配时 read 返回 0。 */
 /* 写入字节数；-1 没有滚动会话/句柄错；-3 写失败。 */
-int32_t eb_plain_scroll_index_write(EbEngine *engine, const char *path);
+int32_t eb_plain_flow_index_write(EbEngine *engine, const char *path);
 /* 1 成功；0 不匹配/不可读；-1 句柄/参数错。 */
-int32_t eb_plain_scroll_index_read(EbEngine *engine, const char *path);
+int32_t eb_plain_flow_index_read(EbEngine *engine, const char *path);
 
 /* ---- 能力 ---- */
 
@@ -368,11 +375,8 @@ uint32_t eb_plain_font_count(EbEngine *engine);
  * 0 好；-1 句柄/参数错；-2 排版失败（原因见 eb_plain_last_error）。 */
 int32_t eb_plain_layout(EbEngine *engine, const EbLayoutOptions *options);
 
-/* 排出来的页数；滚动模式下是 1。 */
-/* 排出来的页数；滚动模式下是 1。 */
+/* 排出来的页数。 */
 uint32_t eb_plain_page_count(EbEngine *engine);
-/* 滚动模式的内容高度（本章流坐标总长）；分页模式/没排版时 0。 */
-float eb_plain_content_height(EbEngine *engine);
 /* 一页的逻辑尺寸与本章进度。ok == 0 表示没有这一页。 */
 EbPageInfo eb_plain_page_info(EbEngine *engine, uint32_t page);
 
@@ -391,77 +395,49 @@ EbPageInfo eb_plain_page_info(EbEngine *engine, uint32_t page);
  * 返回：0 好，-1 句柄/路径错，-2 光栅化失败，-3 写文件失败。 */
 int32_t eb_plain_page_raw(EbEngine *engine, uint32_t page, float scale, uint32_t ink,
                           uint32_t paper, bool bold, const char *path);
+/* 同上，但把 EQP1 字节交给宿主；用 eb_free(ptr, *out_len) 释放。 */
+uint8_t *eb_plain_page_bytes(EbEngine *engine, uint32_t page, float scale, uint32_t ink,
+                             uint32_t paper, bool bold, size_t *out_len);
 
-/* 滚动流的一个窗口：y/height 是点（y 在 [0, content_height) 里）。
- * 同一个 y 再来一次得到逐字节相同的文件。 */
-int32_t eb_plain_page_slice_raw(EbEngine *engine, uint32_t page, float y, float height,
-                                float scale, uint32_t ink, uint32_t paper,
-                                bool bold, const char *path);
 
-/* 当前页的 EQP1 字节；用 eb_free(ptr, len) 释放。 */
-uint8_t *eb_plain_page_bytes(EbEngine *engine, uint32_t page, float scale,
-                             uint32_t ink, uint32_t paper, bool bold, size_t *out_len);
-/* 当前页一段的 EQP1 字节；用 eb_free(ptr, len) 释放。 */
-uint8_t *eb_plain_page_slice_bytes(EbEngine *engine, uint32_t page, float y,
-                                   float height, float scale, uint32_t ink,
-                                   uint32_t paper, bool bold, size_t *out_len);
 
-/* 排一章并取它的一个滚动窗口，一次调用完成：后台线程取瓦片时，排版与光栅
- * 之间不会插入别的调用。 */
-int32_t eb_plain_scroll_slice_raw(EbEngine *engine,
-                                  const EbScrollSliceOptions *options,
-                                  const char *path);
 
-/* ---- 连续滚动（跨章）----
+
+/* ---- 连续滚动（flow）----
  *
- * 一次性开始会话，之后全部用**全书流坐标**：章节起点由引擎自己算
- * （懒量高度），宿主不再维护“章节 top 表”、按章调度排版。上下留白会被
- * 置 0（滚动容器自己留），左右保留。 */
-int32_t eb_plain_scroll_begin(EbEngine *engine, const EbLayoutOptions *options);
-/* 书的章节数（滚动会话的章下标范围就是它）；0 句柄/空书。 */
-uint32_t eb_plain_scroll_chapter_count(EbEngine *engine);
-/* 一章：起点/高度/成没成。高度按视口高向上取整（至少一屏）。ok == 0 表示
- * 下标越界或这一章排不出来。 */
-EbScrollChapter eb_plain_scroll_chapter(EbEngine *engine, uint32_t index);
-/* 预热一块带子里的图片：解码进缓存、不画。返回解了几张（已在缓存里的算 0），
- * 出错 -1。宿主在读者停住时问他下面那一两屏，滑到那里就只剩一次拷贝。 */
-int32_t eb_plain_scroll_prefetch(EbEngine *engine, float y, float height, float scale);
-/* 全书流坐标总长（滚动容器的 contentSize）；首次调用量完全书，-1 错。 */
-float eb_plain_scroll_total_height(EbEngine *engine);
-/* 全书流坐标落在哪一章（-1 超出内容或没有会话）。 */
-int32_t eb_plain_scroll_spine_at(EbEngine *engine, float y);
-/* 某一章的起点；取不到 -1。 */
-float eb_plain_scroll_chapter_top(EbEngine *engine, uint32_t spine);
-/* 全书流坐标的一段，写成 EQP1；可以跨章，章缝不会错行。 */
-int32_t eb_plain_scroll_band_raw(EbEngine *engine, float y, float height, float scale,
-                                 uint32_t ink, uint32_t paper, bool bold,
-                                 const char *path);
-/* 同上，但 skip_images 时只画字形（图片位置留纸色），并且可以被
- * eb_plain_scroll_cancel 在半路叫停。回 0 成功，-1 句柄/路径错，-2 画不出来，
- * EB_BAND_CANCELLED 被取消（未落盘）。
+ * 位置是 (spine, y) 的章内坐标，不是全书 y。全书总高只用于滚动条，且明确
+ * 是估计值。开始后所有 flow_* 调用都用 EbFlowPos；宿主不再维护“章节 top 表”。
+ * 上下留白会被置 0（滚动容器自己留），左右保留。 */
+int32_t eb_plain_flow_begin(EbEngine *engine, const EbLayoutOptions *options);
+uint32_t eb_plain_flow_chapter_count(EbEngine *engine);
+/* 实测一章的内容高度。ok == 0 表示下标越界或这一章排不出来。 */
+EbFlowChapter eb_plain_flow_chapter(EbEngine *engine, uint32_t spine);
+/* 估计一章的高度；不排版。 */
+EbFlowChapter eb_plain_flow_estimate(EbEngine *engine, uint32_t spine);
+/* 全书估计总高（滚动条 contentSize）；不排整本书。 */
+float eb_plain_flow_total_estimate(EbEngine *engine);
+/* 位置 + 步进（点）→ 新位置。 */
+EbFlowPos eb_plain_flow_advance(EbEngine *engine, EbFlowPos pos, float dy);
+/* 行号 → 位置（行盒顶边）；spine == UINT32_MAX 表示没有。 */
+EbFlowPos eb_plain_flow_line(EbEngine *engine, uint32_t spine, uint32_t line);
+/* "#fragment" → 位置；spine == UINT32_MAX 表示没有。 */
+EbFlowPos eb_plain_flow_anchor(EbEngine *engine, uint32_t spine, const char *fragment);
+/* 位置 + 视口内点 → 原文位置。 */
+EbFlowHit eb_plain_flow_hit(EbEngine *engine, EbFlowPos pos, float x, float viewport_y);
+/* 位置 → 全书进度 0..1（估计；只用于进度条）。 */
+float eb_plain_flow_progress(EbEngine *engine, EbFlowPos pos);
+/* 画一屏 flow，写成 EQP1。回 0 成功，-1 句柄/路径错，-2 画不出来，
+ * EB_FLOW_CANCELLED 被取消（未落盘）。
  *
- * 滚动应当分两次画同一块：先 skip_images = true 上一次屏（只有字，几毫秒），
- * 再把图解码好、skip_images = false 重画一次。读者看到的是「先字、图随后」，
- * 而不是「先一张白纸」。 */
-int32_t eb_plain_scroll_band_raw_ex(EbEngine *engine, float y, float height, float scale,
-                                    uint32_t ink, uint32_t paper, bool bold,
-                                    bool skip_images, const char *path);
-/* 画面换代：正在画的那一块在解下一张图之前停下。不取引擎锁。宿主每开始画
- * 一块就调一次——滑动时新的一块不必排在旧的那块的一整幅图后面。 */
-void eb_plain_scroll_cancel(EbEngine *engine);
-/* 同上，但把 EQP1 字节交给宿主：用 eb_free(ptr, *out_len) 释放。
- * 能读内存的宿主用它，瓦片不必先落盘、自己管文件名与磁盘缓存。 */
-uint8_t *eb_plain_scroll_band_bytes(EbEngine *engine, float y, float height, float scale,
-                                    uint32_t ink, uint32_t paper, bool bold,
-                                    size_t *out_len);
-/* 全书流坐标 → 原文位置（跨章）。 */
-EbScrollLoc eb_plain_scroll_hit(EbEngine *engine, float x, float y);
-/* 行号 → 全书流坐标（行盒顶边）；-1 没有。 */
-float eb_plain_scroll_line_y(EbEngine *engine, uint32_t spine, uint32_t line);
-/* "#fragment" → 全书流坐标；这一章没有该锚点或出错回 -1。 */
-float eb_plain_scroll_anchor_y(EbEngine *engine, uint32_t spine, const char *fragment);
-/* 全书流坐标 → 滚动进度 0..1；出错回 -1（首次调用量完全书）。 */
-float eb_plain_scroll_progress(EbEngine *engine, float y);
+ * 可以分两次画同一块：先 skip_images = true 上一次屏（只有字，几毫秒），
+ * 再把图解码好、skip_images = false 重画一次。 */
+int32_t eb_plain_flow_tile(EbEngine *engine, const EbFlowTileOptions *options,
+                           const char *path);
+/* 同上，但把 EQP1 字节交给宿主；用 eb_free(ptr, *out_len) 释放。 */
+uint8_t *eb_plain_flow_tile_bytes(EbEngine *engine, const EbFlowTileOptions *options,
+                                  size_t *out_len);
+/* 画面换代：正在画的那一块在解下一张图之前停下。不取引擎锁。 */
+void eb_plain_flow_cancel(EbEngine *engine);
 
 /* ---- 位置与交互 ---- */
 

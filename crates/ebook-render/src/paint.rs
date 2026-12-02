@@ -72,18 +72,19 @@ pub fn paint(
 
 /// 把排版流里从 `top` 开始的一段画到 surface：流坐标 `top` 落在 surface 的 y=0。
 ///
-/// 滚动模式用：surface 是一个瓦片（瓦片高度由宿主决定），`top` 是瓦片在
+/// 单章瓦片用：surface 是一个瓦片（瓦片高度由宿主决定），`top` 是瓦片在
 /// 本章流坐标里的起点。左右留白仍画进 surface（和分页模式一致）；上下留白
 /// 不参与平移——宿主在滚动容器上自己留，瓦片之间才没有空白带。
+/// 跨章瓦片走 [`paint_flow_part`]，一次画一章的一段。
 ///
 /// **只画落在窗口里的 op**：窗口外的字形连光栅查询都不做，所以代价只跟
 /// 瓦片高有关，不跟章高有关。窗口高由 `surface.size().h / surface.scale()`
 /// 得出（见 [`Surface::scale`]）。
 ///
-/// surface 不会被清空：调用方先清成纸色（`Engine::bitmap_window` 已经做了）。
+/// surface 不会被清空：调用方先清成纸色（`Engine::flow_tile_with` 已经做了）。
 ///
 /// `top` 是流坐标。分页模式下要原样画一页，传 `page.origin.y - page.inset.top`；
-/// 滚动模式下 `page.origin.y` 就是 0，传瓦片的内容 y 即可。
+/// 连续流下 `page.origin.y` 就是 0，传瓦片的内容 y 即可。
 pub fn paint_window(
     ir: &LayoutResult,
     page: u32,
@@ -133,6 +134,46 @@ pub fn paint_window_with(
         opts,
     );
     surface.finish();
+    Ok(())
+}
+
+/// 把一章的 `[src_top, src_top + src_height)` 画到 surface 的 `dst_top`。
+///
+/// 连续滚动用：同一个 surface 上按段调用，段与段首尾相接。只遍历这个窗口
+/// 内的 op；不 `finish`，由调用方在所有段画完后收尾。坐标仍是排版流坐标，
+/// 平移只发生在这里。
+#[allow(clippy::too_many_arguments)]
+pub fn paint_flow_part(
+    ir: &LayoutResult,
+    page: u32,
+    src_top: f32,
+    src_height: f32,
+    dst_top: f32,
+    surface: &mut dyn Surface,
+    res: &mut dyn Resources,
+    opts: WindowOptions<'_>,
+) -> Result<(), RenderError> {
+    let page = ir.page(page).ok_or(RenderError::NoSuchPage(page))?;
+    if !src_top.is_finite() || !src_height.is_finite() || !dst_top.is_finite() || src_height <= 0.0
+    {
+        return Ok(());
+    }
+    // `paint_ops` 用 `op - origin` 得到 surface 坐标：让 `src_top` 落在
+    // `dst_top`，所以 origin.y = src_top - dst_top。
+    let origin = PointF::new(page.origin.x - page.inset.left, src_top - dst_top);
+    let band = Band {
+        top: src_top,
+        bottom: src_top + src_height,
+    };
+    paint_ops(
+        ir,
+        ir.display.op_slice(page.ops),
+        surface,
+        res,
+        origin,
+        Some(band),
+        opts,
+    );
     Ok(())
 }
 

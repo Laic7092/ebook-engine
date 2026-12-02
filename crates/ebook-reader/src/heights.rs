@@ -43,23 +43,22 @@ pub(crate) fn estimate_height(
         return fallback.max(1.0);
     }
     let Some(bytes) = bytes else {
-        return fallback.max(viewport.height.max(1.0));
+        return fallback.max(line_h);
     };
     let chars = bytes as f32 / BYTES_PER_CHAR;
     let per_line = (content_w / (font * AVG_CHAR_EM)).max(1.0);
     let lines = (chars / per_line).max(1.0);
-    // 段间距/标题/图片留 12% 余量；最少一屏，和 `ceil_to_viewport` 的语义一致。
+    // 段间距/标题/图片留 12% 余量；只是滚动条的估计，不向一屏取整。
     let raw = lines * line_h * 1.12;
-    let floor = viewport.height.max(1.0);
-    let estimate = raw.max(floor);
+    let estimate = raw.max(line_h);
     if estimate.is_finite() {
         estimate
     } else {
-        fallback.max(floor)
+        fallback.max(line_h)
     }
 }
 
-/// 一本书的滚动高度表。
+/// 一本书的连续流高度表。
 #[derive(Clone)]
 pub(crate) struct HeightIndex {
     key: u64,

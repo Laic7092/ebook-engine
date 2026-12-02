@@ -54,7 +54,6 @@ fn open_book() -> (*mut EbEngine, bool) {
 #[allow(clippy::too_many_arguments)]
 fn layout_options(
     spine: u32,
-    scroll: u32,
     width: f32,
     height: f32,
     top: f32,
@@ -71,7 +70,6 @@ fn layout_options(
         size: std::mem::size_of::<EbLayoutOptions>() as u32,
         version: EB_LAYOUT_OPTIONS_VERSION,
         spine,
-        scroll,
         width,
         height,
         top,
@@ -105,61 +103,14 @@ fn layout(
     align: u32,
 ) -> i32 {
     let options = layout_options(
-        spine, 0, width, height, top, right, bottom, left, font_scale, line_scale, letter_px,
-        word_px, align,
-    );
-    unsafe { eb_plain_layout(engine, &options) }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn layout_scroll(
-    engine: *mut EbEngine,
-    spine: u32,
-    width: f32,
-    height: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
-    left: f32,
-    font_scale: f32,
-    line_scale: f32,
-    letter_px: f32,
-    word_px: f32,
-    align: u32,
-) -> i32 {
-    let options = layout_options(
-        spine, 1, width, height, top, right, bottom, left, font_scale, line_scale, letter_px,
-        word_px, align,
-    );
-    unsafe { eb_plain_layout(engine, &options) }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn scroll_begin(
-    engine: *mut EbEngine,
-    width: f32,
-    height: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
-    left: f32,
-    font_scale: f32,
-    line_scale: f32,
-    letter_px: f32,
-    word_px: f32,
-    align: u32,
-) -> i32 {
-    let options = layout_options(
-        0, 0, width, height, top, right, bottom, left, font_scale, line_scale, letter_px, word_px,
+        spine, width, height, top, right, bottom, left, font_scale, line_scale, letter_px, word_px,
         align,
     );
-    unsafe { eb_plain_scroll_begin(engine, &options) }
+    unsafe { eb_plain_layout(engine, &options) }
 }
-
 #[allow(clippy::too_many_arguments)]
-fn scroll_slice_raw(
+fn flow_begin(
     engine: *mut EbEngine,
-    spine: u32,
     width: f32,
     height: f32,
     top: f32,
@@ -171,29 +122,35 @@ fn scroll_slice_raw(
     letter_px: f32,
     word_px: f32,
     align: u32,
-    y: f32,
-    slice_height: f32,
+) -> i32 {
+    let options = layout_options(
+        0, width, height, top, right, bottom, left, font_scale, line_scale, letter_px, word_px,
+        align,
+    );
+    unsafe { eb_plain_flow_begin(engine, &options) }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flow_tile_options(
+    pos: EbFlowPos,
+    height: f32,
     scale: f32,
     ink: u32,
     paper: u32,
     bold: bool,
-    path: *const std::ffi::c_char,
-) -> i32 {
-    let options = EbScrollSliceOptions {
-        size: std::mem::size_of::<EbScrollSliceOptions>() as u32,
-        version: EB_SCROLL_SLICE_OPTIONS_VERSION,
-        layout: layout_options(
-            spine, 1, width, height, top, right, bottom, left, font_scale, line_scale, letter_px,
-            word_px, align,
-        ),
-        y,
-        slice_height,
+    skip_images: bool,
+) -> EbFlowTileOptions {
+    EbFlowTileOptions {
+        size: std::mem::size_of::<EbFlowTileOptions>() as u32,
+        version: EB_FLOW_TILE_OPTIONS_VERSION,
+        pos,
+        height,
         scale,
         ink,
         paper,
         bold,
-    };
-    unsafe { eb_plain_scroll_slice_raw(engine, &options, path) }
+        skip_images,
+    }
 }
 
 #[test]
@@ -300,27 +257,23 @@ fn raw_writes_are_atomic_and_leave_no_parts() {
 }
 
 #[test]
-fn lays_out_scroll_and_writes_a_slice() {
+fn flow_writes_a_tile_and_is_deterministic() {
     let _guard = serial();
     let (engine, has_font) = open_book();
-    // 滚动：上下留白 0，左右 24；height 只是视口高，不参与切页。
-    let rc = layout_scroll(
-        engine, 0, 400.0, 700.0, 0.0, 24.0, 0.0, 24.0, 1.0, 1.0, 0.0, 0.0, 0,
-    );
-    assert_eq!(rc, 0, "滚动排版失败");
-    assert_eq!(eb_plain_page_count(engine), 1, "整章一页");
+    assert!(flow_begin(engine, 400.0, 700.0, 0.0, 24.0, 0.0, 24.0, 1.0, 1.0, 0.0, 0.0, 0) >= 1);
+    let chapter = eb_plain_flow_chapter(engine, 0);
+    assert_eq!(chapter.ok, 1);
+    assert!(chapter.height > 0.0, "content height {}", chapter.height);
 
-    let height = eb_plain_content_height(engine);
-    assert!(height > 0.0, "content height {height}");
-    let info = eb_plain_page_info(engine, 0);
-    assert_eq!(info.ok, 1);
-    assert!((info.height - height).abs() < 0.01);
-    assert_eq!(info.width, 352.0);
-
-    let path = std::env::temp_dir().join("eb-plain-scroll-slice.raw");
+    let pos = EbFlowPos { spine: 0, y: 0.0 };
+    let opts = flow_tile_options(pos, 300.0, 2.0, 0, 0, false, false);
+    let path = std::env::temp_dir().join("eb-plain-flow-slice.raw");
     let c_path = CString::new(path.to_str().unwrap()).unwrap();
-    let rc = eb_plain_page_slice_raw(engine, 0, 0.0, 300.0, 2.0, 0, 0, false, c_path.as_ptr());
-    assert_eq!(rc, 0, "瓦片光栅化失败");
+    assert_eq!(
+        unsafe { eb_plain_flow_tile(engine, &opts, c_path.as_ptr()) },
+        0,
+        "瓦片光栅化失败"
+    );
     let bytes = std::fs::read(&path).unwrap();
     assert_eq!(&bytes[..4], b"EQP1");
     let width = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
@@ -329,77 +282,51 @@ fn lays_out_scroll_and_writes_a_slice() {
     assert_eq!(slice_height, 600);
     assert_eq!(bytes.len(), 12 + (width * slice_height * 4) as usize);
 
-    // 同一 y 再来一次逐字节相同；不同 y 是不同的一片。
-    let again = std::env::temp_dir().join("eb-plain-scroll-slice-again.raw");
+    // 同一位置再来一次逐字节相同。
+    let again = std::env::temp_dir().join("eb-plain-flow-slice-again.raw");
     let c_again = CString::new(again.to_str().unwrap()).unwrap();
     assert_eq!(
-        eb_plain_page_slice_raw(engine, 0, 0.0, 300.0, 2.0, 0, 0, false, c_again.as_ptr(),),
+        unsafe { eb_plain_flow_tile(engine, &opts, c_again.as_ptr()) },
         0
     );
     assert_eq!(std::fs::read(&again).unwrap(), bytes);
 
-    let lower = std::env::temp_dir().join("eb-plain-scroll-lower.raw");
+    // 不同 y 是不同的一片。
+    let lower = std::env::temp_dir().join("eb-plain-flow-lower.raw");
     let c_lower = CString::new(lower.to_str().unwrap()).unwrap();
+    let lower_opts = flow_tile_options(
+        EbFlowPos {
+            spine: 0,
+            y: chapter.height / 2.0,
+        },
+        300.0,
+        2.0,
+        0,
+        0,
+        false,
+        false,
+    );
     assert_eq!(
-        eb_plain_page_slice_raw(
-            engine,
-            0,
-            height / 2.0,
-            300.0,
-            2.0,
-            0,
-            0,
-            false,
-            c_lower.as_ptr(),
-        ),
+        unsafe { eb_plain_flow_tile(engine, &lower_opts, c_lower.as_ptr()) },
         0
     );
     let lower_bytes = std::fs::read(&lower).unwrap();
     if has_font {
-        // 流里有字：不同 y 拿到的必须不是同一张图。
         assert_ne!(lower_bytes, bytes, "不同 y 的瓦片居然逐字节相同");
     } else {
-        // 没有字体时整页是纸（StubMeasurer），两片都白，尺寸相同即可。
         assert_eq!(lower_bytes.len(), bytes.len());
     }
 
-    // 新入口在同一个锁里排版 + 取窗口：后台线程不用先 layout 再 slice。
-    let one = std::env::temp_dir().join("eb-plain-scroll-one-call.raw");
-    let c_one = CString::new(one.to_str().unwrap()).unwrap();
-    assert_eq!(
-        scroll_slice_raw(
-            engine,
-            0,
-            400.0,
-            700.0,
-            0.0,
-            24.0,
-            0.0,
-            24.0,
-            1.0,
-            1.0,
-            0.0,
-            0.0,
-            0,
-            0.0,
-            300.0,
-            2.0,
-            0,
-            0,
-            false,
-            c_one.as_ptr(),
-        ),
-        0
-    );
-    assert_eq!(std::fs::read(&one).unwrap(), bytes);
-
-    let hit = eb_plain_hit(engine, 0, 40.0, 40.0);
-    assert!(hit.page >= 0, "滚动页上应该有位置");
-    assert!((0.0..=1.0).contains(&hit.progress));
+    let hit = eb_plain_flow_hit(engine, pos, 40.0, 40.0);
+    assert_eq!(hit.ok, 1);
+    assert_eq!(hit.spine, 0);
 
     if !has_font {
         eprintln!("no font on this machine: slices are paper, as they should be");
     }
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&again);
+    let _ = std::fs::remove_file(&lower);
     eb_plain_close(engine);
 }
 
@@ -830,66 +757,65 @@ fn timings() {
 }
 
 #[test]
-fn scroll_session_is_cross_chapter_and_band_rendering_works() {
+fn flow_session_is_cross_chapter_and_tile_rendering_works() {
     let _guard = serial();
     // 跨章需要真 EPUB（两章）；夹具不在就跳过。
     let Ok(bytes) = std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../fixtures/demo.epub"
     )) else {
-        eprintln!("fixtures/demo.epub 不在，跳过滚动会话测试");
+        eprintln!("fixtures/demo.epub 不在，跳过 flow 测试");
         return;
     };
     let engine = unsafe { eb_plain_open(bytes.as_ptr(), bytes.len(), c"demo.epub".as_ptr()) };
     assert!(!engine.is_null());
 
-    // 没开始会话：滚动入口给明确错误，而不是看起来像 0 的值。
-    assert_eq!(eb_plain_scroll_total_height(engine), -1.0);
-    assert_eq!(eb_plain_scroll_spine_at(engine, 0.0), -1);
-    assert_eq!(eb_plain_scroll_hit(engine, 0.0, 0.0).spine, -1);
+    let origin = EbFlowPos { spine: 0, y: 0.0 };
+    // 没开始 flow：明确错误，而不是看起来像 0 的值。
+    assert_eq!(eb_plain_flow_total_estimate(engine), -1.0);
+    assert_eq!(eb_plain_flow_chapter(engine, 0).ok, 0);
+    assert_eq!(eb_plain_flow_hit(engine, origin, 0.0, 0.0).ok, 0);
 
     assert_eq!(
-        scroll_begin(engine, 400.0, 700.0, 0.0, 24.0, 0.0, 24.0, 1.0, 1.0, 0.0, 0.0, 0,),
+        flow_begin(engine, 400.0, 700.0, 0.0, 24.0, 0.0, 24.0, 1.0, 1.0, 0.0, 0.0, 0),
         2,
         "demo.epub 应有两章"
     );
-    assert_eq!(eb_plain_scroll_chapter_count(engine), 2);
+    assert_eq!(eb_plain_flow_chapter_count(engine), 2);
 
-    let first = eb_plain_scroll_chapter(engine, 0);
+    let first = eb_plain_flow_chapter(engine, 0);
     assert_eq!(first.ok, 1);
     assert_eq!(first.spine, 0);
-    assert_eq!(first.top, 0.0);
+    assert_eq!(first.estimated, 0);
     assert!(first.height > 0.0, "第 0 章没有高度");
-    let second = eb_plain_scroll_chapter(engine, 1);
+    let second = eb_plain_flow_chapter(engine, 1);
     assert_eq!(second.ok, 1);
     assert_eq!(second.spine, 1);
-    assert!((second.top - first.height).abs() < 0.01);
+    assert_eq!(second.estimated, 0);
+    assert!(second.height > 0.0, "第 1 章没有高度");
 
     // 越界下标：ok == 0，不是崩溃。
-    let beyond = eb_plain_scroll_chapter(engine, 7);
+    let beyond = eb_plain_flow_chapter(engine, 7);
     assert_eq!(beyond.ok, 0);
-    assert_eq!(beyond.spine, u32::MAX);
 
-    let total = eb_plain_scroll_total_height(engine);
+    // 两章都实测过，估计总高就是两章真实高度之和；没有取整到视口倍数。
+    let total = eb_plain_flow_total_estimate(engine);
     assert!(total > 0.0);
     assert!((total - (first.height + second.height)).abs() < 0.01);
-    assert_eq!(eb_plain_scroll_spine_at(engine, 0.0), 0);
-    assert_eq!(eb_plain_scroll_spine_at(engine, second.top + 1.0), 1);
-    assert_eq!(eb_plain_scroll_spine_at(engine, total + 10.0), -1);
-    assert!((eb_plain_scroll_chapter_top(engine, 1) - second.top).abs() < 0.01);
 
-    // 一段跨章的可见带：文件与内存两条路给同样的字节。
-    let y = second.top.floor() - 40.0;
-    let path = std::env::temp_dir().join("eb-plain-scroll-band.eqp");
+    // 跨章的一屏：从第 0 章末尾开始，高度 120。
+    let y = (first.height - 40.0).max(0.0);
+    let path = std::env::temp_dir().join("eb-plain-flow-tile.eqp");
     let c_path = CString::new(path.to_str().unwrap()).unwrap();
+    let opts = flow_tile_options(EbFlowPos { spine: 0, y }, 120.0, 1.0, 0, 0, false, false);
     assert_eq!(
-        eb_plain_scroll_band_raw(engine, y, 120.0, 1.0, 0, 0, false, c_path.as_ptr()),
+        unsafe { eb_plain_flow_tile(engine, &opts, c_path.as_ptr()) },
         0,
-        "跨章带写文件失败"
+        "跨章瓦片写文件失败"
     );
     let on_disk = std::fs::read(&path).unwrap();
     let mut len = 0usize;
-    let ptr = eb_plain_scroll_band_bytes(engine, y, 120.0, 1.0, 0, 0, false, &mut len);
+    let ptr = unsafe { eb_plain_flow_tile_bytes(engine, &opts, &mut len) };
     assert!(!ptr.is_null(), "内存瓦片返回空指针");
     let in_memory = unsafe { std::slice::from_raw_parts(ptr, len).to_vec() };
     unsafe { ebook_abi::eb_free(ptr, len) };
@@ -898,32 +824,67 @@ fn scroll_session_is_cross_chapter_and_band_rendering_works() {
     assert_eq!(u32::from_le_bytes(on_disk[4..8].try_into().unwrap()), 400);
     assert_eq!(u32::from_le_bytes(on_disk[8..12].try_into().unwrap()), 120);
 
-    // 命中带章号；行号换算回同一个流坐标。
-    let hit = eb_plain_scroll_hit(engine, 60.0, second.top + 30.0);
+    // 命中：位置是 (spine, y)，不是全书 y。
+    let hit = eb_plain_flow_hit(engine, EbFlowPos { spine: 1, y: 0.0 }, 60.0, 30.0);
+    assert_eq!(hit.ok, 1);
     assert_eq!(hit.spine, 1);
-    assert!(hit.y >= second.top && hit.y < second.top + second.height);
-    let line_y = eb_plain_scroll_line_y(engine, 1, hit.line);
-    assert!((line_y - hit.y).abs() < 0.01, "{line_y} vs {}", hit.y);
+    let line = eb_plain_flow_line(engine, 1, hit.line);
+    assert_eq!(line.spine, 1);
+    assert!((line.y - hit.y).abs() < 0.01, "{} vs {}", line.y, hit.y);
 
-    // 目录/链接跳转：锚点 → 全书流坐标。
-    let anchor = eb_plain_scroll_anchor_y(engine, 0, c"note".as_ptr());
-    assert!(anchor >= 0.0 && anchor < first.height, "anchor {anchor}");
-    assert_eq!(eb_plain_scroll_anchor_y(engine, 0, c"nope".as_ptr()), -1.0);
-    assert_eq!(eb_plain_scroll_anchor_y(engine, 99, c"note".as_ptr()), -1.0);
+    // 目录/链接跳转：锚点 → 位置。
+    let anchor = unsafe { eb_plain_flow_anchor(engine, 0, c"note".as_ptr()) };
+    assert_eq!(anchor.spine, 0);
+    assert!(
+        anchor.y >= 0.0 && anchor.y < first.height,
+        "anchor {anchor:?}"
+    );
+    let missing = unsafe { eb_plain_flow_anchor(engine, 0, c"nope".as_ptr()) };
+    assert_eq!(missing.spine, u32::MAX);
+    let bad = unsafe { eb_plain_flow_anchor(engine, 99, c"note".as_ptr()) };
+    assert_eq!(bad.spine, u32::MAX);
 
     // 进度：书首 0，书尾 1。
-    assert!(eb_plain_scroll_progress(engine, 0.0).abs() < 1.0e-6);
-    assert!((eb_plain_scroll_progress(engine, total) - 1.0).abs() < 1.0e-6);
+    assert!(eb_plain_flow_progress(engine, origin).abs() < 1.0e-6);
+    let end = eb_plain_flow_progress(
+        engine,
+        EbFlowPos {
+            spine: 1,
+            y: second.height,
+        },
+    );
+    assert!((end - 1.0).abs() < 1.0e-6, "end {end}");
 
+    // 步进：跨过第 0 章正好到第 1 章首；再退回来。
+    let next = eb_plain_flow_advance(engine, origin, first.height);
+    assert_eq!(next.spine, 1);
+    assert!(next.y.abs() < 0.01, "next {next:?}");
+    let back = eb_plain_flow_advance(engine, next, -first.height);
+    assert_eq!(back.spine, 0);
+    assert!(back.y.abs() < 0.01, "back {back:?}");
+
+    // 高度索引落盘/读回：键一致就成功，缺文件返回 0。
+    let index_path = std::env::temp_dir().join("eb-plain-flow-index.bin");
+    let c_index = CString::new(index_path.to_str().unwrap()).unwrap();
+    assert!(eb_plain_flow_index_write(engine, c_index.as_ptr()) > 0);
+    assert_eq!(eb_plain_flow_index_read(engine, c_index.as_ptr()), 1);
+    let _ = std::fs::remove_file(&index_path);
+    assert_eq!(eb_plain_flow_index_read(engine, c_index.as_ptr()), 0);
+
+    let _ = std::fs::remove_file(&path);
     eb_plain_close(engine);
 }
 
 #[test]
-fn scroll_session_requires_a_handle_and_a_book() {
+fn flow_requires_a_handle_and_a_book() {
     let _guard = serial();
-    // -1 句柄：不 panic，给错误码。
+    let pos = EbFlowPos { spine: 0, y: 0.0 };
+    let opts = flow_tile_options(pos, 10.0, 1.0, 0, 0, false, false);
+    let path = std::env::temp_dir().join("eb-plain-flow-none.eqp");
+    let c_path = CString::new(path.to_str().unwrap()).unwrap();
+
     assert_eq!(
-        scroll_begin(
+        flow_begin(
             std::ptr::null_mut(),
             400.0,
             700.0,
@@ -939,50 +900,37 @@ fn scroll_session_requires_a_handle_and_a_book() {
         ),
         -1
     );
-    assert_eq!(eb_plain_scroll_chapter_count(std::ptr::null_mut()), 0);
-    assert_eq!(eb_plain_scroll_chapter(std::ptr::null_mut(), 0).ok, 0);
-    assert_eq!(eb_plain_scroll_total_height(std::ptr::null_mut()), -1.0);
-    assert_eq!(eb_plain_scroll_spine_at(std::ptr::null_mut(), 0.0), -1);
-    assert_eq!(eb_plain_scroll_chapter_top(std::ptr::null_mut(), 0), -1.0);
+    assert_eq!(eb_plain_flow_chapter_count(std::ptr::null_mut()), 0);
+    assert_eq!(eb_plain_flow_chapter(std::ptr::null_mut(), 0).ok, 0);
+    assert_eq!(eb_plain_flow_total_estimate(std::ptr::null_mut()), -1.0);
+    assert_eq!(eb_plain_flow_hit(std::ptr::null_mut(), pos, 0.0, 0.0).ok, 0);
     assert_eq!(
-        eb_plain_scroll_hit(std::ptr::null_mut(), 0.0, 0.0).spine,
-        -1
+        eb_plain_flow_line(std::ptr::null_mut(), 0, 0).spine,
+        u32::MAX
     );
-    assert_eq!(eb_plain_scroll_line_y(std::ptr::null_mut(), 0, 0), -1.0);
     assert_eq!(
-        eb_plain_scroll_anchor_y(std::ptr::null_mut(), 0, c"x".as_ptr()),
-        -1.0
+        unsafe { eb_plain_flow_anchor(std::ptr::null_mut(), 0, c"x".as_ptr()) }.spine,
+        u32::MAX
     );
-    assert_eq!(eb_plain_scroll_progress(std::ptr::null_mut(), 0.0), -1.0);
-    let mut len = 123usize;
-    assert!(eb_plain_scroll_band_bytes(
-        std::ptr::null_mut(),
-        0.0,
-        10.0,
-        1.0,
-        0,
-        0,
-        false,
-        &mut len
-    )
-    .is_null());
-    assert_eq!(len, 0, "失败时 out_len 要清 0");
+    assert_eq!(eb_plain_flow_progress(std::ptr::null_mut(), pos), -1.0);
+    assert_eq!(
+        eb_plain_flow_advance(std::ptr::null_mut(), pos, 1.0).spine,
+        u32::MAX
+    );
 
-    let path = std::env::temp_dir().join("eb-plain-scroll-none.eqp");
-    let c_path = CString::new(path.to_str().unwrap()).unwrap();
+    let mut len = 123usize;
+    assert!(unsafe { eb_plain_flow_tile_bytes(std::ptr::null_mut(), &opts, &mut len) }.is_null());
+    assert_eq!(len, 0, "失败时 out_len 要清 0");
     assert_eq!(
-        eb_plain_scroll_band_raw(
-            std::ptr::null_mut(),
-            0.0,
-            10.0,
-            1.0,
-            0,
-            0,
-            false,
-            c_path.as_ptr()
-        ),
+        unsafe { eb_plain_flow_tile(std::ptr::null_mut(), &opts, c_path.as_ptr()) },
         -1
     );
+    assert_eq!(
+        unsafe { eb_plain_flow_tile(std::ptr::null_mut(), std::ptr::null(), c_path.as_ptr()) },
+        -2
+    );
+    // 空句柄上换代不崩。
+    eb_plain_flow_cancel(std::ptr::null_mut());
 }
 
 #[test]
@@ -1072,12 +1020,12 @@ fn a_locator_survives_a_relayout() {
     assert_eq!(eb_plain_close(id), 0);
 }
 
-/// 滚动的一条带子可以分两次落盘：先只有字（几毫秒），再把图画上。
+/// 一屏 flow 可以分两次落盘：先只有字（几毫秒），再把图画上。
 ///
 /// 这是宿主「先字后图」用的入口，也是滚动的白块消失的地方：读者滑到一块新
-/// 带子的那一刻就有字可看，不必等一张图解完。
+/// 瓦子的那一刻就有字可看，不必等一张图解完。
 #[test]
-fn a_band_can_be_written_text_first_and_cancelled() {
+fn a_flow_tile_can_be_written_text_first_and_cancelled() {
     let _guard = serial();
     let Ok(bytes) = std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -1089,47 +1037,30 @@ fn a_band_can_be_written_text_first_and_cancelled() {
     let engine = unsafe { eb_plain_open(bytes.as_ptr(), bytes.len(), c"demo.epub".as_ptr()) };
     assert!(!engine.is_null());
     assert_eq!(
-        scroll_begin(engine, 400.0, 700.0, 0.0, 24.0, 0.0, 24.0, 1.0, 1.0, 0.0, 0.0, 0),
+        flow_begin(engine, 400.0, 700.0, 0.0, 24.0, 0.0, 24.0, 1.0, 1.0, 0.0, 0.0, 0),
         2
     );
-    let chapter = eb_plain_scroll_chapter(engine, 0);
+    let chapter = eb_plain_flow_chapter(engine, 0);
     assert_eq!(chapter.ok, 1);
 
-    // 同一块带子，先只有字，再全是图。
-    let text_path = std::env::temp_dir().join("eb-plain-band-text.eqp");
-    let full_path = std::env::temp_dir().join("eb-plain-band-full.eqp");
+    // 同一块位置，先只有字，再全是图。
+    let text_path = std::env::temp_dir().join("eb-plain-flow-text.eqp");
+    let full_path = std::env::temp_dir().join("eb-plain-flow-full.eqp");
     let _ = std::fs::remove_file(&text_path);
     let _ = std::fs::remove_file(&full_path);
     let text_c = CString::new(text_path.to_str().unwrap()).unwrap();
     let full_c = CString::new(full_path.to_str().unwrap()).unwrap();
+    let pos = EbFlowPos { spine: 0, y: 0.0 };
 
+    let text_opts = flow_tile_options(pos, chapter.height, 2.0, 0, 0, false, true);
+    let full_opts = flow_tile_options(pos, chapter.height, 2.0, 0, 0, false, false);
     assert_eq!(
-        eb_plain_scroll_band_raw_ex(
-            engine,
-            0.0,
-            chapter.height,
-            2.0,
-            0,
-            0,
-            false,
-            true,
-            text_c.as_ptr()
-        ),
+        unsafe { eb_plain_flow_tile(engine, &text_opts, text_c.as_ptr()) },
         0,
         "文字版落盘失败"
     );
     assert_eq!(
-        eb_plain_scroll_band_raw_ex(
-            engine,
-            0.0,
-            chapter.height,
-            2.0,
-            0,
-            0,
-            false,
-            false,
-            full_c.as_ptr()
-        ),
+        unsafe { eb_plain_flow_tile(engine, &full_opts, full_c.as_ptr()) },
         0,
         "完整版落盘失败"
     );
@@ -1146,37 +1077,28 @@ fn a_band_can_be_written_text_first_and_cancelled() {
 
     // 取消只是「下一次别再画了」，不是「以后都别画了」：换代之后开始的
     // 一次绘制照常完成（宿主的每次滑动都会先换代再画）。
-    eb_plain_scroll_cancel(engine);
-    let again = std::env::temp_dir().join("eb-plain-band-again.eqp");
+    eb_plain_flow_cancel(engine);
+    let again = std::env::temp_dir().join("eb-plain-flow-again.eqp");
     let _ = std::fs::remove_file(&again);
     let again_c = CString::new(again.to_str().unwrap()).unwrap();
     assert_eq!(
-        eb_plain_scroll_band_raw_ex(
-            engine,
-            0.0,
-            chapter.height,
-            2.0,
-            0,
-            0,
-            false,
-            true,
-            again_c.as_ptr()
-        ),
+        unsafe { eb_plain_flow_tile(engine, &text_opts, again_c.as_ptr()) },
         0,
         "换代之后新的一块应当照常画"
     );
 
     // 参数错照旧给错误码，不 panic。
+    let zero = flow_tile_options(pos, 0.0, 1.0, 0, 0, false, true);
     assert_eq!(
-        eb_plain_scroll_band_raw_ex(engine, 0.0, 0.0, 1.0, 0, 0, false, true, text_c.as_ptr()),
+        unsafe { eb_plain_flow_tile(engine, &zero, text_c.as_ptr()) },
         -2
     );
     assert_eq!(
-        eb_plain_scroll_band_raw_ex(engine, 0.0, 100.0, 1.0, 0, 0, false, true, std::ptr::null()),
+        unsafe { eb_plain_flow_tile(engine, &text_opts, std::ptr::null()) },
         -1
     );
     // 空句柄上换代不崩。
-    eb_plain_scroll_cancel(std::ptr::null_mut());
+    eb_plain_flow_cancel(std::ptr::null_mut());
 
     let _ = std::fs::remove_file(&text_path);
     let _ = std::fs::remove_file(&full_path);

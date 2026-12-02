@@ -37,11 +37,11 @@ use protocol::{
 ///
 /// 只加新函数、新枚举变体不算破坏（句柄、缓冲区契约不变），但结构体加字段
 /// 一定算：C 是按偏移读的。
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 
-/// 一块带子画到一半，宿主换了代（`eb_plain_scroll_cancel`）：没人要它了，
+/// 一块 flow 画到一半，宿主换了代（`eb_plain_flow_cancel`）：没人要它了，
 /// 不落盘。宿主不必当成错误，也不要重试同一块。
-pub const EB_CANCELLED: i32 = -3;
+pub const EB_FLOW_CANCELLED: i32 = -3;
 
 /// 不透明句柄。所有状态都挂在书上：书、返回字符串、封面缓存。
 ///
@@ -52,7 +52,7 @@ pub struct EbEngine {
     pub(crate) strings: Mutex<StringArena>,
     pub(crate) extras: Mutex<plain::Extras>,
     /// 画面换代：宿主开始画别的一块时加一，正在画的那一块在解下一张图之前
-    /// 退出（见 `eb_plain_scroll_cancel`）。**不取引擎锁**：它的意义正是要能在
+    /// 退出（见 `eb_plain_flow_cancel`）。**不取引擎锁**：它的意义正是要能在
     /// 锁被别人握着的时候把它松开。
     pub(crate) cancel: AtomicU64,
 }
@@ -200,13 +200,14 @@ pub extern "C" fn eb_struct_size(kind: u32) -> usize {
         plain::EB_STRUCT_LOC => std::mem::size_of::<plain::EbLoc>(),
         plain::EB_STRUCT_SELECTION_RECT => std::mem::size_of::<plain::EbSelectionRect>(),
         plain::EB_STRUCT_LINK => std::mem::size_of::<plain::EbLink>(),
-        plain::EB_STRUCT_SCROLL_CHAPTER => std::mem::size_of::<plain::EbScrollChapter>(),
-        plain::EB_STRUCT_SCROLL_LOC => std::mem::size_of::<plain::EbScrollLoc>(),
+        plain::EB_STRUCT_FLOW_POS => std::mem::size_of::<plain::EbFlowPos>(),
+        plain::EB_STRUCT_FLOW_CHAPTER => std::mem::size_of::<plain::EbFlowChapter>(),
         plain::EB_STRUCT_METADATA => std::mem::size_of::<plain::EbMetadata>(),
         plain::EB_STRUCT_IMAGE_INFO => std::mem::size_of::<plain::EbImageInfo>(),
         plain::EB_STRUCT_LAYOUT_OPTIONS => std::mem::size_of::<plain::EbLayoutOptions>(),
-        plain::EB_STRUCT_SCROLL_SLICE_OPTIONS => std::mem::size_of::<plain::EbScrollSliceOptions>(),
+        plain::EB_STRUCT_FLOW_TILE_OPTIONS => std::mem::size_of::<plain::EbFlowTileOptions>(),
         plain::EB_STRUCT_SELECTION => std::mem::size_of::<plain::EbSelection>(),
+        plain::EB_STRUCT_FLOW_HIT => std::mem::size_of::<plain::EbFlowHit>(),
         _ => 0,
     }
 }
@@ -429,46 +430,110 @@ fn dispatch(engine: &mut Engine, request: Request) -> Response {
                 external: link.external,
             }))
         }
-        Request::Scroll { viewport, style } => {
+        Request::FlowBegin { viewport, style } => {
             let viewport = viewport_core(viewport);
             let style = style_core(style);
-            match engine.scroll_begin(viewport, style) {
+            match engine.flow_begin(viewport, style) {
                 // 不在这里量全书：估计表立即可用，滚到哪章再实测哪章。
-                Ok(_) => match engine.scroll_chapters_estimated() {
-                    Ok(chapters) => Response::ScrollChapters(
-                        chapters.into_iter().map(scroll_chapter_wire).collect(),
+                Ok(_) => match engine.flow_chapters_estimated() {
+                    Ok(chapters) => Response::FlowChapters(
+                        chapters.into_iter().map(flow_chapter_wire).collect(),
                     ),
                     Err(error) => Response::Error(error.to_string()),
                 },
                 Err(error) => Response::Error(error.to_string()),
             }
         }
-        Request::ScrollChapters => match engine.scroll_chapters() {
+        Request::FlowChapters => match engine.flow_chapters() {
             Ok(chapters) => {
-                Response::ScrollChapters(chapters.into_iter().map(scroll_chapter_wire).collect())
+                Response::FlowChapters(chapters.into_iter().map(flow_chapter_wire).collect())
             }
             Err(error) => Response::Error(error.to_string()),
         },
-        Request::ScrollChaptersEstimated => match engine.scroll_chapters_estimated() {
+        Request::FlowChaptersEstimated => match engine.flow_chapters_estimated() {
             Ok(chapters) => {
-                Response::ScrollChapters(chapters.into_iter().map(scroll_chapter_wire).collect())
+                Response::FlowChapters(chapters.into_iter().map(flow_chapter_wire).collect())
             }
             Err(error) => Response::Error(error.to_string()),
         },
-        Request::ScrollMetrics => match engine.scroll_metrics() {
-            Ok(metrics) => Response::ScrollMetrics(protocol::ScrollMetrics {
-                total: metrics.total,
+        Request::FlowMetrics => match engine.flow_metrics() {
+            Ok(metrics) => Response::FlowMetrics(protocol::FlowMetrics {
+                total_estimate: metrics.total_estimate,
                 measured: metrics.measured,
                 count: metrics.count,
             }),
             Err(error) => Response::Error(error.to_string()),
         },
-        Request::ScrollIndexExport => match engine.scroll_index_export() {
+        Request::FlowIndexExport => match engine.flow_index_export() {
             Ok(bytes) => Response::Index(bytes),
             Err(error) => Response::Error(error.to_string()),
         },
-        Request::ScrollIndexImport { bytes } => match engine.scroll_index_import(&bytes) {
+        Request::FlowIndexImport { bytes } => match engine.flow_index_import(&bytes) {
             Ok(imported) => Response::Flag(imported),
+            Err(error) => Response::Error(error.to_string()),
+        },
+        Request::FlowChapter { index } => match engine.flow_chapter(index as usize) {
+            Ok(chapter) => Response::FlowChapter(Some(flow_chapter_wire(chapter))),
+            Err(ebook_reader::EngineError::ChapterOutOfRange(_)) => Response::FlowChapter(None),
+            Err(error) => Response::Error(error.to_string()),
+        },
+        Request::FlowEstimate { index } => match engine.flow_estimate(index as usize) {
+            Ok(chapter) => Response::FlowChapter(Some(flow_chapter_wire(chapter))),
+            Err(ebook_reader::EngineError::ChapterOutOfRange(_)) => Response::FlowChapter(None),
+            Err(error) => Response::Error(error.to_string()),
+        },
+        Request::FlowTotalEstimate => match engine.flow_total_estimate() {
+            Ok(height) => Response::Number(height),
+            Err(error) => Response::Error(error.to_string()),
+        },
+        Request::FlowAdvance { pos, dy } => match engine.flow_advance(flow_pos_core(pos), dy) {
+            Ok(pos) => Response::FlowPosition(Some(flow_pos_wire(pos))),
+            Err(error) => Response::Error(error.to_string()),
+        },
+        Request::FlowTile {
+            pos,
+            height,
+            scale,
+            ink,
+            paper,
+            bold,
+            skip_images,
+        } => match engine.flow_tile_with(
+            flow_pos_core(pos),
+            height,
+            scale,
+            ink,
+            paper,
+            bold,
+            ebook_reader::WindowOptions {
+                skip_images,
+                cancel: None,
+            },
+        ) {
+            Ok(Some(bitmap)) => Response::Bitmap {
+                width: bitmap.width,
+                height: bitmap.height,
+                rgba: bitmap.rgba,
+            },
+            Ok(None) => Response::Error(String::from("flow tile cancelled")),
+            Err(error) => Response::Error(error.to_string()),
+        },
+        Request::FlowHit { pos, x, y } => match engine.flow_hit(flow_pos_core(pos), x, y) {
+            Ok(hit) => Response::FlowHit(hit.map(flow_hit_wire)),
+            Err(error) => Response::Error(error.to_string()),
+        },
+        Request::FlowLine { spine, line } => match engine.flow_line(spine as usize, line) {
+            Ok(pos) => Response::FlowPosition(pos.map(flow_pos_wire)),
+            Err(error) => Response::Error(error.to_string()),
+        },
+        Request::FlowAnchor { spine, fragment } => {
+            match engine.flow_anchor(spine as usize, &fragment) {
+                Ok(pos) => Response::FlowPosition(pos.map(flow_pos_wire)),
+                Err(error) => Response::Error(error.to_string()),
+            }
+        }
+        Request::FlowProgress { pos } => match engine.flow_progress(flow_pos_core(pos)) {
+            Ok(progress) => Response::Number(progress),
             Err(error) => Response::Error(error.to_string()),
         },
         Request::AppendChapter { title, text } => match engine.append_chapter(&title, &text) {
@@ -488,52 +553,6 @@ fn dispatch(engine: &mut Engine, request: Request) -> Response {
         Request::ChapterRev { spine } => {
             Response::Rev(engine.chapter_rev(spine as usize).unwrap_or(0))
         }
-        Request::ScrollChapter { index } => match engine.scroll_chapter(index as usize) {
-            Ok(chapter) => Response::ScrollChapter(Some(scroll_chapter_wire(chapter))),
-            Err(ebook_reader::EngineError::ChapterOutOfRange(_)) => Response::ScrollChapter(None),
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::ScrollHeight => match engine.scroll_total_height() {
-            Ok(height) => Response::Number(height),
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::ScrollSpineAt { y } => match engine.scroll_spine_at(y) {
-            Ok(found) => Response::ScrollSpine(found.map(|(spine, _)| spine as u32)),
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::ScrollBand {
-            y,
-            height,
-            scale,
-            ink,
-            paper,
-            bold,
-        } => match engine.scroll_slice(y, height, scale, ink, paper, bold) {
-            Ok(bitmap) => Response::Bitmap {
-                width: bitmap.width,
-                height: bitmap.height,
-                rgba: bitmap.rgba,
-            },
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::ScrollHit { x, y } => match engine.scroll_hit(x, y) {
-            Ok(hit) => Response::ScrollHit(hit.map(scroll_loc_wire)),
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::ScrollLineY { spine, line } => match engine.scroll_line_y(spine as usize, line) {
-            Ok(y) => Response::Position(y),
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::ScrollAnchorY { spine, fragment } => {
-            match engine.scroll_anchor_y(spine as usize, &fragment) {
-                Ok(y) => Response::Position(y),
-                Err(error) => Response::Error(error.to_string()),
-            }
-        }
-        Request::ScrollProgress { y } => match engine.scroll_progress(y) {
-            Ok(progress) => Response::Number(progress),
-            Err(error) => Response::Error(error.to_string()),
-        },
         Request::RegisterFont { bytes } => match engine.register_font(bytes) {
             Ok(id) => Response::Font(id.0 as u32),
             Err(message) => Response::Error(message),
@@ -615,19 +634,32 @@ fn style_core(style: protocol::Style) -> Style {
     }
 }
 
-fn scroll_chapter_wire(chapter: ebook_reader::ScrollChapter) -> protocol::ScrollChapter {
-    protocol::ScrollChapter {
-        spine: chapter.spine as u32,
-        top: chapter.top,
+fn flow_chapter_wire(chapter: ebook_reader::FlowChapter) -> protocol::FlowChapter {
+    protocol::FlowChapter {
+        spine: chapter.spine,
         height: chapter.height,
         ok: chapter.ok,
         estimated: chapter.estimated,
     }
 }
 
-fn scroll_loc_wire(hit: ebook_reader::ScrollLoc) -> protocol::ScrollLoc {
-    protocol::ScrollLoc {
-        spine: hit.spine as i32,
+fn flow_pos_core(pos: protocol::FlowPos) -> ebook_reader::FlowPos {
+    ebook_reader::FlowPos {
+        spine: pos.spine,
+        y: pos.y,
+    }
+}
+
+fn flow_pos_wire(pos: ebook_reader::FlowPos) -> protocol::FlowPos {
+    protocol::FlowPos {
+        spine: pos.spine,
+        y: pos.y,
+    }
+}
+
+fn flow_hit_wire(hit: ebook_reader::FlowHit) -> protocol::FlowHit {
+    protocol::FlowHit {
+        spine: hit.spine,
         line: hit.line,
         byte: hit.byte,
         y: hit.y,

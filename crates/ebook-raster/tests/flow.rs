@@ -1,4 +1,4 @@
-//! `paint_window`：滚动瓦片只画自己那一段，流坐标 `top` 落在 surface 的
+//! `paint_window`：流瓦片只画自己那一段，流坐标 `top` 落在 surface 的
 //! y=0，窗口之外的内容不画。
 
 use ebook_format::xhtml::{build, NoAssets};
@@ -44,7 +44,7 @@ fn body(paragraphs: usize) -> String {
         .collect::<String>()
 }
 
-fn scroll_ir() -> LayoutResult {
+fn flow_ir() -> LayoutResult {
     let html = format!(
         "<html><head><style>body{{margin:0}}p{{margin:0;font-size:16px;line-height:24px}}\
          </style></head><body>{}</body></html>",
@@ -57,7 +57,7 @@ fn scroll_ir() -> LayoutResult {
     };
     let constraint = PageConstraint::new(200.0, 200.0).with_margin(EdgesF::all(0.0));
     let options = LayoutOptions {
-        mode: Mode::Scroll,
+        mode: Mode::Flow,
         ..LayoutOptions::default()
     };
     Layout::new().layout_with(&doc, &env, &constraint, &options)
@@ -81,7 +81,7 @@ fn ink(surface: &RgbaSurface) -> usize {
 
 #[test]
 fn a_tile_starts_at_its_own_content_y() {
-    let ir = scroll_ir();
+    let ir = flow_ir();
     assert_eq!(ir.pages.len(), 1);
     let page = &ir.pages[0];
     assert!(page.size.h > 400.0, "content height {}", page.size.h);
@@ -99,7 +99,7 @@ fn a_tile_starts_at_its_own_content_y() {
 
 #[test]
 fn beyond_the_content_is_paper() {
-    let ir = scroll_ir();
+    let ir = flow_ir();
     let page = &ir.pages[0];
     let empty = window(&ir, page.size.h + 10_000.0, 200.0);
     assert_eq!(ink(&empty), 0);
@@ -107,7 +107,7 @@ fn beyond_the_content_is_paper() {
 
 #[test]
 fn a_window_is_the_same_every_time() {
-    let ir = scroll_ir();
+    let ir = flow_ir();
     let a = window(&ir, 96.0, 240.0);
     let b = window(&ir, 96.0, 240.0);
     assert_eq!(a.pixels(), b.pixels());
@@ -156,7 +156,7 @@ fn counted(ir: &LayoutResult, top: f32, height: f32) -> usize {
 
 #[test]
 fn a_tile_only_touches_glyphs_inside_its_band() {
-    let ir = scroll_ir();
+    let ir = flow_ir();
     let page = &ir.pages[0];
     // 整页 = 全章：每行都查。
     let whole = counted(&ir, 0.0, page.size.h);

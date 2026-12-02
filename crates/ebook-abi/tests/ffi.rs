@@ -1,6 +1,6 @@
 //! C ABI 的往返测试：走真正的 `extern "C"` 入口，包括缓冲区的分配与释放。
 
-use ebook_abi::protocol::{Insets, Request, Response, Style, Viewport};
+use ebook_abi::protocol::{FlowPos, Insets, Request, Response, Style, Viewport};
 use ebook_abi::*;
 
 /// `eb_last_error` / `eb_plain_last_error` 是进程级缓冲：成功开书会清空它。
@@ -252,60 +252,57 @@ fn version_and_the_error_buffer_contract() {
 }
 
 #[test]
-fn scroll_requests_round_trip() {
+fn flow_requests_round_trip() {
     let _guard = serial();
     let engine = open();
 
-    // 开始会话，一次拿到章节表（协议面可以返回数组）。
+    // 开始 flow，一次拿到章节表（协议面可以返回数组）。
     let chapters = match call(
         engine,
-        &Request::Scroll {
+        &Request::FlowBegin {
             viewport: viewport(),
             style: style(),
         },
     ) {
-        Response::ScrollChapters(chapters) => chapters,
-        other => panic!("Scroll 应回章节表，实际 {other:?}"),
+        Response::FlowChapters(chapters) => chapters,
+        other => panic!("FlowBegin 应回章节表，实际 {other:?}"),
     };
     assert!(!chapters.is_empty(), "demo.txt 应至少一章");
     assert_eq!(chapters[0].spine, 0);
-    assert_eq!(chapters[0].top, 0.0);
     assert!(chapters[0].height > 0.0);
-    for pair in chapters.windows(2) {
-        assert!((pair[1].top - (pair[0].top + pair[0].height)).abs() < 0.01);
-    }
 
-    let total = match call(engine, &Request::ScrollHeight) {
-        Response::Number(total) => total,
-        other => panic!("ScrollHeight 应回数字，实际 {other:?}"),
+    // 全部实测后再问总高；正好等于各章高度之和。
+    let chapters = match call(engine, &Request::FlowChapters) {
+        Response::FlowChapters(chapters) => chapters,
+        other => panic!("FlowChapters 应回章节表，实际 {other:?}"),
     };
-    let last = chapters.last().unwrap();
-    assert!((total - (last.top + last.height)).abs() < 0.01);
-
-    // 流坐标 → 章 → 章首。
+    let total = match call(engine, &Request::FlowTotalEstimate) {
+        Response::Number(total) => total,
+        other => panic!("FlowTotalEstimate 应回数字，实际 {other:?}"),
+    };
+    let sum: f32 = chapters.iter().map(|chapter| chapter.height).sum();
+    assert!((total - sum).abs() < 0.01);
     assert!(matches!(
-        call(engine, &Request::ScrollSpineAt { y: 0.0 }),
-        Response::ScrollSpine(Some(0))
+        call(engine, &Request::FlowChapter { index: 9999 }),
+        Response::FlowChapter(None)
     ));
     assert!(matches!(
-        call(engine, &Request::ScrollSpineAt { y: total + 500.0 }),
-        Response::ScrollSpine(None)
-    ));
-    assert!(matches!(
-        call(engine, &Request::ScrollChapter { index: 9999 }),
-        Response::ScrollChapter(None)
+        call(engine, &Request::FlowEstimate { index: 9999 }),
+        Response::FlowChapter(None)
     ));
 
-    // 可见带：直接回像素，不用落盘。
+    // 一屏：直接回像素，不用落盘。
+    let origin = FlowPos { spine: 0, y: 0.0 };
     match call(
         engine,
-        &Request::ScrollBand {
-            y: 0.0,
+        &Request::FlowTile {
+            pos: origin,
             height: 100.0,
             scale: 1.0,
             ink: 0,
             paper: 0,
             bold: false,
+            skip_images: false,
         },
     ) {
         Response::Bitmap {
@@ -317,46 +314,82 @@ fn scroll_requests_round_trip() {
             assert_eq!(height, 100);
             assert_eq!(rgba.len(), 400 * 100 * 4);
         }
-        other => panic!("ScrollBand 应回位图，实际 {other:?}"),
+        other => panic!("FlowTile 应回位图，实际 {other:?}"),
     }
 
-    // 命中带章号，行号能换回同一个流坐标。
-    let hit = match call(engine, &Request::ScrollHit { x: 40.0, y: 20.0 }) {
-        Response::ScrollHit(Some(hit)) => hit,
-        other => panic!("ScrollHit 应有命中，实际 {other:?}"),
+    // 命中带章号，行号能换回同一个章内位置。
+    let hit = match call(
+        engine,
+        &Request::FlowHit {
+            pos: origin,
+            x: 40.0,
+            y: 20.0,
+        },
+    ) {
+        Response::FlowHit(Some(hit)) => hit,
+        other => panic!("FlowHit 应有命中，实际 {other:?}"),
     };
     assert_eq!(hit.spine, 0);
     match call(
         engine,
-        &Request::ScrollLineY {
+        &Request::FlowLine {
             spine: 0,
             line: hit.line,
         },
     ) {
-        Response::Position(Some(y)) => assert!((y - hit.y).abs() < 0.01),
-        other => panic!("ScrollLineY 应回位置，实际 {other:?}"),
+        Response::FlowPosition(Some(pos)) => {
+            assert_eq!(pos.spine, 0);
+            assert!((pos.y - hit.y).abs() < 0.01);
+        }
+        other => panic!("FlowLine 应回位置，实际 {other:?}"),
     }
     // 不存在的锚点：`None`，不是错误。
     assert!(matches!(
         call(
             engine,
-            &Request::ScrollAnchorY {
+            &Request::FlowAnchor {
                 spine: 0,
                 fragment: "not-here".to_string(),
             },
         ),
-        Response::Position(None)
+        Response::FlowPosition(None)
     ));
 
-    // 进度：书尾是 1。会话没开始时是 Error。
-    match call(engine, &Request::ScrollProgress { y: total }) {
+    // 进度：书尾是 1。
+    let last = chapters.last().unwrap();
+    let end = FlowPos {
+        spine: last.spine,
+        y: last.height,
+    };
+    match call(engine, &Request::FlowProgress { pos: end }) {
         Response::Number(progress) => assert!((progress - 1.0).abs() < 1.0e-6),
-        other => panic!("ScrollProgress 应回数字，实际 {other:?}"),
+        other => panic!("FlowProgress 应回数字，实际 {other:?}"),
     }
+
+    // 步进跨过第一章正好到下一章首（只有一个章时就留在书尾）。
+    match call(
+        engine,
+        &Request::FlowAdvance {
+            pos: origin,
+            dy: chapters[0].height,
+        },
+    ) {
+        Response::FlowPosition(Some(pos)) => {
+            if chapters.len() > 1 {
+                assert_eq!(pos.spine, 1);
+                assert!(pos.y.abs() < 0.01);
+            } else {
+                assert_eq!(pos.spine, 0);
+                assert!((pos.y - chapters[0].height).abs() < 0.01);
+            }
+        }
+        other => panic!("FlowAdvance 应回位置，实际 {other:?}"),
+    }
+
     unsafe { eb_close(engine) };
     let bare = open();
     assert!(matches!(
-        call(bare, &Request::ScrollHeight),
+        call(bare, &Request::FlowTotalEstimate),
         Response::Error(_)
     ));
     unsafe { eb_close(bare) };

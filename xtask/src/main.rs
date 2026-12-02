@@ -8,7 +8,7 @@ use ebook_font::FontBook;
 use ebook_ir::{
     codec, EdgesF, Fit, ImageData, ImageId, LayoutResult, RectF, Resources, Rgba8, Surface,
 };
-use ebook_layout::{Layout, LayoutEnv, NoImageSizes, PageConstraint, StubMeasurer};
+use ebook_layout::{Layout, LayoutEnv, LayoutOptions, NoImageSizes, PageConstraint, StubMeasurer};
 use ebook_raster::RgbaSurface;
 
 // 512 KiB 是原始预算。EPUB 容错（ZIP64、编码回退、病态输入限额）约 +21 KB；
@@ -383,10 +383,25 @@ fn epub_ir() -> Vec<u8> {
     )
 }
 
+fn flow_ir() -> Vec<u8> {
+    let doc = doc_for(
+        "demo.txt",
+        std::fs::read("fixtures/demo.txt").expect("fixtures/demo.txt"),
+    );
+    let env = LayoutEnv {
+        measurer: &StubMeasurer,
+        resources: &NoImageSizes,
+    };
+    let constraint = PageConstraint::new(600.0, 800.0).with_margin(EdgesF::all(24.0));
+    let ir = Layout::new().layout_with(&doc, &env, &constraint, &LayoutOptions::flow());
+    codec::to_bytes(&ir).expect("encode")
+}
+
 fn golden(bless: bool) -> ExitCode {
     let cases = [
         ("tests/golden/demo.ir", demo_ir()),
         ("tests/golden/epub.ir", epub_ir()),
+        ("tests/golden/demo-flow.ir", flow_ir()),
     ];
     let mut ok = true;
     for (name, actual) in cases {

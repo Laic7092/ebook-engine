@@ -133,11 +133,11 @@ fn mode_switch_reuses_the_flow() {
     let paged = LayoutOptions::default();
     let first = cached(&doc, &c, &paged, &mut cache, REV);
 
-    // 分页 ↔ 滚动只换分页策略，断行结果完全一样。
-    let scroll = LayoutOptions::scroll();
-    let second = cached(&doc, &c, &scroll, &mut cache, REV);
+    // 分页 ↔ 连续流只换分页策略，断行结果完全一样。
+    let flow = LayoutOptions::flow();
+    let second = cached(&doc, &c, &flow, &mut cache, REV);
     assert_eq!(cache.hits(), 1, "换模式必须命中");
-    assert_bytes_equal(&second, &plain(&doc, &c, &scroll), "换模式");
+    assert_bytes_equal(&second, &plain(&doc, &c, &flow), "换模式");
     assert_ne!(
         ebook_ir::codec::to_bytes(&first).unwrap(),
         ebook_ir::codec::to_bytes(&second).unwrap(),

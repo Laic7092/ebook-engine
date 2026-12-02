@@ -78,18 +78,18 @@ fn style_change_misses() {
 }
 
 #[test]
-fn page_and_scroll_modes_share_the_flow() {
+fn page_and_flow_modes_share_the_flow() {
     let mut engine = Engine::open(demo(), "demo.txt").unwrap();
     engine.layout(0, viewport(700.0), Style::default()).unwrap();
     engine
-        .layout_scroll(0, viewport(700.0), Style::default())
+        .layout_flow(0, viewport(700.0), Style::default())
         .unwrap();
     let (hits, misses) = engine.flow_cache_stats();
     assert_eq!((hits, misses), (1, 1), "分页与滚动共用同一份断行");
 
     let mut fresh = Engine::open(demo(), "demo.txt").unwrap();
     fresh
-        .layout_scroll(0, viewport(700.0), Style::default())
+        .layout_flow(0, viewport(700.0), Style::default())
         .unwrap();
-    assert_eq!(bytes(&engine), bytes(&fresh), "滚动模式的 IR 仍逐字节相同");
+    assert_eq!(bytes(&engine), bytes(&fresh), "连续流的 IR 仍逐字节相同");
 }

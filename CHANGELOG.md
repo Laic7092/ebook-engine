@@ -5,6 +5,38 @@
 
 ## [Unreleased]
 
+连续流彻底重写，不保留旧的滚动接口。
+
+旧模型把位置存成全书 `y`，因此必须先有一张“章节 top 表”；为了让短章也占满
+一屏，章高又被向上取整。结果是：`content_height` 与 `scroll_chapter().height`
+对不上，测量后面的章会让当前屏移动，跨章拼接和命中都在 reader 里维护第二套
+坐标。现在位置是 `(spine, y)`，全书总高降级为滚动条估计值。
+
+### Changed (breaking)
+
+- **位置**：`FlowPos { spine, y }`，`y` 是章内坐标。渲染、命中、行/锚点、
+  书签都用它；全书总高只给滚动条/progress。
+- **排版**：`Mode::Scroll` → `Mode::Flow`，`LayoutOptions::scroll()` →
+  `flow()`，`Engine::layout_scroll` → `layout_flow`。章高是真实内容高度，
+  删除 `ceil_to_viewport`；短章不再被补到一屏，章间默认无空隙。
+- **Reader**：`scroll_*` / `ScrollChapter` / `ScrollLoc` / `content_height` /
+  `bitmap_window` 全部删除。新增 `flow_begin` / `flow_chapter` /
+  `flow_estimate` / `flow_total_estimate` / `flow_normalize` / `flow_advance` /
+  `flow_tile` / `flow_tile_with` / `flow_hit` / `flow_line` / `flow_anchor` /
+  `flow_progress` / `flow_prefetch` / `flow_index_export/import`。
+- **渲染**：新增 `ebook_render::paint_flow_part`。跨章一屏由 render 逐章画进
+  同一张 surface，reader 不再逐章分配位图、按行拷贝。
+- **C ABI**：`EB_ABI_VERSION` 4 → 5；`EB_LAYOUT_OPTIONS_VERSION` 1 → 2；
+  `EbLayoutOptions` 去掉 `scroll` 字段。`eb_plain_scroll_*`、
+  `eb_plain_content_height`、`eb_plain_page_slice_*`、`EbScrollChapter`、
+  `EbScrollLoc`、`EbScrollSliceOptions` 删除；新增 `EbFlowPos`、
+  `EbFlowChapter`、`EbFlowHit`、`EbFlowTileOptions` 与
+  `eb_plain_flow_*`。取消常量改为 `EB_FLOW_CANCELLED`。
+- **协议**：postcard 面 `Request::Scroll*` / `Response::Scroll*` 换成
+  `Flow*`；新增 `Request::FlowTile`。
+- **测试**：`flow.rs` 覆盖跨章瓦片、精确章高、懒测量不移动当前屏、
+  同位置逐字节复现、先字后图与取消。
+
 ## [0.9.0] - 2026-12-04
 
 滚动的一枚瓦片可以分两次画：先只有字，再补图。

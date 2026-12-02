@@ -303,11 +303,11 @@ fn page_cost(
     total
 }
 
-/// 滚动模式的计划：整章只有一页，从 unit 0、y 0 开始。
+/// 连续流的计划：整章只有一页，从 unit 0、y 0 开始。
 ///
 /// 断行结果和分页模式完全一样，这里只是不切页；`Page.size.h` 由调用方
 /// 换成内容实际高度。
-pub(crate) fn plan_scroll() -> Plan {
+pub(crate) fn plan_flow() -> Plan {
     Plan {
         starts: alloc::vec![PageStart {
             unit: 0,

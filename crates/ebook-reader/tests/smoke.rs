@@ -118,51 +118,68 @@ fn style_changes_repaginate_without_touching_geometry() {
 }
 
 #[test]
-fn scroll_mode_is_one_tall_page() {
+fn flow_is_one_tall_page_per_chapter() {
     let mut engine = Engine::open(demo(), "demo.txt").unwrap();
     let mut viewport = Viewport::new(400.0, 700.0);
-    // 滚动模式：上下留白交给宿主，左右留白留给页。
+    // flow：上下留白交给宿主，左右留白留给页。
     viewport.insets = EdgesF {
         top: 0.0,
         right: 24.0,
         bottom: 0.0,
         left: 24.0,
     };
-    engine.layout_scroll(0, viewport, Style::default()).unwrap();
-    assert!(engine.is_scroll());
-    assert_eq!(engine.page_count(), 1);
-    let height = engine.content_height();
+    engine.flow_begin(viewport, Style::default()).unwrap();
+    let first = engine.flow_chapter(0).unwrap();
+    assert!(first.ok);
+    let height = first.height;
     assert!(height > 0.0, "content height {height}");
+    assert_eq!(engine.page_count(), 1);
 
-    let top = engine
-        .bitmap_window(0, 0.0, 120.0, 1.0, 0, 0, false)
-        .unwrap();
+    let pos = ebook_reader::FlowPos { spine: 0, y: 0.0 };
+    let top = engine.flow_tile(pos, 120.0, 1.0, 0, 0, false).unwrap();
     assert_eq!(top.width, 400);
     assert_eq!(top.height, 120);
     assert_eq!(top.rgba.len(), 400 * 120 * 4);
     let bottom = engine
-        .bitmap_window(0, (height - 120.0).max(0.0), 120.0, 1.0, 0, 0, false)
+        .flow_tile(
+            ebook_reader::FlowPos {
+                spine: 0,
+                y: (height - 120.0).max(0.0),
+            },
+            120.0,
+            1.0,
+            0,
+            0,
+            false,
+        )
         .unwrap();
     assert_eq!(bottom.width, 400);
     assert_eq!(bottom.height, 120);
 
-    // 窗口必须是正的；越界页号仍然是错误。
-    assert!(engine.bitmap_window(0, 0.0, 0.0, 1.0, 0, 0, false).is_err());
-    assert!(engine
-        .bitmap_window(9, 0.0, 100.0, 1.0, 0, 0, false)
-        .is_err());
+    // 窗口必须是正的。
+    assert!(engine.flow_tile(pos, 0.0, 1.0, 0, 0, false).is_err());
 
-    // 命中仍是页内坐标：滚动页的 inset.top 是 0，所以 y 就是流坐标。
-    let hit = engine.hit(0, 60.0, 40.0).expect("第一行");
-    assert_eq!(hit.page, 0);
-    let progress = engine.progress(hit).unwrap();
+    let hit = engine.flow_hit(pos, 60.0, 40.0).unwrap().expect("第一行");
+    assert_eq!(hit.spine, 0);
+    let progress = engine
+        .flow_progress(ebook_reader::FlowPos { spine: 0, y: hit.y })
+        .unwrap();
     assert!((0.0..=1.0).contains(&progress));
-    let later = engine.hit(0, 60.0, height / 2.0).expect("中间一行");
-    assert!(engine.progress(later).unwrap() >= progress);
+    let later = engine
+        .flow_hit(pos, 60.0, height / 2.0)
+        .unwrap()
+        .expect("中间一行");
+    let later_progress = engine
+        .flow_progress(ebook_reader::FlowPos {
+            spine: 0,
+            y: later.y,
+        })
+        .unwrap();
+    assert!(later_progress >= progress);
 }
 
 #[test]
-fn scroll_tiles_render_on_independent_engines() {
+fn flow_tiles_render_on_independent_engines() {
     // 一个 `Engine` 是 `&mut`，但书和排版没有全局状态：多个引擎可以同时
     // 各自排一章、各自取瓦片。
     let handles: Vec<_> = (0..4)
@@ -176,10 +193,20 @@ fn scroll_tiles_render_on_independent_engines() {
                     bottom: 0.0,
                     left: 24.0,
                 };
-                engine.layout_scroll(0, viewport, Style::default()).unwrap();
-                let height = engine.content_height();
+                engine.flow_begin(viewport, Style::default()).unwrap();
+                let height = engine.flow_chapter(0).unwrap().height;
                 let tile = engine
-                    .bitmap_window(0, height / 3.0, 240.0, 1.0, 0, 0, false)
+                    .flow_tile(
+                        ebook_reader::FlowPos {
+                            spine: 0,
+                            y: height / 3.0,
+                        },
+                        240.0,
+                        1.0,
+                        0,
+                        0,
+                        false,
+                    )
                     .unwrap();
                 (height, tile.width, tile.height, tile.rgba.len())
             })

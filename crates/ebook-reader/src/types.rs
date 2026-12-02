@@ -175,26 +175,34 @@ pub struct PageBox {
     pub progress: f32,
 }
 
-/// 滚动会话里的一章：起点、内容高度、这章排没排成功。
+/// 连续滚动的位置：章 + 章内流坐标（点）。`y` 是视口顶边在这一章里的位置。
+///
+/// 这是渲染、命中、锚点、书签唯一的位置类型。全书 `y` 只给滚动条/进度条，
+/// 不参与任何内容定位。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FlowPos {
+    pub spine: u32,
+    pub y: f32,
+}
+
+/// 一章的内容高度与测量状态。
 #[derive(Clone, Copy, Debug)]
-pub struct ScrollChapter {
+pub struct FlowChapter {
     /// 章节在 spine 里的下标。
-    pub spine: usize,
-    /// 全章在全书流坐标里的起点（当前高度索引里前面所有章的高度之和）。
-    pub top: f32,
-    /// 本章高度：实测值按视口高向上取整（至少一屏）；还没实测时是估计值。
+    pub spine: u32,
+    /// 真实内容高度（实测）；`estimated == true` 时是估计值。
     pub height: f32,
     /// 排版成功为 `true`；失败的章高度按 0 计，不会拖垮后面的章。
     pub ok: bool,
-    /// `true` 表示 `height` 还是估计值，宿主可以再调 `scroll_chapter` 实测。
+    /// `true` 表示 `height` 还是估计值，宿主可以再调 `flow_chapter` 实测。
     pub estimated: bool,
 }
 
-/// 全书高度索引的当前状态。滚动条/进度条用它决定“要不要先接受一个估计值”。
+/// 全书高度索引的当前状态。只服务滚动条/进度条。
 #[derive(Clone, Copy, Debug)]
-pub struct ScrollMetrics {
+pub struct FlowMetrics {
     /// 当前高度索引里的全书总高（实测 + 估计）。
-    pub total: f32,
+    pub total_estimate: f32,
     /// 已经实测过的章数。
     pub measured: u32,
     /// 总章数。
@@ -220,16 +228,16 @@ pub struct LocatorRange {
     pub end: Locator,
 }
 
-/// 滚动模式下的命中结果：全书的章 + 章内位置。
+/// 连续滚动的命中结果：章 + 章内位置。
 #[derive(Clone, Copy, Debug)]
-pub struct ScrollLoc {
+pub struct FlowHit {
     /// 落在哪个 spine 下标。
-    pub spine: usize,
+    pub spine: u32,
     /// 全章行号（不是页内行号）。
     pub line: u32,
     /// 该行内的字节偏移。
     pub byte: u32,
-    /// 该行行盒顶边在全书流坐标里的位置。
+    /// 该行行盒顶边在章内流坐标里的位置。
     pub y: f32,
 }
 
@@ -287,7 +295,7 @@ pub struct SearchResults {
 pub struct MemoryUsage {
     /// 当前章 IR。
     pub layout_bytes: usize,
-    /// 滚动会话跨章保留的 IR。
+    /// flow 会话跨章保留的 IR。
     pub chapters_bytes: usize,
     /// 断行/整形前段缓存。
     pub flow_bytes: usize,
@@ -326,8 +334,8 @@ pub enum EngineError {
     NoBook,
     /// 还没有排版，或者排版的章节已经被换掉。
     NoLayout,
-    /// 还没有开始连续滚动会话（或者字体换过、会话已失效）。
-    NoScroll,
+    /// 还没有开始 flow 会话（或者字体换过、会话已失效）。
+    NoFlow,
     /// 页号越界。
     PageOutOfRange(u32),
     /// 章节下标越界。
@@ -345,7 +353,7 @@ impl std::fmt::Display for EngineError {
         match self {
             EngineError::NoBook => write!(f, "没有打开的书"),
             EngineError::NoLayout => write!(f, "还没有排版"),
-            EngineError::NoScroll => write!(f, "还没有开始滚动会话"),
+            EngineError::NoFlow => write!(f, "还没有开始 flow 会话"),
             EngineError::PageOutOfRange(page) => write!(f, "页号越界: {page}"),
             EngineError::ChapterOutOfRange(spine) => write!(f, "章节下标越界: {spine}"),
             EngineError::Chapter(message) => write!(f, "章节解析失败: {message}"),
