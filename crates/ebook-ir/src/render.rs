@@ -82,6 +82,41 @@ pub trait Surface {
         self.glyph_run(&moved, glyphs, res);
     }
 
+    /// 平移并缩放一个 run：`run.origin` 加 `shift` 后乘 `scale`，字号与
+    /// 每个字形的 advance 也乘 `scale`。
+    ///
+    /// 默认实现为了兼容性会复制 `GlyphRun`（含 `text`）和整条 glyph 表；
+    /// 光栅后端覆盖它，直接按缩放后的数值光栅，热路径上不再为每个 run
+    /// 分配两个临时数组。
+    fn glyph_run_scaled(
+        &mut self,
+        run: &GlyphRun,
+        glyphs: &[Glyph],
+        shift: PointF,
+        scale: f32,
+        res: &mut dyn Resources,
+    ) {
+        if !scale.is_finite() || (scale - 1.0).abs() <= f32::EPSILON {
+            self.glyph_run_shifted(run, glyphs, shift, res);
+            return;
+        }
+        let mut moved = run.clone();
+        moved.origin = PointF::new(
+            (run.origin.x + shift.x) * scale,
+            (run.origin.y + shift.y) * scale,
+        );
+        moved.size = run.size * scale;
+        let scaled: Vec<Glyph> = glyphs
+            .iter()
+            .map(|glyph| Glyph {
+                dx: glyph.dx * scale,
+                dy: glyph.dy * scale,
+                ..*glyph
+            })
+            .collect();
+        self.glyph_run(&moved, &scaled, res);
+    }
+
     fn rect(&mut self, rect: RectF, color: Rgba8);
     fn border(&mut self, border: &BorderBox);
     fn image(&mut self, id: ImageId, rect: RectF, fit: Fit, res: &mut dyn Resources);

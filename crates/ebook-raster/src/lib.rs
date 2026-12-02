@@ -869,6 +869,43 @@ impl RgbaSurface {
             }
         }
     }
+
+    /// 平移 + 缩放版的热路径：字号、advance、基线一起乘 `scale`，但不复制
+    /// `GlyphRun` 或 glyph 表。调用方保证 `scale` 是有效的设备像素比。
+    fn glyph_run_scaled_at(
+        &mut self,
+        run: &GlyphRun,
+        glyphs: &[Glyph],
+        origin: PointF,
+        scale: f32,
+        res: &mut dyn Resources,
+    ) {
+        let mut pen_x = origin.x;
+        let baseline = origin.y;
+        let size = run.size * scale;
+        for glyph in glyphs {
+            let advance = glyph.dx * scale;
+            let pen_y = baseline + glyph.dy * scale;
+            let origin_x = floor_i(pen_x);
+            let origin_y = floor_i(pen_y);
+            let dx = pen_x - origin_x as f32;
+            let dy = pen_y - origin_y as f32;
+            if let Some(bitmap) = res.glyph_alpha_at(run.font, glyph.gid, size, dx, dy) {
+                let color = self.ink_for(run.color);
+                self.draw_glyph(color, &bitmap, origin_x, origin_y);
+            }
+            pen_x += advance;
+        }
+        if run.underline {
+            let width = pen_x - origin.x;
+            if width > 0.0 {
+                let y = baseline + (size * 0.08).max(1.0);
+                let height = (size * 0.055).max(1.0);
+                let color = self.ink_for(run.color);
+                self.fill_rect(RectF::new(origin.x, y, width, height), color);
+            }
+        }
+    }
 }
 
 impl Surface for RgbaSurface {
@@ -891,6 +928,25 @@ impl Surface for RgbaSurface {
         // 热路径：直接加平移，不 clone `GlyphRun`。
         let origin = run.origin.shifted(shift.x, shift.y);
         self.glyph_run_at(run, glyphs, origin, res);
+    }
+
+    fn glyph_run_scaled(
+        &mut self,
+        run: &GlyphRun,
+        glyphs: &[Glyph],
+        shift: PointF,
+        scale: f32,
+        res: &mut dyn Resources,
+    ) {
+        if !scale.is_finite() || scale <= 0.0 || (scale - 1.0).abs() <= f32::EPSILON {
+            self.glyph_run_shifted(run, glyphs, shift, res);
+            return;
+        }
+        let origin = PointF::new(
+            (run.origin.x + shift.x) * scale,
+            (run.origin.y + shift.y) * scale,
+        );
+        self.glyph_run_scaled_at(run, glyphs, origin, scale, res);
     }
 
     fn rect(&mut self, rect: RectF, color: Rgba8) {

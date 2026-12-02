@@ -1536,15 +1536,19 @@ impl Engine {
             });
         }
 
+        let paper = if paper == 0 {
+            Rgba8::WHITE
+        } else {
+            unpack_rgba(paper)
+        };
         let mut surface = RgbaSurface::new(width, rows);
         if ink != 0 {
             surface.set_tone(Some(Tone::text(unpack_rgba(ink))));
         }
-        surface.clear(if paper == 0 {
-            Rgba8::WHITE
-        } else {
-            unpack_rgba(paper)
-        });
+        // `RgbaSurface::new` 已经铺好白纸；非白纸才需要再清一次。
+        if paper != Rgba8::WHITE {
+            surface.clear(paper);
+        }
 
         for segment in segments {
             if opts.cancel.is_some_and(|cancel| cancel.is_cancelled()) {
