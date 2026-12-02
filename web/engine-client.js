@@ -199,6 +199,9 @@ export function createEngine(options = {}) {
     flowAdvance(spine, y, dy) {
       return send("flowAdvance", { spine, y, dy });
     },
+    flowPosAtOffset(offset) {
+      return send("flowPosAtOffset", { offset });
+    },
     flowLine(spine, line) {
       return send("flowLine", { spine, line });
     },

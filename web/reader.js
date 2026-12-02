@@ -37,6 +37,8 @@ export const DEFAULT_SETTINGS = {
   align: "book",
   theme: "light",
   animation: "slide",
+  // paged: 一章排成多页；scroll: 全书连续滚动，位置是 (spine, y)。
+  mode: "paged",
 };
 
 const ALIGN_CODES = { book: 0, start: 1, center: 2, end: 3, justify: 4 };
@@ -120,6 +122,7 @@ export function createReader(options) {
   const letterSpacingLabelEl = element("letter-spacing-label");
   const alignEl = element("text-align");
   const animationEl = element("page-animation");
+  const modeEl = element("reading-mode");
   const marginEl = element("margin");
   const marginLabelEl = element("margin-label");
   const settingsResetEl = element("settings-reset");
@@ -132,6 +135,13 @@ export function createReader(options) {
   let book = null;
   let currentRecord = null;
   let layout = null;
+  // 连续流状态：位置是章内 (spine, y)，全书总高只用于进度条。
+  let flow = null;
+  let flowDims = null;
+  let flowPos = { spine: 0, y: 0 };
+  let flowPercent = 0;
+  let flowChapterHeight = 0;
+  let flowToken = 0;
   let chapter = 0;
   let page = 0;
   let tocItems = [];
@@ -263,6 +273,9 @@ export function createReader(options) {
   }
 
   async function render() {
+    if (settings.mode === "scroll") {
+      return renderFlow();
+    }
     if (!layout || !layout.pages.length) {
       return;
     }
@@ -383,7 +396,7 @@ export function createReader(options) {
   }
 
   function schedulePrefetch() {
-    if (!canCopy || !layout || animating || turn) {
+    if (!canCopy || settings.mode === "scroll" || !layout || animating || turn) {
       return;
     }
     if (prefetchTimer) {
@@ -472,6 +485,9 @@ export function createReader(options) {
   }
 
   function bookProgress(shown) {
+    if (settings.mode === "scroll") {
+      return clamp(flowPercent, 0, 1);
+    }
     const info = layout.pages[shown];
     const inChapter = Number(info.progress) || 0;
     const total = book && book.spine.length ? book.spine.length : 1;
@@ -490,17 +506,31 @@ export function createReader(options) {
       clearTimeout(progressTimer);
       progressTimer = 0;
     }
-    if (!currentRecord || !layout || !layout.pages[page] || !book) {
+    if (!currentRecord || !book) {
       return;
     }
-    const info = layout.pages[page];
-    const record = {
-      spine: chapter,
-      line: info.lines.start,
-      page,
-      percent: bookProgress(page),
-      updated: Date.now(),
-    };
+    let record;
+    if (settings.mode === "scroll") {
+      record = {
+        spine: flowPos.spine,
+        y: flowPos.y,
+        page: 0,
+        percent: bookProgress(0),
+        updated: Date.now(),
+      };
+    } else {
+      if (!layout || !layout.pages[page]) {
+        return;
+      }
+      const info = layout.pages[page];
+      record = {
+        spine: chapter,
+        line: info.lines.start,
+        page,
+        percent: bookProgress(page),
+        updated: Date.now(),
+      };
+    }
     Promise.resolve(store.putProgress(currentRecord.id, record)).catch(() => {});
   }
 
@@ -572,7 +602,7 @@ export function createReader(options) {
       return;
     }
     try {
-      await layoutChapter(entry.spine, 0);
+      await layoutChapter(entry.spine, settings.mode === "scroll" ? { y: 0 } : 0);
       if (entry.fragment) {
         await jumpToFragment(entry.fragment);
       }
@@ -846,6 +876,9 @@ export function createReader(options) {
   }
 
   async function layoutChapter(index, target) {
+    if (settings.mode === "scroll") {
+      return layoutFlowChapter(index, target);
+    }
     if (animating || turn) {
       cancelAnimation();
     }
@@ -884,6 +917,216 @@ export function createReader(options) {
     saveProgressSoon();
   }
 
+  // ---- 连续流 -------------------------------------------------------------
+
+  function flowKey(dims) {
+    return [
+      dims.width,
+      dims.height,
+      dims.left,
+      dims.right,
+      dims.top,
+      dims.bottom,
+      layoutFontScale(),
+      settings.lineHeight,
+      settings.letterSpacing,
+      ALIGN_CODES[settings.align] ?? 0,
+    ].join("|");
+  }
+
+  async function ensureFlow(dims) {
+    const key = flowKey(dims);
+    if (flow && flowDims && flow.key === key) {
+      return;
+    }
+    const count = await engine.flowBegin({
+      width: dims.width,
+      height: dims.height,
+      left: dims.left,
+      right: dims.right,
+      top: dims.top,
+      bottom: dims.bottom,
+      fontScale: layoutFontScale(),
+      lineScale: settings.lineHeight,
+      letter: settings.letterSpacing,
+      align: ALIGN_CODES[settings.align] ?? 0,
+    });
+    if (count < 0) {
+      throw new Error("连续流初始化失败");
+    }
+    const total = await engine.flowTotalEstimate().catch(() => 0);
+    flowDims = dims;
+    flow = { key, count, total };
+  }
+
+  async function layoutFlowChapter(index, target) {
+    if (animating || turn) {
+      cancelAnimation();
+    }
+    selection.clear();
+    clearPageCache();
+    layout = null;
+    page = 0;
+    chapter = clamp(index, 0, book.spine.length - 1);
+    const dims = layoutDims();
+    layoutDimsUsed = dims;
+    const token = ++layoutToken;
+    try {
+      await ensureFlow(dims);
+    } catch (error) {
+      throw new Error(`第 ${chapter + 1} 章连续流失败：${error.message || error}`);
+    }
+    if (token !== layoutToken) {
+      return;
+    }
+    let y = 0;
+    if (target === "last") {
+      const info = await engine.flowChapter(chapter).catch(() => null);
+      y = info && info.height > dims.height ? info.height - dims.height : 0;
+    } else if (target && typeof target === "object") {
+      if (Number.isFinite(target.y)) {
+        y = target.y;
+      } else if (Number.isInteger(target.line)) {
+        const pos = await engine.flowLine(chapter, target.line).catch(() => null);
+        if (pos && pos.spine !== 0xffffffff) {
+          y = pos.y;
+        }
+      } else if (Number.isFinite(target.ratio)) {
+        const info = await engine.flowChapter(chapter).catch(() => null);
+        y = info ? clamp(target.ratio, 0, 1) * info.height : 0;
+      }
+    }
+    if (token !== layoutToken) {
+      return;
+    }
+    let pos = await engine.flowNormalize(chapter, y).catch(() => null);
+    if (!pos || pos.spine === 0xffffffff) {
+      pos = { spine: chapter, y: 0 };
+    }
+    flowPos = { spine: pos.spine, y: pos.y };
+    chapter = flowPos.spine;
+    highlightToc();
+    await renderFlow();
+    saveProgressSoon();
+  }
+
+  // 滚轮/触摸会连续触发；先累计，再按顺序一次画一屏，避免把事件丢掉。
+  let flowPending = 0;
+  let flowDraining = false;
+
+  function nudgeFlow(dy) {
+    if (!Number.isFinite(dy) || dy === 0) {
+      return;
+    }
+    flowPending += dy;
+    if (!flowDraining) {
+      drainFlow();
+    }
+  }
+
+  async function drainFlow() {
+    flowDraining = true;
+    try {
+      while (flowPending !== 0) {
+        const dy = flowPending;
+        flowPending = 0;
+        await flowScrollBy(dy);
+      }
+    } finally {
+      flowDraining = false;
+    }
+  }
+
+  async function flowScrollBy(dy) {
+    if (!book || busy || turning || !Number.isFinite(dy) || dy === 0) {
+      return;
+    }
+    turning = true;
+    try {
+      const dims = layoutDims();
+      await ensureFlow(dims);
+      const pos = await engine.flowAdvance(flowPos.spine, flowPos.y, dy);
+      if (!pos || pos.spine === 0xffffffff) {
+        return;
+      }
+      flowPos = { spine: pos.spine, y: pos.y };
+      chapter = flowPos.spine;
+      highlightToc();
+      await renderFlow();
+      saveProgressSoon();
+    } catch (error) {
+      setStatus(String(error.message || error));
+    } finally {
+      turning = false;
+    }
+  }
+
+  async function renderFlow() {
+    if (!flow || !book) {
+      return;
+    }
+    const dims = layoutDims();
+    const dpr = pageDpr();
+    const pixelW = Math.round(dims.width * dpr);
+    const pixelH = Math.round(dims.height * dpr);
+    if (canvas.width !== pixelW || canvas.height !== pixelH) {
+      canvas.width = pixelW;
+      canvas.height = pixelH;
+    }
+    canvas.style.width = `${dims.width}px`;
+    canvas.style.height = `${dims.height}px`;
+    if (renderDpr !== dpr) {
+      clearPageCache();
+    }
+    renderDpr = dpr;
+    const token = ++renderToken;
+    flowToken += 1;
+    const info = await engine.flowChapter(flowPos.spine).catch(() => null);
+    const image = await engine.flowTile(
+      flowPos.spine,
+      flowPos.y,
+      dims.height,
+      dpr,
+      0,
+      0,
+      Boolean(settings.bold),
+    ).catch(() => null);
+    if (token !== renderToken || !flow) {
+      return;
+    }
+    if (image) {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.putImageData(image, 0, 0);
+    }
+    flowChapterHeight = info ? Number(info.height) || 0 : 0;
+    const percent = await engine.flowProgress(flowPos.spine, flowPos.y).catch(() => 0);
+    if (token !== renderToken) {
+      return;
+    }
+    flowPercent = clamp(Number(percent) || 0, 0, 1);
+    flow.total = await engine.flowTotalEstimate().catch(() => flow.total);
+    selection.clear();
+    if (labelEl) {
+      labelEl.textContent = `第 ${chapter + 1} 章 · 连续流`;
+    }
+    if (titleEl && book.title) {
+      document.title = `${book.title} · ${Math.round(flowPercent * 100)}%`;
+    }
+    if (progressEl) {
+      progressEl.textContent = `${(flowPercent * 100).toFixed(1)}%`;
+    }
+    if (seekEl) {
+      seekEl.value = String(Math.round(flowPercent * 1000));
+    }
+    const last = book.spine.length - 1;
+    prevEl.disabled = flowPos.spine === 0 && flowPos.y <= 0.5;
+    nextEl.disabled =
+      flowPos.spine === last &&
+      flowChapterHeight > 0 &&
+      flowPos.y >= flowChapterHeight - 0.5;
+    engine.flowPrefetch(flowPos.spine, flowPos.y, dims.height, dpr).catch(() => {});
+  }
+
   // 引擎只送页盒子/行区间/进度，整份 IR 不再过线程。
   function pagesFromMeta(meta) {
     const pages = [];
@@ -908,7 +1151,15 @@ export function createReader(options) {
   }
 
   async function relayout(position) {
-    if (!book || !layout) {
+    if (!book) {
+      return;
+    }
+    if (settings.mode === "scroll") {
+      await layoutChapter(flowPos.spine, position || { y: flowPos.y });
+      return;
+    }
+    if (!layout) {
+      await layoutChapter(chapter, 0);
       return;
     }
     const keep = position || {
@@ -1143,17 +1394,25 @@ export function createReader(options) {
   }
 
   function nextPage() {
+    if (settings.mode === "scroll") {
+      nudgeFlow(viewSize().height * 0.88);
+      return undefined;
+    }
     return turnPage(1);
   }
 
   function prevPage() {
+    if (settings.mode === "scroll") {
+      nudgeFlow(-viewSize().height * 0.88);
+      return undefined;
+    }
     return turnPage(-1);
   }
 
   // 跟手滑动：先抓当前页，再把目标页临时画到 canvas 上抓第二张快照，
   // 随后恢复原页。两张快照跟手指移动，松手时按位移+速度决定翻页或回弹。
   async function beginSwipe(direction) {
-    if (!layout || busy || animating || turning || settings.animation !== "slide") {
+    if (settings.mode === "scroll" || !layout || busy || animating || turning || settings.animation !== "slide") {
       return false;
     }
     const forward = direction === "next";
@@ -1241,7 +1500,23 @@ export function createReader(options) {
   }
 
   async function seekTo(fraction) {
-    if (!book || !layout) {
+    if (!book) {
+      return;
+    }
+    if (settings.mode === "scroll") {
+      const dims = layoutDims();
+      await ensureFlow(dims);
+      const pos = await engine.flowPosAtOffset(clamp(fraction, 0, 1) * flow.total);
+      if (pos && pos.spine !== 0xffffffff) {
+        flowPos = { spine: pos.spine, y: pos.y };
+        chapter = flowPos.spine;
+        highlightToc();
+        await renderFlow();
+        saveProgressSoon();
+      }
+      return;
+    }
+    if (!layout) {
       return;
     }
     if (animating || turn) {
@@ -1291,7 +1566,9 @@ export function createReader(options) {
         setStatus(`外链：${href}`);
         return;
       }
-      if (target.spine !== chapter) {
+      if (settings.mode === "scroll") {
+        await layoutChapter(target.spine, { y: 0 });
+      } else if (target.spine !== chapter) {
         await layoutChapter(target.spine, 0);
       } else {
         page = 0;
@@ -1321,6 +1598,18 @@ export function createReader(options) {
   }
 
   async function jumpToFragment(fragment) {
+    if (settings.mode === "scroll") {
+      const pos = await engine.flowAnchor(chapter, fragment).catch(() => null);
+      if (!pos || pos.spine === 0xffffffff) {
+        setStatus(`找不到锚点 #${fragment}`);
+        return;
+      }
+      flowPos = { spine: pos.spine, y: pos.y };
+      chapter = flowPos.spine;
+      await renderFlow();
+      saveProgressSoon();
+      return;
+    }
     const line = await engine.fragmentLine(fragment).catch(() => null);
     if (line === null || line === undefined) {
       setStatus(`找不到锚点 #${fragment}`);
@@ -1330,6 +1619,18 @@ export function createReader(options) {
   }
 
   async function jumpToLine(line) {
+    if (settings.mode === "scroll") {
+      const pos = await engine.flowLine(chapter, line).catch(() => null);
+      if (!pos || pos.spine === 0xffffffff) {
+        setStatus("锚点不在本章");
+        return;
+      }
+      flowPos = { spine: pos.spine, y: pos.y };
+      chapter = flowPos.spine;
+      await renderFlow();
+      saveProgressSoon();
+      return;
+    }
     if (animating || turn) {
       cancelAnimation();
     }
@@ -1348,10 +1649,27 @@ export function createReader(options) {
 
   const selection = createSelection({
     canvas,
-    page: () => (layout ? { index: page, info: layout.pages[page], layout } : null),
-    hit: (index, x, y) => engine.hit(index, x, y).catch(() => null),
+    page: () => {
+      if (settings.mode === "scroll") {
+        const dims = layoutDims();
+        return {
+          index: 0,
+          info: {
+            size: { w: dims.width, h: dims.height },
+            inset: { left: 0, right: 0, top: 0, bottom: 0 },
+          },
+          layout: null,
+        };
+      }
+      return layout ? { index: page, info: layout.pages[page], layout } : null;
+    },
+    hit: (index, x, y) =>
+      settings.mode === "scroll" ? Promise.resolve(null) : engine.hit(index, x, y).catch(() => null),
     select: (a, b) => engine.selection(a, b),
-    linkAt: (index, x, y) => engine.linkAt(index, x, y).catch(() => null),
+    linkAt: (index, x, y) =>
+      settings.mode === "scroll"
+        ? Promise.resolve(null)
+        : engine.linkAt(index, x, y).catch(() => null),
     onLink: (href) => {
       followLink(href).catch((error) => setStatus(String(error.message || error)));
     },
@@ -1666,6 +1984,9 @@ export function createReader(options) {
     if (animationEl) {
       animationEl.value = settings.animation;
     }
+    if (modeEl) {
+      modeEl.value = settings.mode;
+    }
   }
 
   function normalizeSettings(input) {
@@ -1694,6 +2015,9 @@ export function createReader(options) {
     if (!["light", "sepia", "dark"].includes(next.theme)) {
       next.theme = "light";
     }
+    if (!["paged", "scroll"].includes(next.mode)) {
+      next.mode = "paged";
+    }
     return next;
   }
 
@@ -1707,15 +2031,16 @@ export function createReader(options) {
       merged.margin !== settings.margin ||
       merged.lineHeight !== settings.lineHeight ||
       merged.letterSpacing !== settings.letterSpacing ||
-      merged.align !== settings.align;
+      merged.align !== settings.align ||
+      merged.mode !== settings.mode;
     settings = merged;
     syncSettingsControls();
     if (persist) {
       onSettingsChange({ ...settings });
     }
-    if (layoutChanged && layout) {
+    if (layoutChanged && book) {
       await relayout();
-    } else if (layout) {
+    } else if (layout || flow) {
       render();
     }
   }
@@ -1729,6 +2054,43 @@ export function createReader(options) {
 
   // 选区/翻页期间不要把工具栏从用户脚下抽走。
   canvas.addEventListener("pointerdown", clearChromeTimer);
+  canvas.addEventListener(
+    "wheel",
+    (event) => {
+      if (settings.mode !== "scroll" || !flow) {
+        return;
+      }
+      event.preventDefault();
+      nudgeFlow(event.deltaY);
+    },
+    { passive: false },
+  );
+
+  // 触屏竖向拖动：selection 让竖向手势直接滚动，而不是启动长按选区。
+  let flowPan = null;
+  canvas.addEventListener("pointerdown", (event) => {
+    if (settings.mode === "scroll") {
+      flowPan = { id: event.pointerId, y: event.clientY };
+    }
+  });
+  canvas.addEventListener("pointermove", (event) => {
+    if (!flowPan || !flow || event.pointerId !== flowPan.id) {
+      return;
+    }
+    const dy = event.clientY - flowPan.y;
+    if (Math.abs(dy) < 3) {
+      return;
+    }
+    flowPan.y = event.clientY;
+    nudgeFlow(-dy);
+  });
+  const endFlowPan = (event) => {
+    if (flowPan && event.pointerId === flowPan.id) {
+      flowPan = null;
+    }
+  };
+  canvas.addEventListener("pointerup", endFlowPan);
+  canvas.addEventListener("pointercancel", endFlowPan);
   prevEl.addEventListener("click", prevPage);
   nextEl.addEventListener("click", nextPage);
   if (seekEl) {
@@ -1861,6 +2223,13 @@ export function createReader(options) {
       );
     });
   }
+  if (modeEl) {
+    modeEl.addEventListener("change", () => {
+      applySettings({ mode: modeEl.value }).catch((error) =>
+        setStatus(String(error.message || error)),
+      );
+    });
+  }
   if (marginEl) {
     marginEl.addEventListener("input", () => {
       if (marginLabelEl) {
@@ -1962,6 +2331,11 @@ export function createReader(options) {
       chapter = 0;
       page = 0;
       layout = null;
+      flow = null;
+      flowDims = null;
+      flowPos = { spine: 0, y: 0 };
+      flowPercent = 0;
+      flowChapterHeight = 0;
       layoutDimsUsed = null;
       searchToken += 1;
       if (searchTimer) {
@@ -2049,6 +2423,10 @@ export function createReader(options) {
     book = null;
     currentRecord = null;
     layout = null;
+    flow = null;
+    flowDims = null;
+    flowPos = { spine: 0, y: 0 };
+    flowPercent = 0;
     searchToken += 1;
     if (searchTimer) {
       clearTimeout(searchTimer);
@@ -2059,7 +2437,7 @@ export function createReader(options) {
   }
 
   function refresh() {
-    if (!layout) {
+    if (!layout && !flow) {
       return;
     }
     if (!sameDims(layoutDims(), layoutDimsUsed)) {

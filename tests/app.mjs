@@ -255,6 +255,35 @@ check(
   `${paints[0] && paints[0].width}x${paints[0] && paints[0].height} vs ${pageCanvas.width}x${pageCanvas.height}`,
 );
 
+// 连续流：同一个 Engine 的 flow API 画一屏，滚轮推进位置后再画一屏。
+const readingMode = globalThis.document.getElementById("reading-mode");
+readingMode.value = "scroll";
+paints.length = 0;
+readingMode.dispatchEvent({ type: "change" });
+await settle();
+await settle();
+const flowPaint = paints[paints.length - 1];
+check(
+  "scroll mode paints a full viewport",
+  Boolean(flowPaint) &&
+    text("page-label").includes("连续流") &&
+    flowPaint.height === Math.round(globalThis.window.innerHeight * 2),
+  flowPaint ? `${flowPaint.width}x${flowPaint.height}` : "no paint",
+);
+const beforeWheel = paints.length;
+pageCanvas.dispatchEvent({ type: "wheel", deltaY: 420, preventDefault() {} });
+await settle();
+await settle();
+check(
+  "wheel advances the continuous flow",
+  paints.length > beforeWheel,
+  `${beforeWheel} -> ${paints.length}`,
+);
+readingMode.value = "paged";
+readingMode.dispatchEvent({ type: "change" });
+await settle();
+await settle();
+
 // 字号是文档字号，不是整页缩放：容器尺寸不能变，字形大小要变。
 const beforeWidth = pageCanvas.style.width;
 const beforeHeight = pageCanvas.style.height;

@@ -241,7 +241,6 @@ pub fn eb_font_face(index: u32) -> u32 {
 }
 
 #[cfg(feature = "epub")]
-#[cfg(feature = "epub")]
 #[wasm_bindgen]
 pub fn eb_font_face_count() -> u32 {
     crate::font_face_count()
@@ -325,6 +324,12 @@ pub fn eb_flow_normalize(spine: u32, y: f32) -> String {
 #[wasm_bindgen]
 pub fn eb_flow_advance(spine: u32, y: f32, dy: f32) -> String {
     crate::flow_advance_json(spine, y, dy)
+}
+
+#[cfg(feature = "epub")]
+#[wasm_bindgen]
+pub fn eb_flow_pos_at_offset(offset: f32) -> String {
+    crate::flow_pos_at_offset_json(offset)
 }
 
 #[cfg(feature = "epub")]

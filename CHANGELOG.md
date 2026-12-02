@@ -12,6 +12,14 @@
 对不上，测量后面的章会让当前屏移动，跨章拼接和命中都在 reader 里维护第二套
 坐标。现在位置是 `(spine, y)`，全书总高降级为滚动条估计值。
 
+### Added
+
+- **Web**：浏览器阅读器不再维护自己的 `Backend`/`FontBook`/`LAST`，直接跑
+  在 `ebook_reader::Engine` 上；阅读页新增「分页 / 连续滚动」切换，滚轮、
+  翻页按钮、目录/搜索/链接锚点与进度条都走同一套 `flow_*` 接口。
+- **Wasm**：新增 `eb_flow_begin/chapter/total_estimate/progress/tile/hit/
+  normalize/advance/pos_at_offset/line/anchor/prefetch`。
+
 ### Changed (breaking)
 
 - **位置**：`FlowPos { spine, y }`，`y` 是章内坐标。渲染、命中、行/锚点、

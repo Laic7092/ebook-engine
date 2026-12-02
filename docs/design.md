@@ -235,7 +235,8 @@ golden test 失去意义，跨端一致性也无法证明。
   `eb_flow_tile` 返回一屏 RGBA，`eb_flow_hit` / `eb_flow_line` /
   `eb_flow_anchor` / `eb_flow_progress` 都走章内坐标。
 - `web/reader.js` 只把引擎位图 `putImageData` 到 canvas，并维护页号、
-  工具栏、书架路由；它不画字形、不解码图片、不做主题调色。
+  连续流位置、工具栏、书架路由；它不画字形、不解码图片、不做主题调色。
+  阅读设置里可以切换「分页 / 连续滚动」，两者共用同一个 `Engine`。
 - `web/app.js` 负责书架/阅读页路由与导入，`web/library.js` 渲染书架，
   `web/db.js` 封装 IndexedDB（不可用时退化成内存），TXT 的编码检测在
   `web/text.js`，分章仍由引擎的格式层完成。

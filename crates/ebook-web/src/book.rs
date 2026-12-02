@@ -518,6 +518,15 @@ pub fn flow_normalize_json(spine: u32, y: f32) -> String {
     }
 }
 
+/// 全书偏移（估计总高坐标系）→ `(spine, y)`。
+pub fn flow_pos_at_offset_json(offset: f32) -> String {
+    let pos = with_engine_mut(|engine| engine.flow_pos_at_offset(offset));
+    match pos {
+        Some(Ok(pos)) => format!("{{\"spine\":{},\"y\":{}}}", pos.spine, pos.y),
+        _ => String::from("{\"spine\":4294967295,\"y\":0}"),
+    }
+}
+
 /// 从位置步进 `dy` 点。
 pub fn flow_advance_json(spine: u32, y: f32, dy: f32) -> String {
     let pos = with_engine_mut(|engine| engine.flow_advance(FlowPos { spine, y }, dy));

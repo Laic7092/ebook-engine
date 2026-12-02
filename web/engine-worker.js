@@ -17,6 +17,7 @@ import init, {
   eb_font_reset,
   eb_fragment_line,
   eb_flow_advance,
+  eb_flow_pos_at_offset,
   eb_flow_anchor,
   eb_flow_begin,
   eb_flow_chapter,
@@ -284,6 +285,9 @@ const handlers = {
   },
   flowAdvance(msg) {
     return { value: JSON.parse(eb_flow_advance(msg.spine, msg.y, msg.dy)) };
+  },
+  flowPosAtOffset(msg) {
+    return { value: JSON.parse(eb_flow_pos_at_offset(msg.offset)) };
   },
   flowLine(msg) {
     return { value: JSON.parse(eb_flow_line(msg.spine, msg.line)) };
