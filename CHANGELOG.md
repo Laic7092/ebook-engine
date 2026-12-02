@@ -3,7 +3,7 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 `0.x` 阶段的语义：`0.1.0` 是第一条可运行的完整链路。
 
-## [Unreleased]
+## [0.10.0] - 2026-12-02
 
 连续流彻底重写，不保留旧的滚动接口。
 
@@ -17,6 +17,9 @@
 - **Web**：浏览器阅读器不再维护自己的 `Backend`/`FontBook`/`LAST`，直接跑
   在 `ebook_reader::Engine` 上；阅读页新增「分页 / 连续滚动」切换，滚轮、
   翻页按钮、目录/搜索/链接锚点与进度条都走同一套 `flow_*` 接口。
+- **CLI**：`ebook scroll <file> [--strip N] [--scale F] [--skip-images]`：
+  按宿主的用法整本滚一遍（每帧只要新露出的那一条），打印 p50/p95/p99/max。
+  它走的是宿主走的同一套 `flow_*` 接口，所以量的是"外部端"的数字。
 - **Wasm**：新增 `eb_flow_begin/chapter/total_estimate/progress/tile/hit/
   normalize/advance/pos_at_offset/line/anchor/prefetch`。
 

@@ -136,6 +136,7 @@ dependencies = [
  "ebook-ir",
  "ebook-layout",
  "ebook-raster",
+ "ebook-reader",
  "ebook-render",
 ]
 

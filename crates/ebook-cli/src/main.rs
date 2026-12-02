@@ -14,19 +14,171 @@ use ebook_ir::{
 use ebook_layout::{
     Layout, LayoutEnv, PageConstraint, Reader, ResourceView, StubMeasurer, TextMeasurer,
 };
-use ebook_render::paint;
+use ebook_reader::{Engine, FlowPos, Style, Viewport};
+use ebook_render::{paint, WindowOptions};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("layout") => layout(&args[1..]),
+        Some("scroll") => scroll(&args[1..]),
         _ => {
             eprintln!(
-                "usage: ebook layout <file> [--width N] [--height N] [--margin N] [--page N] [--spine N] [--ir PATH] [--svg PATH] [--ppm PATH] [--stats] [--hit X,Y] [--select P:L:B-P:L:B] [--anchor ID] [--font PATH]..."
+                "usage: ebook scroll <file> [--width N] [--height N] [--margin N] [--strip N] [--scale F] [--limit F] [--skip-images] [--font PATH]...\n       ebook layout <file> [--width N] [--height N] [--margin N] [--page N] [--spine N] [--ir PATH] [--svg PATH] [--ppm PATH] [--stats] [--hit X,Y] [--select P:L:B-P:L:B] [--anchor ID] [--font PATH]..."
             );
             ExitCode::from(2)
         }
     }
+}
+
+/// 按宿主的真实用法滚一遍：每帧只要新露出的那一条，量每一次 `flow_tile`。
+///
+/// 这是引擎对外的接口面（CLI 之外的宿主走的也是它），所以这个数字就是
+/// "外部端"的数字，不是内部测试的。
+fn scroll(args: &[String]) -> ExitCode {
+    match run_scroll(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_scroll(args: &[String]) -> Result<(), String> {
+    let mut path: Option<String> = None;
+    let mut width = 390.0f32;
+    let mut height = 844.0f32;
+    let mut margin = 20.0f32;
+    let mut strip = 16.0f32;
+    let mut scale = 1.0f32;
+    let mut limit = f32::INFINITY;
+    let mut skip_images = false;
+    let mut fonts: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--width" => {
+                width = need(args, i + 1, arg)?
+                    .parse()
+                    .map_err(|_| "bad width".to_string())?;
+                i += 1;
+            }
+            "--height" => {
+                height = need(args, i + 1, arg)?
+                    .parse()
+                    .map_err(|_| "bad height".to_string())?;
+                i += 1;
+            }
+            "--margin" => {
+                margin = need(args, i + 1, arg)?
+                    .parse()
+                    .map_err(|_| "bad margin".to_string())?;
+                i += 1;
+            }
+            "--strip" => {
+                strip = need(args, i + 1, arg)?
+                    .parse()
+                    .map_err(|_| "bad strip".to_string())?;
+                i += 1;
+            }
+            "--scale" => {
+                scale = need(args, i + 1, arg)?
+                    .parse()
+                    .map_err(|_| "bad scale".to_string())?;
+                i += 1;
+            }
+            "--limit" => {
+                limit = need(args, i + 1, arg)?
+                    .parse()
+                    .map_err(|_| "bad limit".to_string())?;
+                i += 1;
+            }
+            "--skip-images" => skip_images = true,
+            "--font" => {
+                fonts.push(need(args, i + 1, arg)?.to_string());
+                i += 1;
+            }
+            other if other.starts_with("--") => return Err(format!("unknown flag {other}")),
+            other => path = Some(other.to_string()),
+        }
+        i += 1;
+    }
+    let path = path.ok_or_else(|| "no file".to_string())?;
+    if !(strip.is_finite() && strip > 0.0) {
+        return Err("--strip must be a positive number".into());
+    }
+    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+    let mut engine = Engine::open(bytes, &name).map_err(|e| format!("{e:?}"))?;
+    for font in &fonts {
+        let data = fs::read(font).map_err(|e| e.to_string())?;
+        engine.register_font(data).map_err(|e| format!("{e:?}"))?;
+    }
+    let mut viewport = Viewport::new(width, height);
+    viewport.insets = EdgesF {
+        top: 0.0,
+        right: margin,
+        bottom: 0.0,
+        left: margin,
+    };
+    engine
+        .flow_begin(viewport, Style::default())
+        .map_err(|e| format!("{e:?}"))?;
+    let chapters = engine.flow_chapters().map_err(|e| format!("{e:?}"))?;
+    let mut samples: Vec<f64> = Vec::new();
+    let mut total = 0.0f64;
+    let opened = std::time::Instant::now();
+    let mut spent = 0.0f64;
+    for (spine, chapter) in chapters.iter().enumerate() {
+        let mut y = 0.0f32;
+        while y < chapter.height && spent <= limit as f64 {
+            let t = std::time::Instant::now();
+            let opts = WindowOptions {
+                skip_images,
+                cancel: None,
+            };
+            engine
+                .flow_tile_with(
+                    FlowPos {
+                        spine: spine as u32,
+                        y,
+                    },
+                    strip,
+                    scale,
+                    0,
+                    0,
+                    false,
+                    opts,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            samples.push(ms);
+            spent += ms;
+            total += ms;
+            y += strip;
+        }
+        if spent > limit as f64 {
+            break;
+        }
+    }
+    let _ = opened;
+    if samples.is_empty() {
+        return Err("nothing was drawn".into());
+    }
+    let mut sorted = samples.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let pick = |q: f64| sorted[((sorted.len() as f64 - 1.0) * q) as usize];
+    println!(
+        "{name}: strips={} strip={strip} scale={scale} total={total:.1}ms p50={:.3} p95={:.3} p99={:.3} max={:.3} ms",
+        samples.len(),
+        pick(0.5),
+        pick(0.95),
+        pick(0.99),
+        pick(1.0)
+    );
+    Ok(())
 }
 
 fn layout(args: &[String]) -> ExitCode {
