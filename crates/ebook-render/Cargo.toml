@@ -4,5 +4,9 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+# 阶段计时（glyph/rect/image）。只给 bench 用。
+perf = ["ebook-ir/perf"]
+
 [dependencies]
 ebook-ir.workspace = true

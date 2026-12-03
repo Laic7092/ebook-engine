@@ -288,31 +288,37 @@ impl Layout {
         // 键只含「断行真正依赖的东西」：调用方版本号、可用宽度、行数预算。
         // 页高与 `Mode` 刻意不进键——它们只影响分页。
         // 窗口结果是独立坐标（已归一化到 0 附近），不能写进整章 FlowCache。
-        let mut built = if let Some(window) = opts.window {
-            flow::flow(doc, env, c, limits.max_lines, typo, Some(window))
-        } else {
-            match cache {
-                Some((cache, rev)) => {
-                    let key = cache::flow_key(rev, content.w, limits.max_lines);
-                    match cache.get(key) {
-                        Some(flow) => flow,
-                        None => {
-                            let flow = flow::flow(doc, env, c, limits.max_lines, typo, None);
-                            cache.put(key, &flow);
-                            flow
+        let mut built = {
+            let _flow = ebook_ir::perf::scope(ebook_ir::perf::Phase::Flow);
+            if let Some(window) = opts.window {
+                flow::flow(doc, env, c, limits.max_lines, typo, Some(window))
+            } else {
+                match cache {
+                    Some((cache, rev)) => {
+                        let key = cache::flow_key(rev, content.w, limits.max_lines);
+                        match cache.get(key) {
+                            Some(flow) => flow,
+                            None => {
+                                let flow = flow::flow(doc, env, c, limits.max_lines, typo, None);
+                                cache.put(key, &flow);
+                                flow
+                            }
                         }
                     }
+                    None => flow::flow(doc, env, c, limits.max_lines, typo, None),
                 }
-                None => flow::flow(doc, env, c, limits.max_lines, typo, None),
             }
         };
         let flow_truncated = built.truncated;
 
         // 分页本身按行串行（页起点依赖上一页终点），但把每个 item 换成分页
         // 单元的映射是纯函数，可以按任务切。任务只写自己的下标，拼回时顺序固定。
-        let units = match workers {
-            Some(workers) => units_of_parallel(&built.items, workers),
-            None => units_of(&built.items),
+        let units = {
+            let _units = ebook_ir::perf::scope(ebook_ir::perf::Phase::Units);
+            match workers {
+                Some(workers) => units_of_parallel(&built.items, workers),
+                None => units_of(&built.items),
+            }
         };
         // 连续流的页高：整章内容实际占的高度（最后一行/图片/块边框的底边），
         // 不是视口高度。块级 padding/border 不在行单元里，所以这里把装饰也
@@ -325,29 +331,34 @@ impl Layout {
         // 版心高度：分页模式下若档案要求纵横对齐，就取正文行高的整数倍，
         // 余数沉到页脚。`Page.size.h` 仍然是宿主给的版心高度，只是最后那点
         // 不足一行的空间不再放行——页盒、位图、坐标都不变。
-        let line_h = paginate::body_line(&units).unwrap_or(content.h);
-        let fit_h = match opts.mode {
-            Mode::Paged if typo.page.align_lines => {
-                paginate::grid_height(&units, content.h).unwrap_or(content.h)
-            }
-            _ => content.h,
-        };
-        let plan = match opts.mode {
-            Mode::Paged => paginate::plan(
-                &units,
-                fit_h,
-                content.h,
-                line_h,
-                limits.max_pages as usize,
-                &typo.page,
-            ),
-            Mode::Flow => paginate::plan_flow(),
+        let (line_h, fit_h, plan) = {
+            let _paginate = ebook_ir::perf::scope(ebook_ir::perf::Phase::Paginate);
+            let line_h = paginate::body_line(&units).unwrap_or(content.h);
+            let fit_h = match opts.mode {
+                Mode::Paged if typo.page.align_lines => {
+                    paginate::grid_height(&units, content.h).unwrap_or(content.h)
+                }
+                _ => content.h,
+            };
+            let plan = match opts.mode {
+                Mode::Paged => paginate::plan(
+                    &units,
+                    fit_h,
+                    content.h,
+                    line_h,
+                    limits.max_pages as usize,
+                    &typo.page,
+                ),
+                Mode::Flow => paginate::plan_flow(),
+            };
+            (line_h, fit_h, plan)
         };
 
         let page_size = match opts.mode {
             Mode::Paged => content,
             Mode::Flow => SizeF::new(content.w, flow_height),
         };
+        let _assemble = ebook_ir::perf::scope(ebook_ir::perf::Phase::Assemble);
         let mut builder = paginate::PageBuilder::new(page_size, c.margin);
         let mut ops: Vec<Op> = Vec::new();
         let mut lines: Vec<LineBox> = Vec::new();

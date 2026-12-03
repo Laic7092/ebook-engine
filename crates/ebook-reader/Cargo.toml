@@ -13,6 +13,8 @@ default = []
 hyphen-en = ["ebook-font/hyphen-en"]
 # 多线程排版（`layout_parallel`）。wasm 上没有真线程，native 上应该开。
 parallel = ["ebook-layout/parallel"]
+# 阶段计时（flow/shape/paginate/paint）。只给 bench 用。
+perf = ["ebook-layout/perf", "ebook-render/perf", "ebook-raster/perf"]
 
 [dependencies]
 ebook-ir.workspace = true

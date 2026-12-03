@@ -278,6 +278,7 @@ fn paint_ops(
                 }
                 let glyphs = ir.display.glyph_slice(run.glyphs);
                 // 平移交给后端，不再 clone 整个 `GlyphRun`（里面有一份 `text`）。
+                let _glyph = ebook_ir::perf::scope(ebook_ir::perf::Phase::Glyph);
                 surface.glyph_run_shifted(run, glyphs, PointF::new(-origin.x, -origin.y), res);
             }
             Op::Rect { rect, color } => {
@@ -286,6 +287,7 @@ fn paint_ops(
                         continue;
                     }
                 }
+                let _rect = ebook_ir::perf::scope(ebook_ir::perf::Phase::Rect);
                 surface.rect(rect.shifted(-origin.x, -origin.y), *color);
             }
             Op::Border(border) => {
@@ -295,6 +297,7 @@ fn paint_ops(
                         continue;
                     }
                 }
+                let _rect = ebook_ir::perf::scope(ebook_ir::perf::Phase::Rect);
                 let mut moved = border.clone();
                 moved.rect = border.rect.shifted(-origin.x, -origin.y);
                 surface.border(&moved);
@@ -310,6 +313,7 @@ fn paint_ops(
                 if opts.skips_images() {
                     continue;
                 }
+                let _image = ebook_ir::perf::scope(ebook_ir::perf::Phase::Image);
                 surface.image(*id, rect.shifted(-origin.x, -origin.y), *fit, res)
             }
             Op::Unresolved(u) => {

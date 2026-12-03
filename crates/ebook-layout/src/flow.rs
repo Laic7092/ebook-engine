@@ -1185,6 +1185,7 @@ impl<'a> FlowCtx<'a> {
     /// 分组键是 `(piece, font, covers)`：同一段文本里字体切换、缺字都会切开 run，
     /// 后面的断行与绘制都直接复用这里的簇宽，保证量到的和画出来的是一份数据。
     fn shape_chars(&self, pieces: &[Piece], chars: &mut [Ch], shaped: &mut Shaped) {
+        let _shape = ebook_ir::perf::scope(ebook_ir::perf::Phase::Shape);
         // 每条 run 都要拼一次文本、记两张大表；这些缓冲按 run 复用，
         // 不在热路径上反复分配。
         let mut text = String::new();

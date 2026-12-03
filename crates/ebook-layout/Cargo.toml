@@ -13,6 +13,8 @@ parallel = []
 hyphen-en = []
 # 版面质量度量（`quality` 模块）：只给测试和命令行工具用，wasm 不需要。
 quality = []
+# 阶段计时（flow/shape/units/paginate/assemble）。只给 bench 用。
+perf = ["ebook-ir/perf"]
 
 [dependencies]
 ebook-ir.workspace = true

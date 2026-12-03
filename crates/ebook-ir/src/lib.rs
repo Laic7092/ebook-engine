@@ -1,11 +1,15 @@
 #![cfg_attr(not(test), no_std)]
 extern crate alloc;
+// `perf` 是本地/CI 的性能构建专用：打开后阶段计时需要 `std::time`。
+#[cfg(feature = "perf")]
+extern crate std;
 
 pub mod codec;
 pub mod doc;
 pub mod font;
 pub mod geom;
 pub mod layout;
+pub mod perf;
 pub mod render;
 
 pub use codec::{decode, encode, hash_of, read_header, to_bytes, CodecError, MAGIC};
