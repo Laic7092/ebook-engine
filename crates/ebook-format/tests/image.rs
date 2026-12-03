@@ -227,6 +227,97 @@ fn downsample_averages_blocks_and_preserves_aspect() {
     assert_eq!(&half.rgba[last..], &[40, 60, 220, 255]);
 }
 
+/// 现造一张 PNG：`scanlines` 里每行开头已经带 filter 字节。
+fn build_png(w: u32, h: u32, color_type: u8, scanlines: &[u8]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in data {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        let mut crc_input = kind.to_vec();
+        crc_input.extend_from_slice(body);
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+    }
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    if color_type == 3 {
+        chunk(&mut out, b"PLTE", &[10, 20, 30, 200, 150, 100, 0, 255, 0]);
+        chunk(&mut out, b"tRNS", &[128]);
+    }
+    let idat = miniz_oxide::deflate::compress_to_vec_zlib(scanlines, 6);
+    chunk(&mut out, b"IDAT", &idat);
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// `decode_image_scaled` 对 PNG 走“按目标尺寸”路径，结果必须和
+/// “完整解码 + 面积降采样”逐字节一致。
+#[test]
+fn scaled_png_matches_decode_then_downsample() {
+    let (w, h) = (37u32, 23u32);
+    let targets = [(10, 7), (20, 10), (5, 3), (80, 60), (37, 23)];
+    for color_type in [2u8, 6] {
+        let channels = if color_type == 6 { 4 } else { 3 };
+        let mut scanlines = Vec::new();
+        for y in 0..h {
+            scanlines.push(0u8);
+            for x in 0..w {
+                let at = (x * 7) as u8;
+                let base = (y * 11) as u8;
+                scanlines.extend_from_slice(&[at, base, at ^ base]);
+                if channels == 4 {
+                    scanlines.push(if (x + y) % 3 == 0 { 128 } else { 255 });
+                }
+            }
+        }
+        let png = build_png(w, h, color_type, &scanlines);
+        let full = decode_png(&png).expect("png");
+        for (max_w, max_h) in targets {
+            let scaled = decode_image_scaled(&png, max_w, max_h).expect("scaled");
+            let expected = downsample_image(&full, max_w, max_h);
+            assert_eq!((scaled.w, scaled.h), (expected.w, expected.h), "dims");
+            assert_eq!(scaled.rgba, expected.rgba, "pixels {max_w}x{max_h}");
+        }
+    }
+}
+
+/// 调色板 + tRNS：目标尺寸路径也要和 RGBA 路径逐字节一致。
+#[test]
+fn scaled_palette_png_matches_decode_then_downsample() {
+    let (w, h) = (19u32, 13u32);
+    let mut scanlines = Vec::new();
+    for y in 0..h {
+        scanlines.push(0u8);
+        for x in 0..w {
+            scanlines.push(((x + y) % 3) as u8);
+        }
+    }
+    let png = build_png(w, h, 3, &scanlines);
+    let full = decode_png(&png).expect("png");
+    for (max_w, max_h) in [(4, 3), (9, 6), (19, 13)] {
+        let scaled = decode_image_scaled(&png, max_w, max_h).expect("scaled");
+        let expected = downsample_image(&full, max_w, max_h);
+        assert_eq!(scaled.rgba, expected.rgba, "pixels {max_w}x{max_h}");
+    }
+}
+
 #[test]
 fn downsample_does_not_upscale() {
     let image = ebook_ir::ImageData {

@@ -846,16 +846,19 @@ impl RgbaSurface {
         let width = self.width as usize;
         let scale_x = 256.0 * iw / dw;
         let scale_y = 256.0 * ih / dh;
+        // 横向定点坐标只跟 dx 有关：预先算一行，别在 dy 循环里重复算。
+        let fx: Vec<i64> = (x0..x1)
+            .map(|dx| fixed_round((dx as f32 + 0.5 - ox) * scale_x - 128.0))
+            .collect();
         for dy in y0..y1 {
             let fy = (dy as f32 + 0.5 - oy) * scale_y - 128.0;
             let fy = fixed_round(fy);
-            for dx in x0..x1 {
-                let fx = (dx as f32 + 0.5 - ox) * scale_x - 128.0;
-                let fx = fixed_round(fx);
+            let row = dy as usize * width;
+            for (column, &fx) in fx.iter().enumerate() {
                 let Some(color) = sample_bilinear(image, fx, fy) else {
                     continue;
                 };
-                let index = dy as usize * width + dx as usize;
+                let index = row + x0 as usize + column;
                 let dst = self.pixels[index];
                 let out = self.blend(dst, color);
                 self.pixels[index] = out;
@@ -915,6 +918,8 @@ impl RgbaSurface {
     ) {
         let mut pen_x = origin.x;
         let baseline = origin.y;
+        // 墨色只跟 run 有关，别在字形循环里重复算。
+        let color = self.ink_for(run.color);
         for glyph in glyphs {
             let advance = glyph.dx;
             let pen_y = baseline + glyph.dy;
@@ -925,7 +930,6 @@ impl RgbaSurface {
             let dx = pen_x - origin_x as f32;
             let dy = pen_y - origin_y as f32;
             if let Some(bitmap) = res.glyph_alpha_at(run.font, glyph.gid, run.size, dx, dy) {
-                let color = self.ink_for(run.color);
                 self.draw_glyph(color, &bitmap, origin_x, origin_y);
             }
             pen_x += advance;
@@ -956,6 +960,7 @@ impl RgbaSurface {
         let mut pen_x = origin.x;
         let baseline = origin.y;
         let size = run.size * scale;
+        let color = self.ink_for(run.color);
         for glyph in glyphs {
             let advance = glyph.dx * scale;
             let pen_y = baseline + glyph.dy * scale;
@@ -964,7 +969,6 @@ impl RgbaSurface {
             let dx = pen_x - origin_x as f32;
             let dy = pen_y - origin_y as f32;
             if let Some(bitmap) = res.glyph_alpha_at(run.font, glyph.gid, size, dx, dy) {
-                let color = self.ink_for(run.color);
                 self.draw_glyph(color, &bitmap, origin_x, origin_y);
             }
             pen_x += advance;
@@ -1095,54 +1099,79 @@ impl Renderer for RgbaSurface {
 ///
 /// 先在预乘空间插值，再解预乘：完全透明的texel 的 RGB 不参与平均，
 /// 因此透明边缘不会把背景拉黑。混合权重是整数，解预乘用倒数表，没有除法。
+#[inline]
 fn sample_bilinear(image: &ImageData, fx: i64, fy: i64) -> Option<Rgba8> {
     let iw = image.w as i64;
     let ih = image.h as i64;
-    let x0 = fx.div_euclid(256);
-    let y0 = fy.div_euclid(256);
-    let (x0, wx) = if x0 < 0 {
+    let x = fx.div_euclid(256);
+    let y = fy.div_euclid(256);
+    let (x0, wx) = if x < 0 {
         (0i64, 0i64)
-    } else if x0 >= iw - 1 {
+    } else if x >= iw - 1 {
         (iw - 1, 0)
     } else {
-        (x0, fx.rem_euclid(256))
+        (x, fx & 255)
     };
-    let (y0, wy) = if y0 < 0 {
+    let (y0, wy) = if y < 0 {
         (0i64, 0i64)
-    } else if y0 >= ih - 1 {
+    } else if y >= ih - 1 {
         (ih - 1, 0)
     } else {
-        (y0, fy.rem_euclid(256))
+        (y, fy & 255)
     };
     let x1 = (x0 + 1).min(iw - 1);
     let y1 = (y0 + 1).min(ih - 1);
-    let w00 = ((256 - wx) * (256 - wy)) as u64;
-    let w10 = (wx * (256 - wy)) as u64;
-    let w01 = ((256 - wx) * wy) as u64;
-    let w11 = (wx * wy) as u64;
-    let stride = image.w as usize;
-    let at = |x: i64, y: i64| -> usize { (y as usize * stride + x as usize) * 4 };
-    let index = [at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1)];
-    let weights = [w00, w10, w01, w11];
+    let stride = image.w as usize * 4;
+    let i00 = y0 as usize * stride + x0 as usize * 4;
+    let i10 = y0 as usize * stride + x1 as usize * 4;
+    let i01 = y1 as usize * stride + x0 as usize * 4;
+    let i11 = y1 as usize * stride + x1 as usize * 4;
+    let w00 = ((256 - wx) * (256 - wy)) as u32;
+    let w10 = (wx * (256 - wy)) as u32;
+    let w01 = ((256 - wx) * wy) as u32;
+    let w11 = (wx * wy) as u32;
+    let rgba = &image.rgba;
+    let a00 = rgba[i00 + 3];
+    let a10 = rgba[i10 + 3];
+    let a01 = rgba[i01 + 3];
+    let a11 = rgba[i11 + 3];
+
+    // 不透明分支：省掉 alpha 的预乘/解预乘，但乘 255 再乘 RECIP[255] 的
+    // 舍入过程与通用路径保持一致，输出逐字节相同。
+    if a00 & a10 & a01 & a11 == 255 {
+        let sum = |c: usize| -> u32 {
+            rgba[i00 + c] as u32 * w00
+                + rgba[i10 + c] as u32 * w10
+                + rgba[i01 + c] as u32 * w01
+                + rgba[i11 + c] as u32 * w11
+        };
+        let unweight = |s: u32| -> u8 {
+            let premultiplied = (s.wrapping_mul(255).wrapping_add(32768)) >> 16;
+            ((premultiplied * RECIP[255] + 32768) >> 16).min(255) as u8
+        };
+        return Some(Rgba8::new(
+            unweight(sum(0)),
+            unweight(sum(1)),
+            unweight(sum(2)),
+            255,
+        ));
+    }
+
     let mut acc_a = 0u64;
     let mut acc = [0u64; 3];
-    for (index, weight) in index.into_iter().zip(weights) {
+    for (index, weight) in [(i00, w00), (i10, w10), (i01, w01), (i11, w11)] {
         if weight == 0 {
             continue;
         }
-        let alpha = image.rgba[index + 3] as u64;
-        if alpha == 0 {
-            continue;
-        }
-        acc_a += alpha * weight;
+        let alpha = rgba[index + 3] as u64;
+        acc_a += alpha * weight as u64;
         for (channel, slot) in acc.iter_mut().enumerate() {
-            *slot += image.rgba[index + channel] as u64 * alpha * weight;
+            *slot += rgba[index + channel] as u64 * alpha * weight as u64;
         }
     }
     if acc_a == 0 {
         return None;
     }
-    // 四舍五入到 8 位；alpha 与颜色同时除以 65536。
     let alpha = ((acc_a + 32768) >> 16) as u32;
     if alpha == 0 {
         return None;
