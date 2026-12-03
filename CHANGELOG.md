@@ -3,6 +3,46 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 `0.x` 阶段的语义：`0.1.0` 是第一条可运行的完整链路。
 
+## [0.11.0] - 2026-12-03
+
+### Added
+
+- **可选阶段计时** `ebook-ir/perf`：layout 拆 `flow` / `shape` / `units` /
+  `paginate` / `assemble`，paint 拆 `glyph` / `rect` / `image`。bench 构建默认
+  打开，关闭时 `perf::scope` 内联成空操作，wasm 与发布产物不受影响。
+
+### Fixed
+
+- **PNG 解码与图片缩放的热点**（`ebook-format` / `ebook-raster`）：
+  - `reconstuct` 按 filter 分支并去掉逐字节边界检查；RGB/灰度/调色板展开改成
+    定长块写入。6 MP PNG 从 13.8 → 4.2 ns/px（约 3.3×）。
+  - PNG 改成流式解压 + 逐行反滤波：IDAT 分块直接借用输入字节，按目标尺寸
+    边解边做区域平均，结果与“完整解码 + 降采样”逐字节一致。6 MP 完整解码
+    82.8 → 9.9 ms（13.8 → 1.6 ns/px），缩放解码 100.5 → 31.4 ms，峰值内存
+    约 60 MB → 2.7 MB。
+  - 双线性采样加不透明快速路径，横向定点坐标按列预计算：缩放绘制
+    24 ns/输出像素 → 10 ns（约 2.4×），输出逐字节不变。
+
+### Changed
+
+- **`FormatAdapter::chapter` 不再每章重开 eager EPUB**：章节只需要正文字节，
+  改走 `open_lazy`，避免每章重复预读内嵌字体。
+- **bench 修正**：`meso/images/total` 之前误用 eager `open`（3.08 → 1.10 ms）；
+  `open-eager` 移到独立分组；`asset()` 换成 `asset_owned()`；`micro/raster/miss`
+  的清缓存移到计时外（`measure_with_setup`）。
+- **性能闸门重做**：`xtask bench` 从 8 个端到端数字改成 micro / meso / macro
+  三层，meso 给出阶段占比，新增分位数、计数分配器峰值、`Engine::memory_usage`
+  分解与可选 RAPL 能耗。绝对 ns 不再入库，闸门改成同进程校准后的
+  `norm` + `scripts/bench_budgets.txt` 预算，本机 A/B 走
+  `scripts/bench.sh --save`（`.cache/bench-local.tsv`，不入库）。
+- 新增 `[profile.perf]`（`release` + `opt-level = 3`），bench 默认用它；`release`
+  仍是 wasm 的体积档。见 [docs/perf.md](docs/perf.md)。
+
+### Removed
+
+- `scripts/bench_baseline.txt`：被归一化预算 +
+  `scripts/bench.sh --save` 取代。
+
 ## [0.10.1] - 2026-12-02
 
 ### Fixed
