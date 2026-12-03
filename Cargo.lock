@@ -543,6 +543,7 @@ dependencies = [
  "ebook-ir",
  "ebook-layout",
  "ebook-raster",
+ "ebook-reader",
 ]
 
 [[package]]

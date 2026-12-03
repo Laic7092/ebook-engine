@@ -6,7 +6,8 @@ publish.workspace = true
 
 [dependencies]
 ebook-ir.workspace = true
-ebook-layout = { workspace = true, features = ["quality"] }
+ebook-layout = { workspace = true, features = ["quality", "perf"] }
 ebook-format.workspace = true
 ebook-font = { workspace = true, features = ["hyphen-en"] }
 ebook-raster.workspace = true
+ebook-reader = { workspace = true, features = ["perf"] }

@@ -1,0 +1,55 @@
+# ebook-engine 性能预算（scripts/bench.sh 的闸门）。
+#
+# 只写可移植的指标：
+#   norm            归一化耗时 = ns * 1e6 / calib_ns（同进程参考负载）
+#   norm_per_unit   再除以该用例的工作量单位（字形/像素/KB/页/帧）
+#   bytes           计数分配器测到的峰值净堆占用
+#   <counter>       用例自己的计数器，如 total_bytes / layout_bytes
+#
+# norm 是“相对本机参考负载”的成本，降频、插电/电池、换 CPU 都不会整体漂移，
+# 所以可以进 CI、也可以跨平台共用一份。绝对 ns 只输出、不 gate。
+#
+# 数字是棘轮：先给当前值的 ~1.5x 余量保证不误报，优化后逐步收紧。
+# 格式：name<TAB>metric<TAB>limit
+#
+# name	metric	limit
+meso/en/open	norm	60000
+meso/en/chapter	norm	150000
+meso/en/font	norm	400000
+meso/en/layout	norm	400000
+meso/en/layout/flow	norm	300000
+meso/en/layout/shape	norm	160000
+meso/en/layout/total	norm	450000
+meso/en/layout-cold	norm	480000
+meso/en/encode	norm	20000
+meso/en/decode	norm	10000
+meso/en/paint	norm	350000
+meso/en/paint-cold	norm	800000
+meso/en/paint-cold/glyph	norm	850000
+meso/en/total	norm	2200000
+meso/en/total	bytes	5242880
+meso/images/open-lazy	norm	200000
+meso/images/open-eager	norm	2200000
+meso/images/chapter	norm	60000
+meso/images/layout	norm	80000
+meso/images/paint	norm	90000
+meso/images/paint-cold	norm	280000
+meso/images/paint-cold/glyph	norm	400000
+meso/images/total	norm	900000
+meso/images/total	bytes	4200000
+micro/shape/miss	norm	45000
+micro/shape/hit	norm	1000
+micro/raster/miss	norm	1100
+micro/codec/encode	norm	20000
+micro/codec/decode	norm	10000
+micro/image/png-decode	norm	8500000
+micro/image/png-decode	bytes	26000000
+micro/image/png-downsample	norm	25000000
+micro/image/png-downsample	bytes	4000000
+micro/image/blit-full	norm	1500000
+micro/image/blit-scaled	norm	1400000
+macro/epub/open	norm	120000
+macro/epub/first-screen	norm	550000
+macro/epub/first-screen	bytes	4194304
+macro/book/scroll	norm	700000
+macro/book/scroll	total_bytes	25000000

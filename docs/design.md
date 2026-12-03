@@ -417,8 +417,9 @@ IR 是位置编码，字段顺序就是字节布局。1.2–1.5 的新字段都�
 - 块是排版的二等公民：`LayoutResult.blocks` 记录每个块节点的矩形、行数与
   首行锚点；`LayoutOptions::window` 只排指定块区间，窗口坐标归一化到 0。
   窗口外的块不整形、不产生 op，所以 IR 大小只跟窗口有关。
-- 不引 criterion；bench 用 `std::time::Instant`，输出可 diff 的
-  `name<TAB>ns`，见 [scripts/bench.sh](../scripts/bench.sh)。
+- 不引 criterion；bench 用 `std::time::Instant`，分 micro / meso / macro 三层，
+  输出可 diff 的 `name<TAB>ns<TAB>norm<...>`，闸门看归一化后的 `norm` 与预算，
+  见 [perf.md](perf.md)。
 
 ---
 

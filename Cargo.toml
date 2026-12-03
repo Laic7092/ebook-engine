@@ -43,6 +43,14 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+# 性能基准专用：release 是给 wasm/发布产物的体积档（opt-level="z"），
+# 拿它测速会把“体积换速度”的代价记到代码头上。perf 保持同样的 LTO/单
+# codegen-unit，只把优化目标换成速度，给 scripts/bench.sh 用。
+# 用法：cargo run --profile perf -p xtask -- bench
+[profile.perf]
+inherits = "release"
+opt-level = 3
+
 # native（iOS/Android/桌面）：跨 cgo 边界必须能 `catch_unwind`，
 # 所以 `panic` 不能用 release 里的 `abort`；体积也不是这几 MB 的问题。
 # 用法：cargo build --profile native --target aarch64-apple-ios

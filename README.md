@@ -190,7 +190,7 @@ eb_plain_close(book);
 | 跨目标比对 | `xtask parity` | native 与 wasm 不再逐字节相同。 |
 | 浏览器应用 | `xtask app` | 读者 App 的翻页/打开/字体路径坏了。用 bun + DOM stub 跑端到端。 |
 | 体积预算 | `xtask size` | core 或 core+epub 的 wasm gzip 超过 720 KiB。 |
-| 性能回归 | `scripts/bench.sh` | layout / raster / IR codec 的中位耗时超过基线 1.15×。 |
+| 性能/占用回归 | `scripts/bench.sh` | 归一化成本超过 `scripts/bench_budgets.txt`，或本机基线 1.15×、峰值堆超预算。 |
 | 排版 fuzz | `cargo test -p ebook-layout --test fuzz` | 1000 份随机文档（结构/文本/样式/页面尺寸）：页覆盖、行不越界、y 与 src 单调、重复排版幂等、编解码往返不变。 |
 | 格式 fuzz | `cargo test -p ebook-format --test fuzz_like` | 真实样书 1000 次确定性变异（截断/翻字节/搬块/插入/抹零），`open` 与 `chapter` 都不 panic。 |
 | 光栅 fuzz | `cargo test -p ebook-raster --test fuzz` | 1000 页随机 rect/glyph/image/嵌套 clip：不越界、两次渲染逐像素相同、alpha 不变。 |
@@ -230,8 +230,9 @@ scripts/setup.sh --skip-cjk      # 不下 5 MB 的中文字体
 scripts/generate.sh              # 只重建生成资源；--force / --skip-cjk / --skip-web
 scripts/generate.sh --skip-web   # CI：不生成图标/启动图和中文字体
 scripts/check.sh                 # fmt + clippy(-D warnings) + test + xtask all
-scripts/bench.sh                 # 对比 scripts/bench_baseline.txt，超 1.15× 退出 1
-scripts/bench.sh --update        # 在目标机器上重新取基线
+scripts/bench.sh                 # 查预算；有本地基线时再做 A/B
+scripts/bench.sh --save          # 记录本机基线（不入库）
+scripts/bench.sh --list          # 列出用例与单位
 cargo test --workspace
 cargo run -p xtask -- all
 cargo run -p xtask -- golden | bless | contract | pixel | pixel-bless | size | parity | app | bench

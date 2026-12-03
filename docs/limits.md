@@ -116,15 +116,19 @@ face 下标。`FontId::NONE = u16::MAX`。
 
 这些不是运行时限额，是 CI/本地闸门：
 
-| 项 | 默认 | 重新基线 |
+| 项 | 默认 | 调整 |
 |---|---:|---|
-| `xtask bench` 采样 | 31 次，中位数 | `BENCH_ITERS` |
-| 独立进程重复 | 3 次，再取中位数 | `BENCH_COUNT` |
-| 预热 | 3 次 | `BENCH_WARMUP`（代码常量） |
-| bench 允许 slowdown | `1.15×` | `scripts/bench.sh --update` |
+| bench profile | `perf`（release + `opt-level=3`） | `BENCH_PROFILE` |
+| 每用例采样 | 21 次（重用例 7/9），输出中位与分位 | `BENCH_ITERS` |
+| 独立进程重复 | 3 次，取各次中位数的中位数 | `BENCH_COUNT` |
+| 预算 | `scripts/bench_budgets.txt` | `BENCH_BUDGETS` |
+| 本地基线容差 | `1.15×` | `BENCH_TOL` |
+| 归一化 | `norm = ns × 1e6 / calib_ns` | 代码内校准器 |
+| 内部阶段计时 | `ebook-ir/perf`（bench 构建打开） | `xtask/Cargo.toml` feature |
 | golden / pixel | 逐字节 | `xtask bless` / `xtask pixel-bless` |
 | IR 尺寸 | `512 KiB` gzip | `xtask size` 常量 |
 
-bench 的绝对 ns 与 CPU、编译器版本强相关；基线只用于抓大幅回归，不追求跨机器
-可比。重新基线后把 `scripts/bench_baseline.txt` 一起提交，并在 commit message
-里写明原因。
+绝对 ns 与 CPU、电源状态强相关，只打印、不 gate。预算写在归一化成本 `norm`、
+单位成本 `norm_per_unit`、峰值堆 `bytes` 和计数器上；本机 A/B 用
+`scripts/bench.sh --save` 写入不入库的 `.cache/bench-local.tsv`。细节见
+[perf.md](perf.md)。
