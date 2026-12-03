@@ -435,7 +435,8 @@ impl FormatAdapter for Epub {
         index: usize,
     ) -> Result<StyledDoc, FormatError> {
         let raw = src.document().ok_or(FormatError::Missing("epub"))?;
-        let reader = EpubReader::open(&raw)?;
+        // 章节只需要正文字节，不预读字体；`Book` 已由 `open` 建好。
+        let reader = EpubReader::open_lazy(&raw)?;
         let _ = book;
         reader.chapter(index)
     }
