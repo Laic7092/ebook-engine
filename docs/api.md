@@ -458,6 +458,9 @@ engine.flow_advance(pos, dy)?;              // 跟手滑动；跨章会测相邻
 engine.flow_offset(pos)?;                   // 估计全书偏移，只给滚动条
 engine.flow_pos_at_offset(offset)?;         // 滚动条拖拽 → 位置
 engine.flow_tile(pos, height, scale, ink, paper, bold)?;  // 可跨章的一屏
+engine.flow_tile_size(height, scale)?;                    // → (width, height) 设备像素
+engine.flow_tile_view(pos, height, scale, ink, paper, bold, opts)?;  // 同上，像素借给你
+engine.flow_tile_into(pos, height, scale, ink, paper, bold, opts, canvas)?; // 画进你的缓冲
 engine.flow_hit(pos, x, viewport_y)?;       // → { spine, line, byte, y }
 engine.flow_line(spine, line)?;             // 行 → FlowPos（只量这一章）
 engine.flow_anchor(spine, "#frag")?;        // 目录/链接 → FlowPos（只量这一章）
@@ -478,6 +481,11 @@ engine.flow_prefetch(pos, height, scale)?;  // 预热图片，不画
   相位相同，滚动时光栅缓存才能命中。
 - `flow_tile_with` 支持 `skip_images` 与 `cancel`：先只画字（几毫秒上屏），
   图解码好后再用完整版重画同一块。`Cancel` 换代后正在画的那块返回 `None`。
+- **像素有三种交付方式，字节完全相同**：`flow_tile` 复制一份（`Bitmap`）；
+  `flow_tile_view` 把引擎自己那块缓冲借出去（零拷贝，切片在下一次绘制前
+  有效）；`flow_tile_into` 画进宿主给的 `&mut [u8]`（`flow_tile_size` 给的
+  `width * height * 4`）。滚动时每一帧都复制一份，等于每帧多拷一遍整屏
+  （1.5 MB 起步），所以能借就别复制。
 - **首帧只排一屏**：`flow_tile` 不再先排完整章。它用
   `Layout::layout_flow_bounded` 从 0 排到“盖住这一带”就停（`LayoutResult.truncated`
   为真，`pages[0].size.h` 是覆盖高度）。前缀放在独立的 `tile` 槽里，
@@ -577,6 +585,8 @@ engine.store_stats();                                   // (命中, 未命中)�
   摘要 + 合成标志 + 字形号 + 量化后的字号/相位 + 光栅格式版本。
 - 因此**没有失效逻辑，也没有全局状态**：换书、换字体、改设置、升级光栅器
   都会落在新键上，旧条目永远不会被读到。宿主只需要按容量淘汰。
+- 解析结果**不落盘**：试过，`docs/perf.md` §7.3 有账——只对「字多段少」的
+  章节划算，却要 7 KB wasm 体积，不划算。
 - 缓存两种排版结果：**整章**，和**首屏前缀**（有界排版排到盖住一屏就收手的
   那一段，通常几十 KB 而不是几 MB）。窗口排版的坐标是独立的（平移到 0 附近），
   不写。前缀记录的「键里带高度、值里带真实覆盖高度」是配套的：重开时若这一屏
