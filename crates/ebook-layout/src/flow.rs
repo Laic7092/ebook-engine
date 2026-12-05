@@ -335,6 +335,21 @@ impl FlowCtx<'_> {
     }
 }
 
+/// 这个字符是不是“跑完整 bidi 也只会得到 0 级”的类。
+///
+/// 只放 UAX #9 里确定会被 N1/N2 并进 L 的那些类：L、中性（空白/ON）、
+/// 逗号类分隔符（W6 之后也是中性）。数字、RTL、显式控制符都不在内，
+/// 它们会把段落交给真正的算法。
+#[inline]
+fn is_ltr_only(ch: char) -> bool {
+    use unicode_bidi::BidiClass;
+    matches!(
+        unicode_bidi::bidi_class(ch),
+        // B/S 是段落/段分隔符：UAX #9 给它们段落级（这里是 0）。
+        BidiClass::L | BidiClass::WS | BidiClass::ON | BidiClass::CS | BidiClass::B | BidiClass::S
+    )
+}
+
 pub(crate) fn flow(
     doc: &ebook_ir::StyledDoc,
     env: &LayoutEnv<'_>,
@@ -1584,7 +1599,13 @@ impl<'a> FlowCtx<'a> {
             || pieces.iter().any(|piece| piece.style.text.hyphens))
             && self.env.measurer.hyphenator().is_some();
         let mut hyphen_points: Vec<usize> = Vec::new();
-        let mut hyphen_reserve: Vec<f32> = alloc::vec![0.0; chars.len()];
+        // 没有断字词典时不需要这张表（中文就是这种情况）：省一次按段的
+        // 归零，别让“没打开的功能”付内存带宽。
+        let mut hyphen_reserve: Vec<f32> = if hyphens_on {
+            alloc::vec![0.0; chars.len()]
+        } else {
+            Vec::new()
+        };
         if hyphens_on {
             if let Some(hyphenator) = self.env.measurer.hyphenator() {
                 self.hyphen_points(
@@ -2023,28 +2044,47 @@ impl<'a> FlowCtx<'a> {
         let mut cum = alloc::vec![0.0f32; n + 1];
         let mut heads = alloc::vec![0u32; n + 1];
         let mut spaces = alloc::vec![0u32; n + 1];
+        // 最宽的一个簇：行末挤压/悬挂最多只能收回它的半个身位，DP 用它判断
+        // “再往后都不可能放下”。
+        let mut max_advance = 0.0f32;
         for (at, ch) in chars.iter().enumerate() {
             let advance = if ch.head {
                 shaped.clusters[ch.cluster as usize].advance
             } else {
                 0.0
             };
+            max_advance = max_advance.max(advance);
             cum[at + 1] = cum[at] + advance;
             heads[at + 1] = heads[at] + u32::from(ch.head && ch.c != ' ');
             spaces[at + 1] = spaces[at] + u32::from(ch.head && ch.c == ' ');
         }
 
+        // 行断类每个字符只算一次：`lb_of` 是几千条区间的二分，而 DP 里的
+        // 每个候选行首都要问一次“这里能不能断”。
+        let lbs: Vec<crate::linebreak_table::Lb> = chars
+            .iter()
+            .map(|ch| crate::linebreak_table::lb_of(ch.c))
+            .collect();
+
         // 候选行首：每个合法断点（软换行后跳过行首空白）。
-        let mut starts: Vec<usize> = Vec::with_capacity(n / 8 + 2);
+        let mut starts: Vec<usize> = Vec::with_capacity(n + 2);
         starts.push(0);
         for b in 1..=n {
             if b < n
                 && (chars[b - 1].cluster == chars[b].cluster
-                    || !crate::linebreak::can_break(
-                        chars[b - 1].c,
-                        chars[b].c,
-                        pieces[chars[b].piece as usize].style.text.word_break,
-                    ))
+                    || !{
+                        let word_break = pieces[chars[b].piece as usize].style.text.word_break;
+                        match word_break {
+                            ebook_ir::WordBreak::BreakAll => true,
+                            ebook_ir::WordBreak::KeepAll => chars[b - 1].c == ' ',
+                            _ => crate::linebreak::can_break_classes(
+                                chars[b - 1].c,
+                                chars[b].c,
+                                lbs[b - 1],
+                                lbs[b],
+                            ),
+                        }
+                    })
             {
                 continue;
             }
@@ -2058,6 +2098,18 @@ impl<'a> FlowCtx<'a> {
                 starts.push(next);
             }
         }
+
+        // 行末挤压/悬挂只跟断点位置 `b` 有关，而内层循环会对同一个 `b`
+        // 反复问：预算一次，DP 里只查数组。
+        let mut slack: Vec<(f32, f32)> = alloc::vec![(0.0, 0.0); n + 1];
+        for (b, slot) in slack.iter_mut().enumerate().skip(1) {
+            *slot = self.end_slack(chars, shaped, b, hanging);
+        }
+        // 断字点也一样：`starts[j]` 是不是断字点与 `i` 无关。
+        let hyphen_at: Vec<bool> = starts
+            .iter()
+            .map(|&b| b < n && hyphen_points.binary_search(&b).is_ok())
+            .collect();
 
         // 最短路：`best[j]` = 排到 `starts[j]` 为止的最小代价。
         let m = starts.len();
@@ -2079,9 +2131,9 @@ impl<'a> FlowCtx<'a> {
                 }
                 let gap = f32::from((heads[b] - heads[a]).saturating_sub(1) as u16);
                 let space = f32::from((spaces[b] - spaces[a]) as u16);
-                let (squeeze, hang) = self.end_slack(chars, shaped, b, hanging);
+                let (squeeze, hang) = slack[b];
                 let mut width = cum[b] - cum[a] + pad;
-                let hyphen = b < n && hyphen_points.binary_search(&b).is_ok();
+                let hyphen = hyphen_at[j];
                 let mut penalty = 0.0;
                 if hyphen {
                     width += hyphen_reserve[b];
@@ -2096,6 +2148,21 @@ impl<'a> FlowCtx<'a> {
                         // 段末行不悬挂：它是散行，探出半格比留一格难看。
                         width -= hang;
                     } else {
+                        // 断点越往后越宽（断字预留除外），一旦超过“最多能靠
+                        // 挤压/悬挂收回”的上限，后面的都不用试了。窗口里
+                        // 剩下一半的候选就是这样省掉的。
+                        if !hyphen
+                            && width
+                                > w + max_advance
+                                    * self
+                                        .typo
+                                        .punct
+                                        .hang_ratio
+                                        .max(self.typo.punct.line_end_ratio)
+                                    + 0.001
+                        {
+                            break;
+                        }
                         continue;
                     }
                 }
@@ -2653,6 +2720,15 @@ impl<'a> FlowCtx<'a> {
         if chars.is_empty() {
             return;
         }
+        // 整段只有“左到右 / 空白 / 中性 / 逗号类分隔符”时，UAX #9 的结果就是
+        // 每个字符 0 级（N1/N2 把这些中性字符并到相邻的 L 上）。中文正文几乎
+        // 全落在这一类：省掉一次整段的 `BidiInfo` 构建。
+        if base != Dir::Rtl && chars.iter().all(|ch| is_ltr_only(ch.c)) {
+            for ch in chars.iter_mut() {
+                ch.level = 0;
+            }
+            return;
+        }
         let mut text = String::with_capacity(chars.len());
         let mut starts: Vec<usize> = Vec::with_capacity(chars.len());
         for ch in chars.iter() {
@@ -3177,6 +3253,56 @@ impl<'a> FlowCtx<'a> {
         // 滚动时再排。和行数预算共用“停止产行”的路径，但不算超限。
         if self.budget.is_some_and(|budget| *y >= budget) {
             self.flow.partial = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::format;
+
+    /// 完整 UAX #9 的级，用来给快路做判据。
+    fn slow_levels(text: &str) -> alloc::vec::Vec<u8> {
+        let info = unicode_bidi::BidiInfo::new(text, Some(unicode_bidi::Level::ltr()));
+        text.char_indices()
+            .map(|(at, _)| info.levels.get(at).map(|level| level.number()).unwrap_or(0))
+            .collect()
+    }
+
+    /// 快路的判据必须保证：接受的那些字符，跑完整算法也是每个字符 0 级。
+    ///
+    /// 判据按 UAX #9 的类来放行（L / 空白 / ON / CS），所以这里用各类的代表
+    /// 字符两两、三三组合把边界打一遍：只要判据放行，级就必须全 0。
+    #[test]
+    fn ltr_fast_path_matches_uax9() {
+        let reps = [
+            '字', 'a', ' ', '\u{3000}', '。', '！', '（', '«', '，', ',', '.', ':', '\n', '\t',
+        ];
+        for &a in &reps {
+            for &b in &reps {
+                let text = format!("{a}{b}");
+                assert!(text.chars().all(is_ltr_only), "{text:?} 应当走快路");
+                assert!(
+                    slow_levels(&text).iter().all(|&level| level == 0),
+                    "{text:?} 的级不是全 0"
+                );
+                for &c in &reps {
+                    let text = format!("{a}{b}{c}");
+                    assert!(
+                        slow_levels(&text).iter().all(|&level| level == 0),
+                        "{text:?} 的级不是全 0"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 数字、RTL、显式控制符会改变级，必须交给完整算法。
+    #[test]
+    fn digits_rtl_and_controls_take_the_slow_path() {
+        for ch in ['1', '\u{0661}', 'א', '\u{202B}', '\u{200F}', '\u{2066}'] {
+            assert!(!is_ltr_only(ch), "{ch:?} 不该走快路");
         }
     }
 }

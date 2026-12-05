@@ -13,10 +13,17 @@ pub(crate) fn can_break(a: char, b: char, word_break: WordBreak) -> bool {
     if word_break == WordBreak::KeepAll {
         return a == ' ';
     }
+    can_break_classes(a, b, lb_of(a), lb_of(b))
+}
 
-    let raw_a = lb_of(a);
+/// 行断类已经算好的版本。
+///
+/// 断行器要对一段里的每个字边界问一次「能不能断」，而 `lb_of` 是对几千条区间
+/// 做二分。一段文字里每个字符只需要分类一次，所以调用方先算好 `Lb`，
+/// 这里只做规则判断。
+#[inline]
+pub(crate) fn can_break_classes(a: char, b: char, raw_a: Lb, cb: Lb) -> bool {
     let mut ca = raw_a;
-    let cb = lb_of(b);
 
     if raw_a == Lb::Cr && cb == Lb::Lf {
         return false;

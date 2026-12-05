@@ -384,6 +384,16 @@ fn epub_ir() -> Vec<u8> {
     )
 }
 
+/// 中文书：`lang` 是 zh，所以走的是 `ZH_HANS` 档案（Knuth–Plass 断行、
+/// 分档均排、中文分页策略）。`StubMeasurer` 让这份基线只跟排版逻辑有关，
+/// 不跟字体走。
+fn zh_ir() -> Vec<u8> {
+    ir_for(
+        "zh.epub",
+        std::fs::read("fixtures/zh.epub").expect("fixtures/zh.epub"),
+    )
+}
+
 fn flow_ir() -> Vec<u8> {
     let doc = doc_for(
         "demo.txt",
@@ -403,6 +413,7 @@ fn golden(bless: bool) -> ExitCode {
         ("tests/golden/demo.ir", demo_ir()),
         ("tests/golden/epub.ir", epub_ir()),
         ("tests/golden/demo-flow.ir", flow_ir()),
+        ("tests/golden/zh.ir", zh_ir()),
     ];
     let mut ok = true;
     for (name, actual) in cases {
