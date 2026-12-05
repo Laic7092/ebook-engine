@@ -16,7 +16,7 @@ mod types;
 pub use engine::{insets, Engine};
 pub use types::{
     Bitmap, EngineError, FlowChapter, FlowHit, FlowMetrics, FlowPos, Limits, Locator, LocatorRange,
-    MemoryUsage, PageBox, SearchHit, SearchResults, SelectionResult, Style, Viewport,
+    MemoryUsage, PageBox, SearchHit, SearchResults, SelectionResult, Style, Tile, Viewport,
 };
 
 pub use ebook_format::TocEntry;

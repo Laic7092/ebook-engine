@@ -31,8 +31,14 @@ use crate::heights::{estimate_height, index_key, HeightIndex};
 use crate::tile_cache::{self, Key as TileKey, TileCache};
 use crate::types::{
     Bitmap, EngineError, FlowChapter, FlowHit, FlowMetrics, FlowPos, Limits, Locator, LocatorRange,
-    MemoryUsage, PageBox, SearchHit, SearchResults, SelectionResult, Style, Viewport,
+    MemoryUsage, PageBox, SearchHit, SearchResults, SelectionResult, Style, Tile, Viewport,
 };
+
+/// 像素的字节视图：`Rgba8` 是 `repr(C)` 的四个 `u8`。
+fn pixels_as_bytes(pixels: &[ebook_ir::Rgba8]) -> &[u8] {
+    // SAFETY: `Rgba8` 无填充、对齐要求 1，`&[Rgba8]` 与 `&[u8]` 布局相同。
+    unsafe { core::slice::from_raw_parts(pixels.as_ptr() as *const u8, pixels.len() * 4) }
+}
 
 /// 最近一次排版的产物。交互查询（命中/选区/进度/锚点）只认这一份。
 struct LastLayout {
@@ -474,6 +480,14 @@ pub struct Engine {
     tile: Option<LastLayout>,
     /// 上一帧画出来的整块像素：滚动只挪整数像素时整行搬（见 `tile_cache`）。
     tiles: TileCache,
+    /// 不进缓存的帧（只画字 / 半路收工）的像素放这里，好把切片借出去。
+    scratch: Vec<ebook_ir::Rgba8>,
+    /// 从 `store` 读记录时复用的缓冲。
+    ///
+    /// 整章 IR 动辄几 MB、解析结果几百 KB：每次都新开一个 `Vec` 就每次都
+    /// 向系统要一遍页（超过 mmap 阈值的分配是 mmap + munmap），而这份缓冲
+    /// 的寿命和引擎一样长，留着容量就能省掉那笔系统调用与缺页。
+    store_buf: Vec<u8>,
     /// 关掉脏矩形复用。宿主要逐字节对照「每帧都重画」时用。
     tile_reuse: bool,
     /// 宿主提供的持久化缝（整章 IR + 字形位图）。`None` = 不持久化。
@@ -523,6 +537,8 @@ impl Engine {
             search_cache: SearchCache::new(SEARCH_CACHE_BYTES),
             tile: None,
             tiles: TileCache::new(),
+            scratch: Vec::new(),
+            store_buf: Vec::new(),
             tile_reuse: true,
             store: None,
             store_hits: 0,
@@ -555,6 +571,8 @@ impl Engine {
             search_cache: SearchCache::new(SEARCH_CACHE_BYTES),
             tile: None,
             tiles: TileCache::new(),
+            scratch: Vec::new(),
+            store_buf: Vec::new(),
             tile_reuse: true,
             store: None,
             store_hits: 0,
@@ -940,6 +958,8 @@ impl Engine {
             self.last_error = Some(message.clone());
             EngineError::Chapter(message)
         })?;
+        // 样式是排版参数，不是文档的一部分：缓存里存的是「解析完」的样子，
+        // 换主题只需要重新 `apply`，不必重新解析。
         style.apply(&mut doc);
         self.last_error = None;
 
@@ -990,9 +1010,10 @@ impl Engine {
         let mut cached = None;
         let mut from_store = false;
         if let (Some(store), Some((key, want))) = (self.store.as_deref(), store_key) {
-            let mut bytes = Vec::new();
-            if store.get(key, &mut bytes) {
-                match codec::decode::<LayoutResult>(&bytes) {
+            let Engine { store_buf, .. } = self;
+            store_buf.clear();
+            if store.get(key, store_buf) {
+                match codec::decode::<LayoutResult>(store_buf) {
                     Ok(ir) if ir.spine == doc.meta.spine => {
                         let covered = covered_of(&ir);
                         let fits = match want {
@@ -1238,7 +1259,9 @@ impl Engine {
         }
     }
 
-    /// 持久化命中/未命中次数（只统计整章 IR；字形位图由 `FontBook` 内部决定）。
+    /// 排版 IR 的持久化命中/未命中次数（整章与首屏前缀）。
+    ///
+    /// 字形位图由 `FontBook` 内部记账，解析结果见 [`Engine::doc_store_stats`]。
     pub fn store_stats(&self) -> (u64, u64) {
         (self.store_hits, self.store_misses)
     }
@@ -1821,6 +1844,10 @@ impl Engine {
     }
 
     /// 画一屏。`pos` 是视口顶边，`height` 是视口高（点）。
+    ///
+    /// 像素是复制出来的一份。滚动时每一帧都调它，等于每帧多拷一遍整屏
+    /// （1.5 MB 起步）；宿主能直接用引擎持有的那块缓冲就改用
+    /// [`Engine::flow_tile_view`]，要自己给画布就改用 [`Engine::flow_tile_into`]。
     #[allow(clippy::too_many_arguments)]
     pub fn flow_tile(
         &mut self,
@@ -1856,6 +1883,78 @@ impl Engine {
         bold: bool,
         opts: WindowOptions<'_>,
     ) -> Result<Option<Bitmap>, EngineError> {
+        Ok(self
+            .flow_tile_view(pos, height, scale, ink, paper, bold, opts)?
+            .map(|tile| Bitmap {
+                width: tile.width,
+                height: tile.height,
+                rgba: tile.rgba.to_vec(),
+            }))
+    }
+
+    /// 一屏在 `scale` 下占多少设备像素：`flow_tile_into` 要的缓冲是
+    /// `width * height * 4` 字节。
+    pub fn flow_tile_size(&self, height: f32, scale: f32) -> (u32, u32) {
+        let (viewport, _) = match self.flow_config() {
+            Ok(config) => config,
+            Err(_) => (Viewport::new(0.0, height), Style::default()),
+        };
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let width = (viewport.width * scale).round().max(1.0) as u32;
+        let rows = (height * scale).round().max(1.0) as u32;
+        (width, rows)
+    }
+
+    /// 画一屏到宿主的画布（`flow_tile_size` 给的尺寸，`width * height * 4` 字节）。
+    ///
+    /// 省掉的是每帧一次整屏分配和一次整屏拷贝；像素与 [`Engine::flow_tile`]
+    /// 逐字节相同。返回 `false` 表示这一帧被取消了（`opts.cancel`），画布内容
+    /// 未定义。
+    #[allow(clippy::too_many_arguments)]
+    pub fn flow_tile_into(
+        &mut self,
+        pos: FlowPos,
+        height: f32,
+        scale: f32,
+        ink: u32,
+        paper: u32,
+        bold: bool,
+        opts: WindowOptions<'_>,
+        canvas: &mut [u8],
+    ) -> Result<bool, EngineError> {
+        let Some(tile) = self.flow_tile_view(pos, height, scale, ink, paper, bold, opts)? else {
+            return Ok(false);
+        };
+        if canvas.len() < tile.rgba.len() {
+            return Err(EngineError::Render(format!(
+                "flow tile needs {} bytes, canvas has {}",
+                tile.rgba.len(),
+                canvas.len()
+            )));
+        }
+        canvas[..tile.rgba.len()].copy_from_slice(tile.rgba);
+        Ok(true)
+    }
+
+    /// 画一屏，像素借给调用方：**零拷贝**，缓冲由引擎持有，下一次画同一块
+    /// 瓦片时整块复用（滚动时不再铺纸、不再留底，也不搬第二块缓冲）。
+    ///
+    /// 借出的切片只在下一次调用 `Engine` 的绘制/排版方法之前有效。
+    #[allow(clippy::too_many_arguments)]
+    pub fn flow_tile_view(
+        &mut self,
+        pos: FlowPos,
+        height: f32,
+        scale: f32,
+        ink: u32,
+        paper: u32,
+        bold: bool,
+        opts: WindowOptions<'_>,
+    ) -> Result<Option<Tile<'_>>, EngineError> {
         if !height.is_finite() || height <= 0.0 {
             return Err(EngineError::Render(format!(
                 "flow window height is not a box: {height}"
@@ -1950,43 +2049,55 @@ impl Engine {
         };
         // 只画字的那一版和半路收工的帧都是临时的，不进缓存也不复用。
         let reusable = self.tile_reuse && !opts.skip_images && opts.cancel.is_none();
+        // 整屏重画：没有可搬的行，从头铺纸。
         let mut plan = tile_cache::Plan {
             skip: 0,
             paint: [Some((0, rows)), None],
         };
-        let mut carried = None;
-        if reusable {
-            match self.tiles.take() {
-                Some((prev, rgba)) => match tile_cache::plan(&prev, &key) {
-                    Some(reuse) => {
-                        self.tiles.hit();
-                        plan = reuse;
-                        carried = Some(rgba);
+        // 上一帧的像素连同它的缓冲一起拿回来：同一块内存上原地搬行、原地画，
+        // 不用第二块缓冲，也不用重新分配。
+        let mut reused_from = None;
+        let mut pixels = None;
+        match self.tiles.take() {
+            Some((prev, previous)) => {
+                if reusable {
+                    match tile_cache::plan(&prev, &key) {
+                        Some(reuse) => {
+                            self.tiles.hit();
+                            plan = reuse;
+                            reused_from = Some(previous);
+                        }
+                        None => {
+                            self.tiles.miss();
+                            // 形状一样时连这块缓冲也不扔：整屏重画照样省一次分配。
+                            if previous.len() == width as usize * rows as usize {
+                                pixels = Some(previous);
+                            }
+                        }
                     }
-                    None => self.tiles.miss(),
-                },
-                None => self.tiles.miss(),
+                }
             }
+            None => self.tiles.miss(),
         }
 
-        if plan.nothing_to_paint() {
-            if let Some(src) = carried {
-                // 一行都没挪：直接把上一帧的像素还回去，连表面都不用建。
-                self.tiles.store(key, src.clone());
-                return Ok(Some(Bitmap {
-                    width,
-                    height: rows,
-                    rgba: src,
-                }));
-            }
-        }
-
-        let mut surface = RgbaSurface::new(width, rows);
+        // 拿回来的是上一帧的缓冲（尺寸一样就还能用），否则新分配一块白纸。
+        let (mut surface, recycled) = match pixels.or_else(|| reused_from.take()) {
+            Some(pixels) => (RgbaSurface::from_pixels(width, rows, pixels, paper), true),
+            None => (RgbaSurface::new(width, rows), false),
+        };
         if ink != 0 {
             surface.set_tone(Some(Tone::text(unpack_rgba(ink))));
         }
-        // `RgbaSurface::new` 已经铺好白纸；非白纸才需要再清一次。
-        if paper != Rgba8::WHITE {
+        let reuse_hit = plan.paint.iter().any(|band| band.is_none());
+        if reuse_hit {
+            // 先把没动的行整块挪上去，再把新露出来的那一条铺成纸。
+            // 顺序不能反：搬的源区和新露的带子是重叠的。
+            surface.shift_rows(plan.skip);
+            for (first, last) in plan.paint.into_iter().flatten() {
+                surface.clear_rows(first, last, paper);
+            }
+        } else if recycled || paper != Rgba8::WHITE {
+            // 复用来的缓冲里还是上一帧的像素，必须整屏铺纸；新缓冲本来就是白纸。
             surface.clear(paper);
         }
 
@@ -2068,22 +2179,25 @@ impl Engine {
             surface.pop_clip();
         }
         surface.finish();
-        let mut rgba = surface.into_rgba();
-        if let Some(src) = carried {
-            tile_cache::blit(&src, plan.skip, width as usize * 4, &mut rgba);
-        }
         if reusable && placeholder == 0 {
-            self.tiles.store(key, rgba.clone());
+            self.tiles.store(key, surface.into_pixels());
+            let tile = pixels_as_bytes(self.tiles.pixels());
+            Ok(Some(Tile {
+                width,
+                height: rows,
+                rgba: tile,
+            }))
         } else {
             // 临时版本（只画字 / 半路收工），或者这一屏的图只画得出占位虚线：
-            // 不留缓存，免得下一帧把「暂时」的样子整行搬到别处。
-            self.tiles.clear();
+            // 不留缓存，免得下一帧把「暂时」的样子整行搬到别处。像素放在
+            // scratch 里借出去，下一次调用即可覆盖。
+            self.scratch = surface.into_pixels();
+            Ok(Some(Tile {
+                width,
+                height: rows,
+                rgba: pixels_as_bytes(&self.scratch),
+            }))
         }
-        Ok(Some(Bitmap {
-            width,
-            height: rows,
-            rgba,
-        }))
     }
 
     /// 预热一屏里的图片：解码进缓存，不画。返回这次真解了几张。

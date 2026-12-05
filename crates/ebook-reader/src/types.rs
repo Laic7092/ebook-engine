@@ -249,6 +249,17 @@ pub struct Bitmap {
     pub rgba: Vec<u8>,
 }
 
+/// 借来的一屏像素：缓冲属于引擎，下一次绘制即可覆盖。
+///
+/// 与 [`Bitmap`] 的字节完全相同（`rgba` 是 `width * height * 4` 字节，行优先，
+/// 非预乘），只是不复制。滚动时每一帧都 `Bitmap` 等于每帧多拷一遍整屏。
+#[derive(Clone, Copy, Debug)]
+pub struct Tile<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: &'a [u8],
+}
+
 /// 选区：规范化后的端点 + 页内矩形 + 原文。
 #[derive(Clone, Debug)]
 pub struct SelectionResult {

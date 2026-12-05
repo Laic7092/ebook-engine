@@ -14,6 +14,8 @@
 //! 只要有一条不成立就退化成整块重画，绝不猜。`tests/tile_reuse.rs` 拿「另一
 //! 个没缓存的 `Engine`」当参照，逐字节比对四十帧。
 
+use ebook_ir::Rgba8;
+
 use crate::types::{Limits, Style, Viewport};
 
 /// 一块瓦片的身份。`y_dev` 之外的字段全一样，才谈得上复用。
@@ -71,18 +73,13 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    /// 一行都不用画：整块都能搬。
-    pub fn nothing_to_paint(self) -> bool {
-        self.paint.iter().all(Option::is_none)
-    }
-
-    /// 要重画的行数。
+    /// 这一帧要画的设备行数。
     #[cfg(test)]
-    pub fn dirty_rows(self) -> u64 {
+    pub fn dirty_rows(&self) -> u32 {
         self.paint
             .iter()
             .flatten()
-            .map(|(a, b)| b.saturating_sub(*a) as u64)
+            .map(|(first, last)| last - first)
             .sum()
     }
 }
@@ -129,7 +126,7 @@ pub(crate) fn plan(prev: &Key, next: &Key) -> Option<Plan> {
 /// 只留一块瓦片：滚动是一维的，给一屏留前一块就够了；留多了只会让
 /// 「换章/换样式」之后的一堆废像素占着内存。
 pub(crate) struct TileCache {
-    entry: Option<(Key, Vec<u8>)>,
+    entry: Option<(Key, Vec<Rgba8>)>,
     hits: u64,
     misses: u64,
 }
@@ -144,12 +141,17 @@ impl TileCache {
     }
 
     /// 取出上一块（所有权一起给出去，免得在借用里画图）。
-    pub fn take(&mut self) -> Option<(Key, Vec<u8>)> {
+    pub fn take(&mut self) -> Option<(Key, Vec<Rgba8>)> {
         self.entry.take()
     }
 
-    pub fn store(&mut self, key: Key, rgba: Vec<u8>) {
-        self.entry = Some((key, rgba));
+    pub fn store(&mut self, key: Key, pixels: Vec<Rgba8>) {
+        self.entry = Some((key, pixels));
+    }
+
+    /// 缓存里的像素（`store` 之后一定在）。
+    pub fn pixels(&self) -> &[Rgba8] {
+        self.entry.as_ref().map_or(&[], |(_, pixels)| pixels)
     }
 
     pub fn clear(&mut self) {
@@ -157,7 +159,9 @@ impl TileCache {
     }
 
     pub fn bytes(&self) -> usize {
-        self.entry.as_ref().map_or(0, |(_, rgba)| rgba.len())
+        self.entry.as_ref().map_or(0, |(_, pixels)| {
+            pixels.len() * core::mem::size_of::<Rgba8>()
+        })
     }
 
     pub fn hit(&mut self) {
@@ -170,23 +174,6 @@ impl TileCache {
 
     pub fn stats(&self) -> (u64, u64) {
         (self.hits, self.misses)
-    }
-}
-
-/// 把缓存里 `plan.skip` 起的那几行搬进 `dst`。
-pub(crate) fn blit(src: &[u8], skip: i64, stride: usize, dst: &mut [u8]) {
-    if skip >= 0 {
-        let from = skip as usize * stride;
-        let n = dst.len().min(src.len().saturating_sub(from));
-        if n > 0 {
-            dst[..n].copy_from_slice(&src[from..from + n]);
-        }
-    } else {
-        let into = (-skip) as usize * stride;
-        let n = dst.len().saturating_sub(into).min(src.len());
-        if n > 0 {
-            dst[into..into + n].copy_from_slice(&src[..n]);
-        }
     }
 }
 
@@ -239,7 +226,8 @@ mod tests {
     #[test]
     fn same_place_reuses_everything() {
         let plan = plan(&key(0, 800), &key(0, 800)).expect("reuse");
-        assert!(plan.nothing_to_paint());
+        assert_eq!(plan.dirty_rows(), 0);
+        assert_eq!(plan.skip, 0);
     }
 
     #[test]
@@ -269,23 +257,5 @@ mod tests {
         let mut next = key(400, 800);
         next.spine = 1;
         assert!(plan(&base, &next).is_none());
-    }
-
-    #[test]
-    fn blit_moves_rows_and_leaves_the_rest_alone() {
-        let stride = 4;
-        // 8 行 × 4 字节，每行填自己的行号。
-        let src: Vec<u8> = (0..8u8).flat_map(|row| [row * 10; 4]).collect();
-        // skip = 2：缓存第 2 行 → 目标第 0 行。
-        let mut dst = vec![0xffu8; 8 * stride];
-        blit(&src, 2, stride, &mut dst);
-        // 缓存第 2..8 行搬进目标第 0..6 行，剩下两行不动。
-        assert_eq!(&dst[..6 * stride], &src[2 * stride..]);
-        assert!(dst[6 * stride..].iter().all(|byte| *byte == 0xff));
-        // skip = -2：缓存第 0 行 → 目标第 2 行。
-        let mut dst = vec![0xffu8; 8 * stride];
-        blit(&src, -2, stride, &mut dst);
-        assert!(dst[..2 * stride].iter().all(|byte| *byte == 0xff));
-        assert_eq!(&dst[2 * stride..8 * stride], &src[..6 * stride]);
     }
 }

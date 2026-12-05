@@ -259,6 +259,88 @@ impl RgbaSurface {
         }
     }
 
+    /// 复用一块已有的像素缓冲建造表面（长度不够 `width*height` 时补白）。
+    ///
+    /// `paper` 是这一次要铺的底色：缓冲里除了这一次要重画的带子，其余行都是
+    /// 上一帧用同一种纸铺的，所以“整张是否不透明”由它决定。传错了只会让
+    /// 混合多走一次 `dst.a` 判断，不会画错——但别猜。
+    ///
+    /// 缓冲内容当未知：调用方在画之前要把该清的行清掉（`clear_rows`）。
+    pub fn from_pixels(width: u32, height: u32, mut pixels: Vec<Rgba8>, paper: Rgba8) -> Self {
+        let len = (width as usize).saturating_mul(height as usize);
+        pixels.resize(len, Rgba8::WHITE);
+        Self {
+            width,
+            height,
+            pixels,
+            clips: Vec::new(),
+            tone: None,
+            opaque: paper.a == 255,
+            ink: None,
+            ink_base: None,
+            mask: Vec::new(),
+            mask_ink_at: Vec::new(),
+            mask_ink: None,
+            batch: false,
+        }
+    }
+
+    /// 只把 `first..last` 这几行铺成 `color`。整屏重画才用 `clear`。
+    ///
+    /// `opaque` 只会因为这几十行变成假，不会变回真：其余行是什么我们不知道。
+    pub fn clear_rows(&mut self, first: u32, last: u32, color: Rgba8) {
+        self.flush_mask();
+        let last = last.min(self.height);
+        if first >= last {
+            return;
+        }
+        let stride = self.width as usize;
+        let start = first as usize * stride;
+        let end = last as usize * stride;
+        if end > self.pixels.len() {
+            return;
+        }
+        self.pixels[start..end].fill(color);
+        if color.a != 255 {
+            self.opaque = false;
+        }
+    }
+
+    /// 把整块像素上下平移 `skip` 行（正数向上、负数向下），重叠区间按
+    /// memmove 处理。滚动时“没动的那些行”因此不用第二块缓冲。
+    pub fn shift_rows(&mut self, skip: i64) {
+        if skip == 0 {
+            return;
+        }
+        self.flush_mask();
+        let stride = self.width as usize;
+        let rows = self.height as i64;
+        let (dst, src, count) = if skip > 0 {
+            if skip >= rows {
+                return;
+            }
+            (
+                0usize,
+                skip as usize * stride,
+                (rows - skip) as usize * stride,
+            )
+        } else {
+            let into = -skip;
+            if into >= rows {
+                return;
+            }
+            (
+                into as usize * stride,
+                0usize,
+                (rows - into) as usize * stride,
+            )
+        };
+        if dst + count > self.pixels.len() || src + count > self.pixels.len() {
+            return;
+        }
+        self.pixels.copy_within(src..src + count, dst);
+    }
+
     /// 打开/关闭同色字形批处理。默认关闭（逐字形混合更快）。
     ///
     /// 打开后：同一颜色的字形（跨 run、跨行都算）先把覆盖率累积进一张
@@ -393,6 +475,20 @@ impl RgbaSurface {
             out.extend_from_slice(&[pixel.r, pixel.g, pixel.b, pixel.a]);
         }
         out
+    }
+
+    /// 交还像素缓冲（`from_pixels` 的逆操作），供下一次复用。
+    pub fn into_pixels(self) -> Vec<Rgba8> {
+        self.pixels
+    }
+
+    /// 借出像素的 RGBA8 字节视图（零拷贝，`width * height * 4` 字节）。
+    pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `Rgba8` 是 `#[repr(C)]`、无填充的四个 `u8`，对齐要求 1；
+        // 因此 `&[Rgba8]` 与 `&[u8]` 的内存布局相同。
+        unsafe {
+            core::slice::from_raw_parts(self.pixels.as_ptr() as *const u8, self.pixels.len() * 4)
+        }
     }
 
     /// 消费 surface，直接把像素缓冲当作 RGBA8 字节返回。
