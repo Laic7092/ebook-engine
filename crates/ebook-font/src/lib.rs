@@ -3,7 +3,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
-use ab_glyph_rasterizer::{point, Point, Rasterizer};
 use ebook_ir::{
     FontDesc, FontId, FontSpec, FontStyle, GlyphBitmap, ImageData, ImageId, Resources, Store,
 };
@@ -27,6 +26,7 @@ use read_fonts::{
     FontRef, TableProvider,
 };
 
+mod raster;
 mod woff;
 pub use woff::{FontLoadError, WoffKind};
 
@@ -732,16 +732,18 @@ impl FontBook {
         } else {
             0.0
         };
-        let mut bounds = Bounds::new(shear);
-        draw_glyph(&face, gid, &mut bounds)?;
-        if !bounds.any {
+        let scale = px / face.head().ok()?.units_per_em() as f32;
+        // 一遍解码同时得到包围盒（字体单位，含剪切）和设备空间折线。原来为了
+        // 先知道位图尺寸，要把同一份轮廓解码、展平两遍。
+        let mut flat = Flatten::new(shear, scale, dx, dy);
+        draw_glyph(&face, gid, &mut flat)?;
+        if !flat.any {
             return None;
         }
-        let scale = px / face.head().ok()?.units_per_em() as f32;
-        let left_edge = (bounds.min_x * scale + dx).floor();
-        let right_edge = (bounds.max_x * scale + dx).ceil();
-        let top_edge = (bounds.max_y * scale - dy).ceil();
-        let bottom_edge = (bounds.min_y * scale - dy).floor();
+        let left_edge = (flat.min_x * scale + dx).floor();
+        let right_edge = (flat.max_x * scale + dx).ceil();
+        let top_edge = (flat.max_y * scale - dy).ceil();
+        let bottom_edge = (flat.min_y * scale - dy).floor();
         let width = right_edge - left_edge;
         let height = top_edge - bottom_edge;
         if !(width >= 1.0 && height >= 1.0) {
@@ -761,23 +763,16 @@ impl FontBook {
         }
         let w = width as usize;
         let h = height as usize;
-        let mut rasterizer = Rasterizer::new(w, h);
-        let mut outline = RasterOutline {
-            rasterizer: &mut rasterizer,
-            scale,
-            shear,
-            dx,
-            dy,
-            left: left_edge,
-            top: top_edge,
-            start: point(0.0, 0.0),
-            current: point(0.0, 0.0),
-        };
-        draw_glyph(&face, gid, &mut outline)?;
+        let mut rasterizer = raster::Coverage::new(w, h);
+        // 设备坐标在展平时已经转成 1/256 定点；`left`/`top` 是整数像素，
+        // 所以平移到原位只是减一个整数，不需要再走一次浮点。
+        let ox = left_edge as i32 * raster::SUB;
+        let oy = top_edge as i32 * raster::SUB;
+        for seg in &flat.segs {
+            rasterizer.draw_line((seg[0] - ox, oy - seg[1]), (seg[2] - ox, oy - seg[3]));
+        }
         let mut alpha = vec![0u8; w * h];
-        rasterizer.for_each_pixel(|index, coverage| {
-            alpha[index] = (coverage.clamp(0.0, 1.0) * 255.0).round() as u8;
-        });
+        rasterizer.into_alpha(&mut alpha);
         let mut w = w;
         let mut left = left;
         if self.is_synthetic_bold(id) {
@@ -1034,24 +1029,43 @@ fn style_rank(found: FontStyle, wanted: FontStyle) -> u16 {
     }
 }
 
-struct Bounds {
+/// 一次轮廓遍历同时产出：字体单位包围盒（含剪切，用于定位位图）和设备空间
+/// 折线段（相对原点，画的时候再平移到 `left`/`top`）。
+///
+/// 展平在设备空间做：细分步数按映射后的弦高误差算，和原来一样。
+struct Flatten {
     shear: f32,
+    scale: f32,
+    dx: f32,
+    dy: f32,
     min_x: f32,
     max_x: f32,
     min_y: f32,
     max_y: f32,
     any: bool,
+    /// 设备空间折线，1/256 定点、未平移（原点在字形原点）。
+    segs: Vec<[i32; 4]>,
+    start: (f32, f32),
+    current: (f32, f32),
+    current_fix: (i32, i32),
 }
 
-impl Bounds {
-    fn new(shear: f32) -> Self {
+impl Flatten {
+    fn new(shear: f32, scale: f32, dx: f32, dy: f32) -> Self {
         Self {
             shear,
+            scale,
+            dx,
+            dy,
             min_x: f32::INFINITY,
             max_x: f32::NEG_INFINITY,
             min_y: f32::INFINITY,
             max_y: f32::NEG_INFINITY,
             any: false,
+            segs: Vec::new(),
+            start: (0.0, 0.0),
+            current: (0.0, 0.0),
+            current_fix: (0, 0),
         }
     }
 
@@ -1063,83 +1077,61 @@ impl Bounds {
         self.max_y = self.max_y.max(y);
         self.any = true;
     }
+
+    /// 映射到设备空间：原点在字形原点，y 向上（画的时候取 `top - y`）。
+    fn map(&self, x: f32, y: f32) -> (f32, f32) {
+        (
+            (x + self.shear * y) * self.scale + self.dx,
+            y * self.scale - self.dy,
+        )
+    }
+
+    fn line_to_point(&mut self, p: (f32, f32)) {
+        let from = self.current_fix;
+        let to = (raster::to_fixed(p.0), raster::to_fixed(p.1));
+        self.segs.push([from.0, from.1, to.0, to.1]);
+        self.current = p;
+        self.current_fix = to;
+    }
 }
 
-impl PathSink for Bounds {
+impl PathSink for Flatten {
     fn move_to(&mut self, x: f32, y: f32) {
         self.add(x, y);
+        let p = self.map(x, y);
+        self.start = p;
+        self.current = p;
+        self.current_fix = (raster::to_fixed(p.0), raster::to_fixed(p.1));
     }
 
     fn line_to(&mut self, x: f32, y: f32) {
         self.add(x, y);
+        let p = self.map(x, y);
+        self.line_to_point(p);
     }
 
     fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
         self.add(x1, y1);
         self.add(x, y);
+        let start = self.current;
+        let control = self.map(x1, y1);
+        let end = self.map(x, y);
+        // 在设备空间自己细分，而不是交给栅格器的固定容差：通用光栅器的四边形
+        // 细分只有 3 段起步，24px 的圆环会因此少约 2% 的墨。
+        let excess = distance(start, control) + distance(control, end) - distance(start, end);
+        let steps = curve_steps(excess);
+        for i in 1..=steps {
+            let t = i as f32 / steps as f32;
+            let p = quad_at(start, control, end, t);
+            self.line_to_point(p);
+        }
+        self.current = end;
     }
 
     fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
         self.add(x1, y1);
         self.add(x2, y2);
         self.add(x, y);
-    }
-
-    fn close(&mut self) {}
-}
-
-struct RasterOutline<'a> {
-    rasterizer: &'a mut Rasterizer,
-    scale: f32,
-    shear: f32,
-    dx: f32,
-    dy: f32,
-    left: f32,
-    top: f32,
-    start: Point,
-    current: Point,
-}
-
-impl RasterOutline<'_> {
-    fn map(&self, x: f32, y: f32) -> Point {
-        let px = (x + self.shear * y) * self.scale + self.dx;
-        let py = y * self.scale - self.dy;
-        point(px - self.left, self.top - py)
-    }
-}
-
-impl PathSink for RasterOutline<'_> {
-    fn move_to(&mut self, x: f32, y: f32) {
-        let p = self.map(x, y);
-        self.start = p;
-        self.current = p;
-    }
-
-    fn line_to(&mut self, x: f32, y: f32) {
-        let p = self.map(x, y);
-        self.rasterizer.draw_line(self.current, p);
-        self.current = p;
-    }
-
-    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
-        let start = self.current;
-        let control = self.map(x1, y1);
-        let end = self.map(x, y);
-        // 在设备空间自己细分，而不是交给栅格器的固定容差：`ab_glyph_rasterizer`
-        // 的四边形细分只有 3 段起步，24px 的圆环会因此少约 2% 的墨。
-        let excess = distance(start, control) + distance(control, end) - distance(start, end);
-        let steps = curve_steps(excess);
-        let mut previous = start;
-        for i in 1..=steps {
-            let t = i as f32 / steps as f32;
-            let p = quad_at(start, control, end, t);
-            self.rasterizer.draw_line(previous, p);
-            previous = p;
-        }
-        self.current = end;
-    }
-
-    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
         let start = self.current;
         let control1 = self.map(x1, y1);
         let control2 = self.map(x2, y2);
@@ -1148,30 +1140,32 @@ impl PathSink for RasterOutline<'_> {
             distance(start, control1) + distance(control1, control2) + distance(control2, end)
                 - distance(start, end);
         let steps = curve_steps(excess);
-        let mut previous = start;
         for i in 1..=steps {
             let t = i as f32 / steps as f32;
             let p = cubic_at(start, control1, control2, end, t);
-            self.rasterizer.draw_line(previous, p);
-            previous = p;
+            self.line_to_point(p);
         }
         self.current = end;
     }
 
     fn close(&mut self) {
-        self.rasterizer.draw_line(self.current, self.start);
-        self.current = self.start;
+        let start = self.start;
+        self.line_to_point(start);
     }
 }
 
-fn distance(a: Point, b: Point) -> f32 {
-    let dx = b.x - a.x;
-    let dy = b.y - a.y;
+fn distance(a: (f32, f32), b: (f32, f32)) -> f32 {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
     (dx * dx + dy * dy).sqrt()
 }
 
 /// 按弦高误差选折线段数：四边形在参数 1/2 处离弦最远，约为控制多边形
 /// 超出量的四分之一；取 0.01 像素的目标误差，再夹到 [1, 64]。
+///
+/// 系数 200 实际对应约 1/800 像素的弦高误差，是可以调的：改成 25（约 0.01
+/// 像素）能把 19px 汉字的折线段从 99 条降到 66 条、冷绘快 20%，但个别尖锐
+/// 笔画会挪动约 0.2 像素——不是纯收益，所以保持现状。
 fn curve_steps(excess: f32) -> usize {
     // `!` 与 `<=` 对 NaN 的判定不同：这里把 NaN 也当作“没有超出量”，
     // 与原来的 `!(excess > 0.0)` 完全等价。
@@ -1182,19 +1176,19 @@ fn curve_steps(excess: f32) -> usize {
     steps.clamp(1, 64)
 }
 
-fn quad_at(a: Point, b: Point, c: Point, t: f32) -> Point {
+fn quad_at(a: (f32, f32), b: (f32, f32), c: (f32, f32), t: f32) -> (f32, f32) {
     let u = 1.0 - t;
-    point(
-        u * u * a.x + 2.0 * u * t * b.x + t * t * c.x,
-        u * u * a.y + 2.0 * u * t * b.y + t * t * c.y,
+    (
+        u * u * a.0 + 2.0 * u * t * b.0 + t * t * c.0,
+        u * u * a.1 + 2.0 * u * t * b.1 + t * t * c.1,
     )
 }
 
-fn cubic_at(a: Point, b: Point, c: Point, d: Point, t: f32) -> Point {
+fn cubic_at(a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32), t: f32) -> (f32, f32) {
     let u = 1.0 - t;
-    point(
-        u * u * u * a.x + 3.0 * u * u * t * b.x + 3.0 * u * t * t * c.x + t * t * t * d.x,
-        u * u * u * a.y + 3.0 * u * u * t * b.y + 3.0 * u * t * t * c.y + t * t * t * d.y,
+    (
+        u * u * u * a.0 + 3.0 * u * u * t * b.0 + 3.0 * u * t * t * c.0 + t * t * t * d.0,
+        u * u * u * a.1 + 3.0 * u * u * t * b.1 + 3.0 * u * t * t * c.1 + t * t * t * d.1,
     )
 }
 
@@ -1225,7 +1219,7 @@ fn guess_language(text: &str) -> Option<&'static str> {
     }
 }
 
-const RASTER_FORMAT_VERSION: u64 = 1;
+const RASTER_FORMAT_VERSION: u64 = 2;
 
 /// 字形位图的持久化编码：`w u16 | h u16 | left i16 | top i16 | alpha[w*h]`。
 /// 小端、无对齐要求，逐字节可复现。

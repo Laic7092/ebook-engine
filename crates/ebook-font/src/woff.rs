@@ -1,7 +1,7 @@
 //! WOFF / WOFF2 容器解包。
 //!
 //! 字体加载入口统一在这里把 Web 字体还原成普通 sfnt（TTF/OTF）。上层仍然只
-//! 看到一份 sfnt 字节：harfrust 整形、read-fonts 度量、ab_glyph_rasterizer
+//! 看到一份 sfnt 字节：harfrust 整形、read-fonts 度量、`raster` 模块的光栅器
 //! 光栅都不需要知道原始容器是 woff 还是 woff2。
 //!
 //! 只做容器解码，不改字体内容。调用方给浏览器 `FontFace` 的原始字节因此不受
