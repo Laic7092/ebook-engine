@@ -206,3 +206,124 @@ fn a_different_profile_misses_the_store() {
     assert_eq!(second.store_stats().0, 0, "换档案不该命中旧 IR");
     assert_eq!(store.ir_puts(), 2, "两种档案各写一条");
 }
+
+// ---------------------------------------------------------------------------
+// 首屏前缀：冷启动只解一屏的 IR，不碰整章
+// ---------------------------------------------------------------------------
+
+fn first_tile(engine: &mut Engine) -> ebook_reader::Bitmap {
+    engine
+        .flow_begin(viewport(), Style::default())
+        .expect("flow_begin");
+    engine
+        .flow_tile(
+            ebook_reader::FlowPos { spine: 0, y: 0.0 },
+            800.0,
+            1.0,
+            0,
+            0,
+            false,
+        )
+        .expect("tile")
+}
+
+/// 只画首屏（不先 `layout_flow`）：第二次打开从 store 里拿前缀记录，
+/// 像素和现场排出来的第一帧逐字节相同，而且没有落一份整章。
+#[test]
+fn the_first_screen_survives_a_new_engine() {
+    let Some(font_bytes) = font() else {
+        eprintln!("fixtures/font/test.ttf 不在，跳过");
+        return;
+    };
+    let store = Arc::new(MemStore::default());
+
+    // 参照：完全不落盘的一本书。
+    let reference = first_tile(&mut book(&font_bytes, None));
+
+    let mut first = book(&font_bytes, Some(store.clone()));
+    let cold = first_tile(&mut first);
+    assert_eq!(cold.rgba, reference.rgba, "落盘的这一帧必须和现场排版一致");
+    assert_eq!(store.ir_puts(), 1, "只该写一条前缀，不写整章");
+    assert!(!first.flow_complete(), "首帧之后整章还没排完");
+
+    let mut second = book(&font_bytes, Some(store.clone()));
+    let warm = first_tile(&mut second);
+    assert_eq!(warm.rgba, reference.rgba, "从前缀记录画出来必须逐字节相同");
+    assert!(second.store_stats().0 >= 1, "第二次应该命中前缀记录");
+    assert_eq!(store.ir_puts(), 1, "命中后不该再写");
+}
+
+/// 视口更高时不能拿一份盖不住的前缀凑合：那是另一条键，命中不了就重排。
+#[test]
+fn a_taller_viewport_does_not_borrow_a_short_prefix() {
+    let Some(font_bytes) = font() else {
+        eprintln!("fixtures/font/test.ttf 不在，跳过");
+        return;
+    };
+    let store = Arc::new(MemStore::default());
+    let short = || book(&font_bytes, Some(store.clone()));
+    let tall = || book(&font_bytes, Some(store.clone()));
+
+    let _ = first_tile(&mut short());
+    let mut tall_engine = tall();
+    tall_engine
+        .flow_begin(viewport(), Style::default())
+        .expect("flow");
+    let tall_tile = tall_engine
+        .flow_tile(
+            ebook_reader::FlowPos { spine: 0, y: 0.0 },
+            1600.0,
+            1.0,
+            0,
+            0,
+            false,
+        )
+        .expect("tile");
+    assert_eq!(tall_engine.store_stats().0, 0, "高度不同的前缀不能拿去凑合");
+    assert_eq!(store.ir_puts(), 2, "两档高度各写一条");
+
+    // 回到原来的高度：那条短前缀还在，照样命中。
+    let mut again = short();
+    let tile = first_tile(&mut again);
+    assert!(again.store_stats().0 >= 1, "回到原来的高度应该命中");
+    // 高一倍的窗口包含原来那一屏的开头，前 800 行必须一致。
+    let rows = 480 * 4;
+    assert_eq!(
+        &tile.rgba[..800 * rows],
+        &tall_tile.rgba[..800 * rows],
+        "同一块位置，取多高都该是同一份像素"
+    );
+}
+
+/// 章内容变了：文档指纹变，前缀记录的键跟着变，不会画上一版的首屏。
+#[test]
+fn replacing_a_chapter_misses_the_first_screen() {
+    let Some(font_bytes) = font() else {
+        eprintln!("fixtures/font/test.ttf 不在，跳过");
+        return;
+    };
+    let store = Arc::new(MemStore::default());
+    let _ = first_tile(&mut book(&font_bytes, Some(store.clone())));
+
+    let mut second = book(&font_bytes, Some(store.clone()));
+    second
+        .replace_chapter(
+            0,
+            "chapter 0",
+            &chapter().replace("Paragraph 1 ", "PARAGRAPH ONE "),
+        )
+        .expect("replace");
+    let tile = first_tile(&mut second);
+    assert_eq!(second.store_stats().0, 0, "内容变了不该命中旧前缀");
+
+    let mut reference = book(&font_bytes, None);
+    reference
+        .replace_chapter(
+            0,
+            "chapter 0",
+            &chapter().replace("Paragraph 1 ", "PARAGRAPH ONE "),
+        )
+        .expect("replace");
+    let reference = first_tile(&mut reference);
+    assert_eq!(tile.rgba, reference.rgba, "重排的首屏必须和现场排版一致");
+}

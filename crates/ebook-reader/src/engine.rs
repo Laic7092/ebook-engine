@@ -283,6 +283,32 @@ fn layout_key(
     ebook_ir::namespace(NS_LAYOUT, key.value())
 }
 
+/// 首屏前缀的持久化键：整章键再混进「这一屏要多高」（按 64 px 分档）。
+///
+/// 命名空间换成 `NS_LAYOUT ^ 前缀标签`，而 `ebook_ir::namespace` 会把命名空间
+/// 混满 64 位，所以前缀记录和整章记录不会撞在同一个键上——这是「值必须是不
+/// 截断的整章」这条不变量的地基。
+fn prefix_key(base: u64, need: f32) -> u64 {
+    let bucket = if need.is_finite() && need > 0.0 {
+        (need / 64.0).ceil() as u64
+    } else {
+        0
+    };
+    // 分档：视口高差几个像素还是同一个键，多排的那点高度由 `TILE_SLACK`
+    // 付账（前缀总是排到 `need + TILE_SLACK`）。
+    let mixed = base ^ bucket.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ebook_ir::namespace(NS_LAYOUT ^ 0x5052_4546, mixed)
+}
+
+/// 一份 IR 覆盖到流坐标的哪里。整章是 `INFINITY`。
+fn covered_of(ir: &LayoutResult) -> f32 {
+    if ir.truncated {
+        ir.pages.first().map_or(0.0, |page| page.size.h)
+    } else {
+        f32::INFINITY
+    }
+}
+
 /// 连续滚动的配置与高度缓存。
 ///
 /// 这里**没有位置**：位置是 `FlowPos`，由宿主保存。高度表只服务滚动条/进度
@@ -939,23 +965,47 @@ impl Engine {
             ..LayoutOptions::default()
         };
 
-        // 持久化只服务整章：窗口是独立坐标，首屏前缀不是整章，两者都不写。
-        let store_key = if window.is_none() && budget.is_none() {
-            self.store.as_ref().map(|_| {
+        // 持久化两种记录：
+        //  - 整章（没有窗口、没有预算）：值必须是不截断的整章；
+        //  - 首屏前缀（有预算）：键里混进这一屏要多高，值必须是截断的、而且
+        //    真的盖住了这一次要的高度。
+        //
+        // 窗口排版的坐标是独立的（平移到 0 附近），和整章/前缀都不是一回事，
+        // 所以窗口不落盘。
+        let store_key = match (self.store.as_ref(), window) {
+            (Some(_), None) => {
                 let fonts = self.font.as_ref().map(FontBook::fingerprint);
-                layout_key(&doc, fonts, &constraint, mode, style.profile())
-            })
-        } else {
-            None
+                let base = layout_key(&doc, fonts, &constraint, mode, style.profile());
+                Some(match budget {
+                    None => (base, None),
+                    Some(budget) => {
+                        // `focus_tile` 传进来的预算是 `need + TILE_SLACK`。
+                        let need = (budget - TILE_SLACK).max(0.0);
+                        (prefix_key(base, need), Some(need))
+                    }
+                })
+            }
+            _ => None,
         };
         let mut cached = None;
-        if let (Some(store), Some(key)) = (self.store.as_deref(), store_key) {
+        let mut from_store = false;
+        if let (Some(store), Some((key, want))) = (self.store.as_deref(), store_key) {
             let mut bytes = Vec::new();
             if store.get(key, &mut bytes) {
                 match codec::decode::<LayoutResult>(&bytes) {
-                    Ok(ir) if ir.spine == doc.meta.spine && !ir.truncated => {
-                        self.store_hits += 1;
-                        cached = Some(ir);
+                    Ok(ir) if ir.spine == doc.meta.spine => {
+                        let covered = covered_of(&ir);
+                        let fits = match want {
+                            None => !ir.truncated,
+                            Some(need) => ir.truncated && covered >= need,
+                        };
+                        if fits {
+                            self.store_hits += 1;
+                            from_store = true;
+                            cached = Some(ir);
+                        } else {
+                            self.store_misses += 1;
+                        }
                     }
                     _ => self.store_misses += 1,
                 }
@@ -981,7 +1031,7 @@ impl Engine {
                         resources: &NoImageSizes,
                     },
                 };
-                let ir = match budget {
+                match budget {
                     // 首屏前缀不问 FlowCache：缓存键不含预算，前缀不能当整章。
                     Some(budget) => {
                         Layout::new().layout_flow_bounded(&doc, &env, &constraint, &options, budget)
@@ -994,24 +1044,28 @@ impl Engine {
                         flow_cache,
                         flow_rev,
                     ),
-                };
-                if let (Some(store), Some(key)) = (self.store.as_deref(), store_key) {
-                    if !ir.truncated {
-                        if let Ok(bytes) = codec::to_bytes(&ir) {
-                            store.put(key, &bytes);
-                        }
-                    }
                 }
-                ir
             }
         };
         // 有界排版到预算就收手：`pages[0].size.h` 是真正覆盖到的高度。
         // 预算比整章还大时 `truncated` 为假，这份就是整章。
-        let covered = if ir.truncated {
-            ir.pages.first().map_or(0.0, |page| page.size.h)
-        } else {
-            f32::INFINITY
-        };
+        let covered = covered_of(&ir);
+        // 只落「拿得出手」的结果：整章要不截断，前缀要真盖住这一屏。不够高
+        // 的前缀落下去，下一次重开会读到它、发现不够、再白排一遍。
+        if !from_store {
+            let fits = match store_key.map(|(_, want)| want) {
+                Some(Some(need)) => ir.truncated && covered >= need,
+                Some(None) => !ir.truncated,
+                None => false,
+            };
+            if let (Some(store), Some((key, _))) = (self.store.as_deref(), store_key) {
+                if fits {
+                    if let Ok(bytes) = codec::to_bytes(&ir) {
+                        store.put(key, &bytes);
+                    }
+                }
+            }
+        }
         let text_color = ebook_ir::default_text_color(&doc);
 
         Ok(LastLayout {

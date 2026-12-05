@@ -1221,6 +1221,41 @@ fn macro_engine(out: &mut Vec<Outcome>) -> Result<(), String> {
             .expect("tile");
         black_box(bitmap.rgba.len());
     };
+    // 冷启动只看首屏：不先 `layout_flow` 排整章。真实阅读器打开书就是这样，
+    // 首屏必须能在不知道整章多长的情况下画出来（前缀记录 + 有界排版）。
+    let screen = || {
+        let mut engine = Engine::new_book("bench");
+        engine.set_store(Some(store.clone()));
+        engine.register_font(font_bytes.clone()).expect("font");
+        for index in 0..6 {
+            engine
+                .append_chapter(&format!("chapter {index}"), &chapter_text)
+                .expect("append");
+        }
+        engine
+            .flow_begin(Viewport::new(480.0, 800.0), Style::default())
+            .expect("flow");
+        let bitmap = engine
+            .flow_tile(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
+            .expect("tile");
+        black_box(bitmap.rgba.len());
+    };
+    push(
+        out,
+        "macro/book/reopen-screen",
+        "macro/book",
+        false,
+        "char",
+        chapter_text.chars().count() as f64,
+        measure(
+            Cfg {
+                iters: 5,
+                warmup: 1,
+                reps: 1,
+            },
+            screen,
+        ),
+    );
     push(
         out,
         "macro/book/reopen",
@@ -1394,6 +1429,41 @@ fn macro_zh(out: &mut Vec<Outcome>) -> Result<(), String> {
             .expect("tile");
         black_box(bitmap.rgba.len());
     };
+    // 冷启动只看首屏：`flow_begin` + 第一帧，不先排整章。前缀记录让这一步
+    // 只解一屏的 IR（几十 KB），而不是整章（中文一章几 MB）。
+    let screen = || {
+        let mut engine = Engine::new_book("bench");
+        engine.set_store(Some(store.clone()));
+        engine.register_font(font_bytes.clone()).expect("font");
+        for (index, text) in [&text0, &text1].into_iter().enumerate() {
+            engine
+                .append_chapter(&format!("chapter {index}"), text)
+                .expect("append");
+        }
+        engine
+            .flow_begin(Viewport::new(480.0, 800.0), Style::default())
+            .expect("flow");
+        let bitmap = engine
+            .flow_tile(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
+            .expect("tile");
+        black_box(bitmap.rgba.len());
+    };
+    push(
+        out,
+        "macro/zh/reopen-screen",
+        "macro/zh",
+        false,
+        "char",
+        text0.chars().count() as f64,
+        measure(
+            Cfg {
+                iters: 5,
+                warmup: 1,
+                reps: 1,
+            },
+            screen,
+        ),
+    );
     push(
         out,
         "macro/zh/reopen",

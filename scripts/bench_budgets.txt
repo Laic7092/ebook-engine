@@ -14,7 +14,7 @@
 #
 # name	metric	limit
 meso/en/open	norm	35000
-meso/en/chapter	norm	90000
+meso/en/chapter	norm	80000
 meso/en/font	norm	25000
 meso/en/layout	norm	260000
 meso/en/layout/flow	norm	190000
@@ -47,11 +47,11 @@ meso/zh/layout-cold	norm	2050000
 meso/zh/encode	norm	70000
 meso/zh/decode	norm	70000
 meso/zh/paint	norm	330000
-meso/zh/paint-cold	norm	1330000
+meso/zh/paint-cold	norm	1320000
 meso/zh/paint-cold/glyph	norm	1300000
 meso/zh/total	norm	3900000
 meso/zh/total	bytes	6291456
-meso/zh/dense/paint-cold	norm	2360000
+meso/zh/dense/paint-cold	norm	2330000
 micro/shape/miss	norm	40000
 micro/shape/hit	norm	1000
 micro/raster/miss	norm	1100
@@ -72,9 +72,11 @@ macro/book/scroll-fine	norm	100000
 macro/book/scroll-fine	total_bytes	20000000
 macro/book/first-tile	norm	1450000
 macro/book/reopen	norm	2100000
+macro/book/reopen-screen	norm	850000
 macro/zh/first-screen	norm	2190000
 macro/zh/first-screen	bytes	4194304
 macro/zh/reopen	norm	600000
+macro/zh/reopen-screen	norm	640000
 macro/zh/scroll	norm	220000
 macro/zh/scroll	total_bytes	5000000
 macro/zh/scroll-fine	norm	90000
