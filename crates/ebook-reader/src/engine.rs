@@ -2112,10 +2112,10 @@ impl Engine {
                 self.tiles.clear();
                 return Ok(None);
             }
-            // 设备行 → 流坐标，两头都放宽一像素：op 的选择宁宽勿窄，
+            // 设备行 → 这一屏里的流坐标，两头都放宽一像素：op 的选择宁宽勿窄，
             // 真正的边界是下面这个设备像素上的 clip。
-            let dirty_top = pos.y + first as f32 / scale - 1.0;
-            let dirty_bottom = pos.y + last as f32 / scale + 1.0;
+            let screen_top = first as f32 / scale - 1.0;
+            let screen_bottom = last as f32 / scale + 1.0;
             surface.push_clip(RectF::new(
                 0.0,
                 first as f32,
@@ -2123,8 +2123,13 @@ impl Engine {
                 (last - first) as f32,
             ));
             for segment in &segments {
-                let top = dirty_top.max(segment.src_y);
-                let bottom = dirty_bottom.min(segment.src_y + segment.height);
+                // 每一段在屏幕上的起点是 `dst_y`，所以同样的设备行落在它自己章内的
+                // 坐标要减掉这一段之前的高度。拿首段的 `pos.y` 去夹，跨缝的带子
+                // 后半截就一条 op 也选不中（整截空白）。
+                let local_top = segment.src_y + screen_top - segment.dst_y;
+                let local_bottom = segment.src_y + screen_bottom - segment.dst_y;
+                let top = local_top.max(segment.src_y);
+                let bottom = local_bottom.min(segment.src_y + segment.height);
                 if bottom <= top {
                     continue;
                 }

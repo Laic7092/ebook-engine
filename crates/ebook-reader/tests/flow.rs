@@ -200,6 +200,61 @@ fn a_tile_can_cross_a_chapter_seam() {
         .all(|pixel| *pixel == [255, 255, 255, 255]));
 }
 
+/// 带子从缝前很远的地方起时，缝后的那截也得画：每一段的选择窗口要用它自己在
+/// 屏幕上的起点换成章内坐标。只按首段的 `pos.y` 夹，后半截一条 op 也选不中。
+#[test]
+fn a_tile_that_starts_before_the_seam_paints_the_next_chapter() {
+    let font = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/font/test.ttf"
+    ))
+    .expect("fixtures/font/test.ttf");
+    let text = "Paragraph with enough words to fill several lines, so that the chapter \
+                is taller than the band this test paints across its seam.\n\n"
+        .repeat(40);
+    let mut engine = Engine::new_book("seam");
+    engine.register_font(font).expect("font");
+    engine.append_chapter("one", &text).unwrap();
+    engine.append_chapter("two", &text).unwrap();
+    engine.flow_begin(viewport(), Style::default()).unwrap();
+    let first = engine.flow_chapter(0).unwrap();
+    let second = engine.flow_chapter(1).unwrap();
+    assert!(
+        first.height > 200.0,
+        "第 0 章得比这屏带子高，缝才在带子里：{}",
+        first.height
+    );
+
+    // 缝前 100pt 起、高 200pt：上半截是第 0 章的末段，下半截是第 1 章的开头。
+    let y = first.height - 100.0;
+    let band = engine
+        .flow_tile(FlowPos { spine: 0, y }, 200.0, 1.0, 0, 0, false)
+        .unwrap();
+    let after = engine
+        .flow_tile(
+            FlowPos {
+                spine: second.spine,
+                y: 0.0,
+            },
+            100.0,
+            1.0,
+            0,
+            0,
+            false,
+        )
+        .unwrap();
+    let stride = band.width as usize * 4;
+    let tail = &band.rgba[100 * stride..];
+    assert_rows_equal(tail, &after.rgba, stride, "缝后");
+    assert!(
+        tail.as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| *pixel != [255, 255, 255, 255]),
+        "缝后一片空白"
+    );
+}
+
 #[test]
 fn flow_position_normalizes_and_advances() {
     let mut engine = Engine::open(txt(), "demo.txt").unwrap();
