@@ -15,12 +15,13 @@ use ebook_format::{Book, ChapterAnchor, FormatError, LinkTarget, TocEntry};
 use std::sync::Arc;
 
 use ebook_ir::{
-    Anchor, AnchorRange, BlockBox, EdgesF, FontId, GlyphBitmap, ImageData, ImageId, LayoutResult,
-    Location, NodeId, PointF, Resources, Rgba8, SizeF, StyledDoc, Surface,
+    codec, Anchor, AnchorRange, BlockBox, EdgesF, FontId, GlyphBitmap, ImageData, ImageId,
+    LayoutResult, Location, NodeId, PointF, Resources, Rgba8, SizeF, Store, StyledDoc, Surface,
+    IR_VERSION, NS_LAYOUT,
 };
 use ebook_layout::{
     BlockWindow, FlowCache, Layout, LayoutEnv, LayoutOptions, Mode, NoImageSizes, PageConstraint,
-    Reader, StubMeasurer,
+    Profile, Reader, StubMeasurer,
 };
 use ebook_raster::{RgbaSurface, Tone};
 use ebook_render::{ScaledSurface, WindowOptions};
@@ -47,6 +48,16 @@ struct LastLayout {
     anchors: Vec<ChapterAnchor>,
     /// 这份 IR 是哪一块窗口排出来的；`None` 是整章。
     window: Option<BlockWindow>,
+    /// 流坐标覆盖到哪里。整章是 `INFINITY`；首屏前缀是实际排到的高度。
+    /// 只有 `INFINITY` 的条目能进 `chapters`/持久化缓存。
+    covered: f32,
+}
+
+/// `focus_tile` 把结果放在哪个槽：整章进 `last`，首屏前缀进 `tile`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TileSlot {
+    Full,
+    Tile,
 }
 
 /// The line an anchor names: its own text when it has one, else the first
@@ -218,6 +229,16 @@ impl LastLayout {
             && self.limits == limits
             && self.window == window
     }
+
+    /// 整章都排完了（首屏前缀不是）。
+    fn full(&self) -> bool {
+        self.covered.is_infinite()
+    }
+
+    /// 这份结果能画到流坐标 `need` 吗。
+    fn covers(&self, need: f32) -> bool {
+        self.covered.is_infinite() || need <= self.covered + 0.01
+    }
 }
 
 /// 排版结果缓存的字节预算。滚动时当前章 + 前后各一章通常就够；按字节而不是
@@ -228,6 +249,38 @@ const CHAPTER_CACHE_MIN: usize = 2;
 /// 全文搜索索引的字节预算。搜索会扫全书；小的章保留下来，
 /// 重复搜索同一个词时不必重新解析。超出预算按 FIFO 淘汰。
 const SEARCH_CACHE_BYTES: usize = 32 * 1024 * 1024;
+/// 首屏前缀在请求高度之外多排的像素。断行/孤字修复会多看一行，留一点余量
+/// 保证画带子时最后一行一定是完整的。
+const TILE_SLACK: f32 = 96.0;
+/// 排版结果持久化的策略版本。改了排版语义/IR 的含义就加一，旧宿主的缓存
+/// 自然失效（键里也有 `IR_VERSION`）。
+const POLICY_REV: u32 = 1;
+
+/// 整章 IR 的持久化键：文档（含样式）+ 字体集合 + 页约束 + 模式 + 档案 + 版本。
+///
+/// `fingerprint_with_fonts` 已经覆盖了文档结构的全部字段与正文字节；
+/// 模式与版式档案不在 `PageConstraint` 里，所以单独混进策略版本。
+fn layout_key(
+    doc: &StyledDoc,
+    fonts: Option<u64>,
+    c: &PageConstraint,
+    mode: Mode,
+    profile: Option<Profile>,
+) -> u64 {
+    // 档案会改变断行/均排，但不进文档指纹（它是 `LayoutOptions`）。
+    let profile = match profile {
+        None => 0u32,
+        Some(Profile::Generic) => 1,
+        Some(Profile::ZhHans) => 2,
+    };
+    let policy = POLICY_REV
+        ^ ((mode as u32) << 8)
+        ^ ((IR_VERSION.major as u32) << 16)
+        ^ ((IR_VERSION.minor as u32) << 24)
+        ^ profile.wrapping_mul(0x9e37_79b1);
+    let key = ebook_cache::fingerprint_with_fonts(doc, fonts, c, policy);
+    ebook_ir::namespace(NS_LAYOUT, key.value())
+}
 
 /// 连续滚动的配置与高度缓存。
 ///
@@ -389,6 +442,14 @@ pub struct Engine {
     flow_inputs: Option<(usize, Style, u32)>,
     /// 按章缓存的纯文本索引；不参与排版，只给搜索用。
     search_cache: SearchCache,
+    /// 首屏前缀：只有 `flow_tile` 画带子时用。它不顶替 `last`，所以
+    /// `blocks()` / `hit()` / `selection()` 看到的永远不是半章。
+    tile: Option<LastLayout>,
+    /// 宿主提供的持久化缝（整章 IR + 字形位图）。`None` = 不持久化。
+    store: Option<Arc<dyn Store>>,
+    /// 持久化命中/未命中次数，宿主可观测。
+    store_hits: u64,
+    store_misses: u64,
 }
 
 impl Engine {
@@ -429,6 +490,10 @@ impl Engine {
             flow_rev: 0,
             flow_inputs: None,
             search_cache: SearchCache::new(SEARCH_CACHE_BYTES),
+            tile: None,
+            store: None,
+            store_hits: 0,
+            store_misses: 0,
         })
     }
 
@@ -455,6 +520,10 @@ impl Engine {
             flow_rev: 0,
             flow_inputs: None,
             search_cache: SearchCache::new(SEARCH_CACHE_BYTES),
+            tile: None,
+            store: None,
+            store_hits: 0,
+            store_misses: 0,
         }
     }
 
@@ -590,6 +659,13 @@ impl Engine {
             Some(index) => self.search_cache.invalidate(index as u32),
             None => self.search_cache.clear(),
         }
+        if self
+            .tile
+            .as_ref()
+            .is_some_and(|tile| spine.is_none_or(|index| tile.spine == index))
+        {
+            self.tile = None;
+        }
         match spine {
             Some(index) => {
                 if self.last.as_ref().is_some_and(|last| last.spine == index) {
@@ -724,14 +800,87 @@ impl Engine {
             }
             return Ok(());
         }
-        let layout = self.build_layout(spine, mode, viewport, style, None)?;
+        let layout = self.build_layout(spine, mode, viewport, style, None, None)?;
+        // 整章排完后首屏前缀就没有价值了，直接释放。
+        self.tile = None;
         if let Some(previous) = self.last.replace(layout) {
             self.remember(previous);
         }
         Ok(())
     }
 
+    /// 首屏专用：只排到流坐标 `need` 为止。
+    ///
+    /// 与 [`Self::focus`] 的区别是它接受**前缀**：长章的首帧不必等整章排完。
+    /// 前缀放进独立的 `tile` 槽，`last` 保持原样，所以 `blocks()` / 命中 /
+    /// 选区不会看到半章。下一次要更远的带子、或任何整章查询，都会退回
+    /// [`Self::focus`] 排完整章（一次），之后一直命中。
+    ///
+    /// 什么时候不排前缀：需要的带子已经覆盖了整章估计高度的一大块——那点
+    /// 前缀省不下什么，反而要再排一次整章。
+    fn focus_tile(
+        &mut self,
+        spine: usize,
+        viewport: Viewport,
+        style: Style,
+        need: f32,
+    ) -> Result<TileSlot, EngineError> {
+        let font_rev = self.font_rev;
+        let limits = self.limits;
+        let matches = |layout: &LastLayout| {
+            layout.matches(spine, Mode::Flow, viewport, style, font_rev, limits, None)
+        };
+        if self.last.as_ref().is_some_and(&matches) {
+            return Ok(TileSlot::Full);
+        }
+        if let Some(index) = self.chapters.iter().position(&matches) {
+            let layout = self.chapters.remove(index);
+            self.tile = None;
+            if let Some(previous) = self.last.replace(layout) {
+                self.remember(previous);
+            }
+            return Ok(TileSlot::Full);
+        }
+        let stale_tile = self.tile.as_ref().is_some_and(&matches);
+        if stale_tile && self.tile.as_ref().is_some_and(|tile| tile.covers(need)) {
+            return Ok(TileSlot::Tile);
+        }
+
+        let estimated = match self.flow.as_ref() {
+            Some(flow) => flow.heights.height(spine),
+            None => f32::INFINITY,
+        };
+        // 多排一点：断行/孤字修复可能要多看一行，画带子时最后一行不能缺。
+        let budget = need + TILE_SLACK;
+        // 前缀只排一次。已经有一个不够用的前缀时直接排整章，否则每次滚动
+        // 都从头再排一遍，累起来是 O(n²)。
+        let bounded =
+            !stale_tile && budget.is_finite() && estimated.is_finite() && budget * 4.0 < estimated;
+        let layout = self.build_layout(
+            spine,
+            Mode::Flow,
+            viewport,
+            style,
+            None,
+            bounded.then_some(budget),
+        )?;
+        if layout.full() {
+            self.tile = None;
+            if let Some(previous) = self.last.replace(layout) {
+                self.remember(previous);
+            }
+            Ok(TileSlot::Full)
+        } else {
+            self.tile = Some(layout);
+            Ok(TileSlot::Tile)
+        }
+    }
+
     fn remember(&mut self, layout: LastLayout) {
+        // 首屏前缀不能进整章缓存：它会被当成整章复用，滚动到后面就缺内容。
+        if !layout.full() {
+            return;
+        }
         self.chapters.push(layout);
         // 按字节预算淘汰最旧的整章 IR；小章节能多留几份，大章节不会把四份
         // 几十 MB 的结果同时留在内存里。
@@ -749,6 +898,7 @@ impl Engine {
         viewport: Viewport,
         style: Style,
         window: Option<BlockWindow>,
+        budget: Option<f32>,
     ) -> Result<LastLayout, EngineError> {
         let (mut doc, anchors) = self.backend.chapter(spine).map_err(|error| {
             let message = format!("{error:?}");
@@ -770,21 +920,7 @@ impl Engine {
             self.flow_inputs = Some(inputs);
             self.flow_rev = self.flow_rev.wrapping_add(1);
         }
-        // 拆借用：`env.measurer` 借的是 `self.font`，缓存借的是另一个字段。
         let flow_rev = self.flow_rev;
-        let Engine {
-            font, flow_cache, ..
-        } = self;
-        let env = match font.as_ref() {
-            Some(font) => LayoutEnv {
-                measurer: font,
-                resources: &NoImageSizes,
-            },
-            None => LayoutEnv {
-                measurer: &StubMeasurer,
-                resources: &NoImageSizes,
-            },
-        };
         let constraint =
             PageConstraint::new(viewport.width, viewport.height).with_margin(viewport.insets);
         let options = LayoutOptions {
@@ -793,8 +929,80 @@ impl Engine {
             profile: style.profile(),
             ..LayoutOptions::default()
         };
-        let ir =
-            Layout::new().layout_cached(&doc, &env, &constraint, &options, flow_cache, flow_rev);
+
+        // 持久化只服务整章：窗口是独立坐标，首屏前缀不是整章，两者都不写。
+        let store_key = if window.is_none() && budget.is_none() {
+            self.store.as_ref().map(|_| {
+                let fonts = self.font.as_ref().map(FontBook::fingerprint);
+                layout_key(&doc, fonts, &constraint, mode, style.profile())
+            })
+        } else {
+            None
+        };
+        let mut cached = None;
+        if let (Some(store), Some(key)) = (self.store.as_deref(), store_key) {
+            let mut bytes = Vec::new();
+            if store.get(key, &mut bytes) {
+                match codec::decode::<LayoutResult>(&bytes) {
+                    Ok(ir) if ir.spine == doc.meta.spine && !ir.truncated => {
+                        self.store_hits += 1;
+                        cached = Some(ir);
+                    }
+                    _ => self.store_misses += 1,
+                }
+            } else {
+                self.store_misses += 1;
+            }
+        }
+
+        let ir = match cached {
+            Some(ir) => ir,
+            None => {
+                // 拆借用：`env.measurer` 借的是 `self.font`，缓存借的是另一个字段。
+                let Engine {
+                    font, flow_cache, ..
+                } = self;
+                let env = match font.as_ref() {
+                    Some(font) => LayoutEnv {
+                        measurer: font,
+                        resources: &NoImageSizes,
+                    },
+                    None => LayoutEnv {
+                        measurer: &StubMeasurer,
+                        resources: &NoImageSizes,
+                    },
+                };
+                let ir = match budget {
+                    // 首屏前缀不问 FlowCache：缓存键不含预算，前缀不能当整章。
+                    Some(budget) => {
+                        Layout::new().layout_flow_bounded(&doc, &env, &constraint, &options, budget)
+                    }
+                    None => Layout::new().layout_cached(
+                        &doc,
+                        &env,
+                        &constraint,
+                        &options,
+                        flow_cache,
+                        flow_rev,
+                    ),
+                };
+                if let (Some(store), Some(key)) = (self.store.as_deref(), store_key) {
+                    if !ir.truncated {
+                        if let Ok(bytes) = codec::to_bytes(&ir) {
+                            store.put(key, &bytes);
+                        }
+                    }
+                }
+                ir
+            }
+        };
+        // 有界排版到预算就收手：`pages[0].size.h` 是真正覆盖到的高度。
+        // 预算比整章还大时 `truncated` 为假，这份就是整章。
+        let covered = if ir.truncated {
+            ir.pages.first().map_or(0.0, |page| page.size.h)
+        } else {
+            f32::INFINITY
+        };
         let text_color = ebook_ir::default_text_color(&doc);
 
         Ok(LastLayout {
@@ -809,6 +1017,7 @@ impl Engine {
             text_color,
             anchors,
             window,
+            covered,
         })
     }
 
@@ -829,7 +1038,7 @@ impl Engine {
         style: Style,
     ) -> Result<(), EngineError> {
         let window = BlockWindow { from, to };
-        let layout = self.build_layout(spine, Mode::Flow, viewport, style, Some(window))?;
+        let layout = self.build_layout(spine, Mode::Flow, viewport, style, Some(window), None)?;
         if let Some(previous) = self.last.replace(layout) {
             self.remember(previous);
         }
@@ -937,9 +1146,43 @@ impl Engine {
         (self.flow_cache.hits(), self.flow_cache.misses())
     }
 
+    /// 接上宿主的持久化存储（整章 IR + 字形位图）。`None` 关闭。
+    ///
+    /// 内核不做 I/O；这里只是传一个「u64 键 → 字节」的实现。键里已经包含
+    /// 书内容、字体、页宽、样式和策略版本，所以宿主不需要失效逻辑：换书、
+    /// 换字体、改设置都会自然落到新键。写入失败不影响阅读。
+    ///
+    /// 同一个 `Engine` 里已有的缓存不受影响；换存储后新排版会按新存储读写。
+    pub fn set_store(&mut self, store: Option<Arc<dyn Store>>) {
+        self.store = store;
+        self.store_hits = 0;
+        self.store_misses = 0;
+    }
+
+    /// 持久化命中/未命中次数（只统计整章 IR；字形位图由 `FontBook` 内部决定）。
+    pub fn store_stats(&self) -> (u64, u64) {
+        (self.store_hits, self.store_misses)
+    }
+
+    /// 当前 `last` 里的 flow IR 是整章吗（`false` = 还没排过整章）。
+    ///
+    /// `flow_tile` 的首屏可能只排了前缀，但前缀放在独立的 `tile` 槽里，
+    /// 不会顶替 `last`：`blocks()`、命中、选区看到的永远是整章或上一章。
+    pub fn flow_complete(&self) -> bool {
+        // 有前缀在用，就说明当前屏不是整章（`tile` 只服务正在画的这一章）。
+        if self.tile.as_ref().is_some_and(|tile| !tile.full()) {
+            return false;
+        }
+        self.last
+            .as_ref()
+            .is_some_and(|last| last.mode == Mode::Flow && last.full())
+    }
+
     /// 当前缓存的近似内存占用。用于宿主内存警告时的决策，不要求逐字节精确。
     pub fn memory_usage(&self) -> MemoryUsage {
-        let layout_bytes = self.last.as_ref().map_or(0, LastLayout::approx_bytes);
+        // 首屏前缀也算「当前排版产物」：它可能是一大章的头部，必须进预算。
+        let layout_bytes = self.last.as_ref().map_or(0, LastLayout::approx_bytes)
+            + self.tile.as_ref().map_or(0, LastLayout::approx_bytes);
         let chapters_bytes = self.chapters.iter().map(LastLayout::approx_bytes).sum();
         let flow_bytes = self.flow_cache.bytes();
         let image_bytes = self.images.bytes();
@@ -967,6 +1210,7 @@ impl Engine {
     /// 全部释放；当前页仍能继续画。宿主若还需要更多，可以重新
     /// [`layout`](Self::layout) 或直接 drop `Engine`。
     pub fn trim_memory(&mut self) {
+        self.tile = None;
         self.chapters.clear();
         self.flow_cache.clear();
         self.search_cache.clear();
@@ -1099,6 +1343,7 @@ impl Engine {
             .as_ref()
             .is_some_and(|flow| flow.matches(viewport, style, self.font_rev, count));
         if !keep {
+            self.tile = None;
             let estimates = self.estimates(viewport, style);
             let key = self.height_key(viewport, style);
             let reuse = self.flow.as_ref().is_some_and(|flow| {
@@ -1235,7 +1480,9 @@ impl Engine {
         // 向后走：y >= 本章高度时减去本章，进入下一章。
         let mut steps = 0usize;
         loop {
-            let h = self.flow_exact_height(spine)?;
+            // 只要 `y` 还没超过当前估计高度，就不必实测：首屏不该为滚动条
+            // 的精确高度付一次整章排版。越过了才量。
+            let h = self.flow_span_height(spine, y + 1.0)?;
             if h <= 0.0 {
                 if spine + 1 < count {
                     spine += 1;
@@ -1284,7 +1531,7 @@ impl Engine {
             y += dy;
             let mut steps = 0usize;
             loop {
-                let h = self.flow_exact_height(spine)?;
+                let h = self.flow_span_height(spine, y + 1.0)?;
                 if y < h || spine + 1 >= count {
                     break;
                 }
@@ -1295,7 +1542,7 @@ impl Engine {
                     break;
                 }
             }
-            let h = self.flow_exact_height(spine)?;
+            let h = self.flow_span_height(spine, y + 1.0)?;
             if y > h {
                 y = h;
             }
@@ -1366,7 +1613,9 @@ impl Engine {
         let mut dst_y = 0.0f32;
         let mut remaining = height;
         while remaining > 0.0 && spine < count {
-            let h = self.flow_exact_height(spine)?;
+            // 请求的带子落在估计高度以内时用估计值：段的 `src_y`/`height`
+            // 与章高无关，只有“是否跨到下一章”需要知道章高。
+            let h = self.flow_span_height(spine, src_y + remaining)?;
             let take = (h - src_y).max(0.0).min(remaining);
             if take > 0.0 {
                 segments.push(FlowSegment {
@@ -1405,11 +1654,26 @@ impl Engine {
             return Ok(None);
         };
         let local_y = segment.src_y + (viewport_y - segment.dst_y);
-        self.focus(segment.spine, Mode::Flow, viewport, style)?;
-        let Some(hit) = self.hit(0, x, local_y) else {
+        // 只排到命中点所在的行：首屏刚上屏就点一下，不该为整章排版付钱。
+        // 前缀够用就用前缀，不够时 `focus_tile` 会退回整章。
+        let slot = self.focus_tile(segment.spine, viewport, style, local_y + 1.0)?;
+        let layout = match slot {
+            TileSlot::Full => self.last.take(),
+            TileSlot::Tile => self.tile.take(),
+        }
+        .ok_or(EngineError::NoLayout)?;
+        let hit = Reader::new(&layout.ir).hit(0, PointF::new(x, local_y));
+        let line_y = hit
+            .as_ref()
+            .and_then(|hit| line_y_of(&layout.ir, 0, hit.line))
+            .unwrap_or(local_y);
+        match slot {
+            TileSlot::Full => self.last = Some(layout),
+            TileSlot::Tile => self.tile = Some(layout),
+        }
+        let Some(hit) = hit else {
             return Ok(None);
         };
-        let line_y = self.flow_line_y(0, hit.line).unwrap_or(local_y);
         Ok(Some(FlowHit {
             spine: segment.spine as u32,
             line: hit.line,
@@ -1526,7 +1790,42 @@ impl Engine {
             spine: pos.spine,
             y: (pos.y * scale).round() / scale,
         };
-        let segments = self.flow_window(pos, height)?;
+        let mut segments = self.flow_window(pos, height)?;
+        // 段高用的是估计高度时，可能高估本章：带子里本该接着画下一章。
+        // 画之前先确认每一段都被真的排到了；不够就实测这一章再重算段。
+        // 估计偏低的情况在 `flow_span_height` 里已经处理（会实测）。
+        let mut retried = 0;
+        loop {
+            let mut short = None;
+            for segment in &segments {
+                let slot = self.focus_tile(
+                    segment.spine,
+                    viewport,
+                    style,
+                    segment.src_y + segment.height,
+                )?;
+                let covered = match slot {
+                    TileSlot::Full => self.last.as_ref().map_or(0.0, |last| last.covered),
+                    TileSlot::Tile => self.tile.as_ref().map_or(0.0, |tile| tile.covered),
+                };
+                // 覆盖不到段底有两种原因：估计高度高估了这一章，或者
+                // 超长段落被字符上限截短了。两种情况都只能实测整章；
+                // 短章节本来也要排，长的只会在真的不够时付一次。
+                if covered + 0.01 < segment.src_y + segment.height {
+                    short = Some(segment.spine);
+                    break;
+                }
+            }
+            let Some(spine) = short else {
+                break;
+            };
+            self.flow_measure(spine)?;
+            segments = self.flow_window(pos, height)?;
+            retried += 1;
+            if retried > 4 {
+                break;
+            }
+        }
         let width = (viewport.width * scale).round().max(1.0) as u32;
         let rows = (height * scale).round().max(1.0) as u32;
         if (width as u64) * (rows as u64) > self.limits.max_page_pixels {
@@ -1554,8 +1853,18 @@ impl Engine {
             if opts.cancel.is_some_and(|cancel| cancel.is_cancelled()) {
                 return Ok(None);
             }
-            self.focus(segment.spine, Mode::Flow, viewport, style)?;
-            let layout = self.last.take().ok_or(EngineError::NoLayout)?;
+            // 首屏可能只排到这一带子的底边；前缀放在 `tile` 槽里。
+            let slot = self.focus_tile(
+                segment.spine,
+                viewport,
+                style,
+                segment.src_y + segment.height,
+            )?;
+            let layout = match slot {
+                TileSlot::Full => self.last.take(),
+                TileSlot::Tile => self.tile.take(),
+            }
+            .ok_or(EngineError::NoLayout)?;
             if ink != 0 {
                 surface.set_ink_replacing(Some(unpack_rgba(ink)), layout.text_color);
             }
@@ -1569,6 +1878,7 @@ impl Engine {
                     cache: &mut self.images,
                     budget: self.limits.image_cache_bytes,
                     decoded: 0,
+                    store: self.store.as_deref(),
                 };
                 let mut scaled = ScaledSurface::new(&mut surface, scale);
                 ebook_render::paint_flow_part(
@@ -1583,7 +1893,10 @@ impl Engine {
                 )
                 .map_err(|_| EngineError::Render(format!("flow spine {}", segment.spine)))?;
             }
-            self.last = Some(layout);
+            match slot {
+                TileSlot::Full => self.last = Some(layout),
+                TileSlot::Tile => self.tile = Some(layout),
+            }
         }
         surface.finish();
         Ok(Some(Bitmap {
@@ -1654,6 +1967,7 @@ impl Engine {
         let style = flow.style;
         let estimates = self.estimates(viewport, style);
         let key = self.height_key(viewport, style);
+        self.tile = None;
         if let Some(flow) = self.flow.as_mut() {
             flow.font_rev = self.font_rev;
             flow.heights = HeightIndex::with_estimates(estimates, key);
@@ -1694,6 +2008,25 @@ impl Engine {
         Ok(())
     }
 
+    /// 当前高度，够 `need` 就不实测。
+    ///
+    /// 估计值只在“带子会不会越出本章”这件事上参与判断；越出了就必须
+    /// 实测，因为下一章的起点只能由真实章高决定。首屏/带内滚动因此不必
+    /// 为整章排版付钱。
+    fn flow_span_height(&mut self, index: usize, need: f32) -> Result<f32, EngineError> {
+        self.flow_check()?;
+        let (height, measured) = {
+            let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
+            (flow.heights.height(index), flow.heights.is_measured(index))
+        };
+        if measured || (need.is_finite() && need <= height) {
+            return Ok(height);
+        }
+        self.flow_measure(index)?;
+        let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
+        Ok(flow.heights.height(index))
+    }
+
     fn flow_exact_height(&mut self, index: usize) -> Result<f32, EngineError> {
         self.flow_measure(index)?;
         let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
@@ -1720,14 +2053,7 @@ impl Engine {
 
     /// 行盒在**页内流坐标**里的顶边（不含章起点）。
     fn flow_line_y(&self, page: u32, line: u32) -> Option<f32> {
-        let last = self.last.as_ref()?;
-        let page_ref = last.ir.page(page)?;
-        let start = page_ref.lines.start;
-        let end = start.checked_add(page_ref.lines.len)?;
-        if line < start || line >= end {
-            return None;
-        }
-        last.ir.line(line).map(|line| line.rect.y)
+        line_y_of(&self.last.as_ref()?.ir, page, line)
     }
 
     /// 光栅化一页。`scale` 是设备像素比（1..4），`ink`/`paper` 是
@@ -1752,6 +2078,7 @@ impl Engine {
             ink,
             paper,
             bold,
+            self.store.as_deref(),
         );
         self.last = Some(layout);
         result
@@ -1934,6 +2261,7 @@ impl Engine {
         self.font_error = None;
         self.font_rev = self.font_rev.wrapping_add(1);
         self.last = None;
+        self.tile = None;
         self.chapters.clear();
         self.flow_cache.clear();
         self.flow_inputs = None;
@@ -2070,6 +2398,7 @@ fn render_bitmap(
     ink: u32,
     paper: u32,
     bold: bool,
+    store: Option<&dyn Store>,
 ) -> Result<Bitmap, EngineError> {
     let info = layout
         .ir
@@ -2112,6 +2441,7 @@ fn render_bitmap(
             cache: images,
             budget: limits.image_cache_bytes,
             decoded: 0,
+            store,
         };
         let mut scaled = ScaledSurface::new(&mut surface, scale);
         if ebook_render::paint(&layout.ir, page, &mut scaled, &mut res).is_err() {
@@ -2124,6 +2454,17 @@ fn render_bitmap(
         height,
         rgba: surface.into_rgba(),
     })
+}
+
+/// 页内行号 → 流坐标（行盒顶边）。首屏前缀和整章共用这一份换算。
+fn line_y_of(ir: &LayoutResult, page: u32, line: u32) -> Option<f32> {
+    let page_ref = ir.page(page)?;
+    let start = page_ref.lines.start;
+    let end = start.checked_add(page_ref.lines.len)?;
+    if line < start || line >= end {
+        return None;
+    }
+    ir.line(line).map(|line| line.rect.y)
 }
 
 /// 预热一块带子里的图片：和 `render_bitmap` 用同一份资源视图（同一个缓存键、
@@ -2153,6 +2494,7 @@ fn prefetch_bitmap(
         cache: images,
         budget: limits.image_cache_bytes,
         decoded: 0,
+        store: None,
     };
     let _touched = ebook_render::prefetch_window(&layout.ir, page, top, height, scale, &mut res)
         .map_err(|_| EngineError::Render(format!("page {page}")))?;
@@ -2173,6 +2515,8 @@ struct PageResources<'a> {
     /// How many pictures this view has decoded (a band that is drawn and a band
     /// that is only warmed share the code; the warm pass reports this).
     decoded: usize,
+    /// 宿主持久化缝：字形位图命中/回填。`None` = 只用内存缓存。
+    store: Option<&'a dyn Store>,
 }
 
 impl PageResources<'_> {
@@ -2209,7 +2553,7 @@ impl Resources for PageResources<'_> {
         } else {
             font
         };
-        book.rasterize_at(face, gid, px, dx, dy)
+        book.rasterize_at_stored(face, gid, px, dx, dy, self.store)
     }
 
     fn image(&mut self, id: ImageId, target: SizeF) -> Option<Arc<ImageData>> {

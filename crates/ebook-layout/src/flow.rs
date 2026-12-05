@@ -87,6 +87,14 @@ pub(crate) struct Flow {
     /// 是否因为 `max_lines` 在断行阶段就停了。组装侧据此只记一条诊断，
     /// 不重复报同一个超限。
     pub(crate) truncated: bool,
+    /// 是否因为调用方给的**首屏高度预算**提前停了。`partial` 与 `truncated`
+    /// 一起参与「停止产行」的判定，但不产生超限诊断：这是主动要的前缀，
+    /// 不是内容放不下。前缀与整章排版逐字节一致（包括最后一行不做均排），
+    /// 所以宿主可以先用它画首屏，之后再排整章。
+    pub(crate) partial: bool,
+    /// 是否在整形前就把超长段落截到了字符上限。`partial` 由高度判定，
+    /// 这个由输入长度判定：两者都意味着“这不是整章”。
+    pub(crate) text_capped: bool,
     /// 块级排版单元；父块在子块之后入表，最后由 `flow` 按 y 排序。
     pub(crate) blocks: Vec<BlockBox>,
 }
@@ -313,6 +321,18 @@ struct FlowCtx<'a> {
     /// 块窗口；`None` 是整章。
     window: Option<crate::BlockWindow>,
     order: Option<NodeOrder>,
+    /// 首屏高度预算（流坐标上限）。产出越过它就收手，见 [`Flow::partial`]。
+    budget: Option<f32>,
+    /// 单次 `break_lines` 最多整形的字符数。整段整形/断行本身是 O(段落长)，
+    /// 一个几十万字符的单段落光这一项就要几十毫秒；有预算时先只看前缀。
+    text_cap: Option<usize>,
+}
+
+impl FlowCtx<'_> {
+    /// 是否该停止继续产行：行数预算用尽，或者首屏预算已经够一屏。
+    fn stopped(&self) -> bool {
+        self.flow.truncated || self.flow.partial
+    }
 }
 
 pub(crate) fn flow(
@@ -322,6 +342,8 @@ pub(crate) fn flow(
     max_lines: u32,
     typo: &'static crate::typography::Typography,
     window: Option<crate::BlockWindow>,
+    budget: Option<f32>,
+    text_cap: Option<usize>,
 ) -> Flow {
     let content = c.content_size();
     let mut ctx = FlowCtx {
@@ -336,6 +358,13 @@ pub(crate) fn flow(
         has_links: doc.nodes.iter().any(|node| node.link.is_some()),
         window,
         order: window.and_then(|w| NodeOrder::new(doc, w.from, w.to)),
+        // 窗口排版已经是独立坐标，预算没有意义；只在整章流上生效。
+        budget: if window.is_some() {
+            None
+        } else {
+            budget.filter(|value| value.is_finite() && *value > 0.0)
+        },
+        text_cap: if window.is_some() { None } else { text_cap },
     };
     let mut y = 0.0;
     let root_w = ctx.content_w;
@@ -566,9 +595,9 @@ impl<'a> FlowCtx<'a> {
                 top: *y,
             };
         }
-        // 行数预算用尽：不再往下排，也不改动 `y`；返回空块让上层收尾。
+        // 行数/首屏预算用尽：不再往下排，也不改动 `y`；返回空块让上层收尾。
         // 先减回 depth，保持 `block` 的增减配对。
-        if self.flow.truncated {
+        if self.stopped() {
             self.depth -= 1;
             return BlockFlow {
                 margin: CollapsedMargin::ZERO,
@@ -669,7 +698,7 @@ impl<'a> FlowCtx<'a> {
                 let mut buf: Vec<NodeId> = Vec::new();
                 let mut list_seen = 0u16;
                 for index in 0..child_len {
-                    if self.flow.truncated {
+                    if self.stopped() {
                         break;
                     }
                     let kid = self.doc.children[(first_child + index) as usize];
@@ -715,7 +744,7 @@ impl<'a> FlowCtx<'a> {
                         content_empty = false;
                     }
                 }
-                if !buf.is_empty() && !self.flow.truncated {
+                if !buf.is_empty() && !self.stopped() {
                     let pending = last_mb;
                     cy += pending.value();
                     last_mb = CollapsedMargin::ZERO;
@@ -1066,13 +1095,19 @@ impl<'a> FlowCtx<'a> {
         out.len() - before
     }
 
-    fn flatten(&self, pieces: &[Piece], out: &mut Vec<Ch>) {
+    fn flatten(&mut self, pieces: &[Piece], out: &mut Vec<Ch>) {
         // 折叠状态跨 piece 保留：CSS 的空白折叠不受内联元素边界影响，
         // 前一个 piece 行尾的空格会让后一个 piece 行首的空格继续被折叠。
         let mut prev_space = true;
         // 制表位按当前行已有多少列计算；硬换行与 <br> 复位，图片也算一列。
         let mut col = 0usize;
         for (pi, piece) in pieces.iter().enumerate() {
+            // 首屏预算：展开本身也是 O(文本长度)。一个几十万字符的单段落
+            // 在整形之前先在这里收手，够一屏就够了。
+            if self.text_cap.is_some_and(|cap| out.len() >= cap) {
+                self.flow.text_capped = true;
+                return;
+            }
             match piece.kind {
                 PieceKind::Break => {
                     out.push(Ch {
@@ -1121,6 +1156,10 @@ impl<'a> FlowCtx<'a> {
                     let transform = piece.style.text.transform;
                     let mut it = text.char_indices().peekable();
                     while let Some((off, mut raw)) = it.next() {
+                        if self.text_cap.is_some_and(|cap| out.len() >= cap) {
+                            self.flow.text_capped = true;
+                            return;
+                        }
                         // CRLF / 单独的 CR 都算一个硬换行；Normal / Nowrap 下
                         // 仍然折成一个空格，与改动前一致。
                         if raw == '\r' {
@@ -1485,6 +1524,15 @@ impl<'a> FlowCtx<'a> {
         if chars.is_empty() {
             return;
         }
+        // 首屏预算下先只处理前缀：整形与断行都是 O(段落长度)，一个几十万
+        // 字符的单段落本身就要几十毫秒。上限按“每字符至少 2px”估，足够
+        // 盖住任何一屏；真不够时调用方会发现覆盖高度不足并改用整章。
+        if let Some(cap) = self.text_cap {
+            if chars.len() > cap {
+                chars.truncate(cap);
+                self.flow.text_capped = true;
+            }
+        }
         self.resolve_bidi(&mut chars, container.dir);
         let mut shaped = Shaped::default();
         self.shape_chars(pieces, &mut chars, &mut shaped);
@@ -1621,9 +1669,9 @@ impl<'a> FlowCtx<'a> {
         }
 
         while i < chars.len() {
-            // `emit_line` 用尽行数预算后会置位；在这里收手，
+            // `emit_line` 用尽行数/首屏预算后会置位；在这里收手，
             // 后面的 `count` / `avoid_after` / 两端对齐仍对已产出的行收尾。
-            if self.flow.truncated {
+            if self.stopped() {
                 break;
             }
             if chars[i].c == '\n' {
@@ -1877,7 +1925,7 @@ impl<'a> FlowCtx<'a> {
                 line.len = count;
             }
         }
-        if !self.flow.truncated {
+        if !self.stopped() {
             if let Some(Item::Line(line)) = self.flow.items[item_start..]
                 .iter_mut()
                 .rev()
@@ -1893,7 +1941,7 @@ impl<'a> FlowCtx<'a> {
             // 被 `max_lines` 截断时，最后一条只是“本块内最后一条”，
             // 原文后面还有内容；它仍然要按两端对齐撑开，否则同一前缀
             // 在截断/不截断两次排版里字节不一致。
-            let last = if self.flow.truncated {
+            let last = if self.stopped() {
                 None
             } else {
                 lines.last().copied()
@@ -1906,7 +1954,7 @@ impl<'a> FlowCtx<'a> {
         } else if let Some(index) = pulled {
             // 孤字拉回来之后，上一行必须均排（CLREQ §7.1.2）：少一个字却左对齐，
             // 行尾会多出一个很显眼的缺口。这个局部均排不受整篇对齐方式影响。
-            if !self.flow.truncated {
+            if !self.stopped() {
                 self.justify_line(index, x0, w, em);
             }
         }
@@ -2193,7 +2241,7 @@ impl<'a> FlowCtx<'a> {
         let (tail_start, tail_end) = tail;
         if !self.typo.page.orphan_char
             || nowrap
-            || self.flow.truncated
+            || self.stopped()
             || tail_start < prev_start + 2
             || !is_single_char_orphan(&chars[tail_start..tail_end], &self.typo.punct)
         {
@@ -3125,5 +3173,10 @@ impl<'a> FlowCtx<'a> {
             avoid_after: false,
         }));
         *y = top + line_h;
+        // 首屏预算：这一行已经把 `budget` 盖住了，后面的内容等宿主真的要
+        // 滚动时再排。和行数预算共用“停止产行”的路径，但不算超限。
+        if self.budget.is_some_and(|budget| *y >= budget) {
+            self.flow.partial = true;
+        }
     }
 }

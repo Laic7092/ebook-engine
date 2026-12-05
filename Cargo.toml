@@ -30,6 +30,7 @@ ebook-reader = { path = "crates/ebook-reader" }
 ebook-search = { path = "crates/ebook-search" }
 ebook-font = { path = "crates/ebook-font", default-features = false }
 ebook-raster = { path = "crates/ebook-raster" }
+ebook-cache = { path = "crates/ebook-cache" }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 harfrust = { version = "0.16", default-features = false, features = ["std"] }

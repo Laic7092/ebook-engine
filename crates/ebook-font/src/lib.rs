@@ -4,7 +4,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use ab_glyph_rasterizer::{point, Point, Rasterizer};
-use ebook_ir::{FontDesc, FontId, FontSpec, FontStyle, GlyphBitmap, ImageData, ImageId, Resources};
+use ebook_ir::{
+    FontDesc, FontId, FontSpec, FontStyle, GlyphBitmap, ImageData, ImageId, Resources, Store,
+};
 #[cfg(feature = "hyphen-en")]
 use ebook_layout::English;
 use ebook_layout::{shape_per_char, Hyphenator, ShapeGlyph, TextMeasurer};
@@ -136,7 +138,15 @@ struct Metrics {
     ascender: f32,
     descender: f32,
     advances: Vec<u16>,
-    cmap: Vec<(u32, u16)>,
+    /// Unicode cmap 子表，按记录顺序、按偏移去重。
+    ///
+    /// 不预先展开成 `(code, gid)` 表：那要把每个子表的所有码位走一遍再排序，
+    /// 700 KB 的字体光这一步就占 280 µs，而排版真正查的码位只有正文里出现的
+    /// 那些。read-fonts 的 `map_codepoint` 本身就是二分，命中路径不比排序后的
+    /// `Vec` 慢。多份子表的语义与原来一致：任一子表映射到非 0 字形即可。
+    cmaps: Vec<CmapSubtable<'static>>,
+    /// 字体内容摘要（`desc` + 长度 + 首尾 64 字节），跨会话缓存的键成分。
+    digest: u64,
 }
 
 impl core::fmt::Debug for Metrics {
@@ -148,7 +158,8 @@ impl core::fmt::Debug for Metrics {
             .field("ascender", &self.ascender)
             .field("descender", &self.descender)
             .field("advances", &self.advances.len())
-            .field("cmap", &self.cmap.len())
+            .field("cmaps", &self.cmaps.len())
+            .field("digest", &self.digest)
             .finish()
     }
 }
@@ -187,7 +198,9 @@ impl Metrics {
                     .unwrap_or(0)
             })
             .collect();
-        let cmap = build_cmap(&font);
+        // `face` 的 `'static` 只延长了借用，子表仍然指向 `bytes`。
+        let cmaps = unicode_cmaps(&face);
+        let digest = face_digest(&desc, &bytes);
         Ok(Self {
             desc,
             bytes,
@@ -197,18 +210,23 @@ impl Metrics {
             ascender,
             descender,
             advances,
-            cmap,
+            cmaps,
+            digest,
         })
     }
 
     fn glyph(&self, ch: char) -> u16 {
-        match self
-            .cmap
-            .binary_search_by_key(&(ch as u32), |entry| entry.0)
-        {
-            Ok(index) => self.cmap[index].1,
-            Err(_) => 0,
+        let code = ch as u32;
+        for subtable in &self.cmaps {
+            let Some(gid) = subtable.map_codepoint(code) else {
+                continue;
+            };
+            let gid = gid.to_u32();
+            if gid != 0 && gid <= u16::MAX as u32 {
+                return gid as u16;
+            }
         }
+        0
     }
 
     fn advance(&self, ch: char) -> f32 {
@@ -592,6 +610,23 @@ impl FontBook {
         dx: f32,
         dy: f32,
     ) -> Option<Arc<GlyphBitmap>> {
+        self.rasterize_at_stored(id, gid, px, dx, dy, None)
+    }
+
+    /// 同 [`Self::rasterize_at`]，但允许宿主持久化命中/回填。
+    ///
+    /// 键是稳定的：字体内容摘要 + 合成标志 + 字形号 + 量化后的字号/相位。
+    /// 所以换进程、换会话、换书都能命中；字体文件或光栅器版本一变，键就变。
+    /// 内核不做 I/O，`store` 由宿主实现（磁盘、IndexedDB……）。
+    pub fn rasterize_at_stored(
+        &self,
+        id: FontId,
+        gid: u16,
+        px: f32,
+        dx: f32,
+        dy: f32,
+        store: Option<&dyn Store>,
+    ) -> Option<Arc<GlyphBitmap>> {
         if !px.is_finite() || px <= 0.0 || !dx.is_finite() || !dy.is_finite() {
             return None;
         }
@@ -608,11 +643,31 @@ impl FontBook {
         if let Some(cached) = self.rasters.borrow().get(&key) {
             return cached.clone();
         }
+        let disk_key = store.and_then(|_| self.disk_key(id, gid, px, dx));
+        if let (Some(store), Some(disk_key)) = (store, disk_key) {
+            let mut bytes = Vec::new();
+            if store.get(disk_key, &mut bytes) {
+                if let Some(bitmap) = glyph_from_bytes(&bytes) {
+                    let bitmap = Arc::new(bitmap);
+                    self.put_raster(key, Some(bitmap.clone()));
+                    return Some(bitmap);
+                }
+            }
+        }
         let result = self
             .rasterize_uncached(FontId(index as u16), id, gid, px, dx, dy)
             .map(Arc::new);
+        if let (Some(store), Some(disk_key), Some(bitmap)) = (store, disk_key, result.as_deref()) {
+            store.put(disk_key, &glyph_to_bytes(bitmap));
+        }
         // `None` 也缓存：缺字、越界等失败结果同样会在翻页/缩放时重复询问。
-        let entry_bytes = result.as_deref().map(glyph_bytes).unwrap_or(0);
+        self.put_raster(key, result.clone());
+        result
+    }
+
+    /// 写内存缓存，顺手维护字节数。淘汰是整体清空（见 `RASTER_CACHE_MAX`）。
+    fn put_raster(&self, key: RasterKey, value: Option<Arc<GlyphBitmap>>) {
+        let entry_bytes = value.as_deref().map(glyph_bytes).unwrap_or(0);
         let mut cache = self.rasters.borrow_mut();
         if cache.len() >= RASTER_CACHE_MAX
             || self.raster_bytes.get().saturating_add(entry_bytes) > RASTER_CACHE_BYTES
@@ -620,10 +675,46 @@ impl FontBook {
             cache.clear();
             self.raster_bytes.set(0);
         }
-        cache.insert(key, result.clone());
+        cache.insert(key, value);
         self.raster_bytes
             .set(self.raster_bytes.get().saturating_add(entry_bytes));
-        result
+    }
+
+    /// 持久化键。只有 base face 的内存摘要是稳定的：逻辑 id 里带着的
+    /// 合成粗体/斜体标志也参与，因为那会改变位图本身（加粗多一圈、斜体切变）。
+    fn disk_key(&self, id: FontId, gid: u16, px: f32, dx: f32) -> Option<u64> {
+        let digest = self.faces.get(self.real_index(id)?)?.digest;
+        let mut h = Fnv::new();
+        h.u64(RASTER_FORMAT_VERSION);
+        h.u64(digest);
+        h.u16(id.0);
+        h.u16(gid);
+        h.u32(px.to_bits());
+        h.u32(dx.to_bits());
+        // `dy` 在 `rasterize_at_stored` 里已经归零，不进键。
+        Some(ebook_ir::namespace(ebook_ir::NS_GLYPH, h.finish()))
+    }
+
+    /// 整个 `FontBook` 的身份：所有 face 摘要 + 描述的顺序敏感哈希。
+    /// 排版缓存/持久化用它判断「字体集合有没有变」。
+    pub fn fingerprint(&self) -> u64 {
+        let mut h = Fnv::new();
+        h.str("ebook-fontbook-v1");
+        h.u32(self.faces.len() as u32);
+        for metrics in &self.faces {
+            h.u64(metrics.digest);
+            h.str(&metrics.desc.family);
+            h.u16(metrics.desc.weight);
+            h.u8(metrics.desc.style as u8);
+        }
+        h.finish()
+    }
+
+    /// 字体内容摘要：只在 `parse` 时算一次（首尾各 64 字节 + 长度 + 描述），
+    /// 不整份哈希几十 MB 的 CJK 字体。跨会话缓存只需要「不同字体不同键」，
+    /// 同长度、同首尾的旧字体在现实中不会同时出现在一台设备上。
+    pub fn face_digest(&self, id: FontId) -> Option<u64> {
+        self.faces.get(self.real_index(id)?).map(|m| m.digest)
     }
 
     fn rasterize_uncached(
@@ -788,29 +879,30 @@ fn is_unicode_subtable(record: &EncodingRecord, subtable: &CmapSubtable<'_>) -> 
     }
 }
 
-/// 按原实现的语义枚举所有 Unicode cmap 子表，只保留非 0 映射；
-/// 同一码点出现多次时保留排序后的第一条，随后查询走二分。
-fn build_cmap(font: &FontRef<'_>) -> Vec<(u32, u16)> {
-    let mut cmap = Vec::new();
-    if let Ok(table) = font.cmap() {
-        for record in table.encoding_records() {
-            let Ok(subtable) = record.subtable(table.offset_data()) else {
-                continue;
-            };
-            if !is_unicode_subtable(record, &subtable) {
-                continue;
-            }
-            for (code, gid) in subtable.iter() {
-                let gid = gid.to_u32();
-                if gid != 0 && gid <= u16::MAX as u32 {
-                    cmap.push((code, gid as u16));
-                }
-            }
+/// 收集 Unicode cmap 子表，按字节偏移去重（同一子表常被 Unicode 与 Windows
+/// 两套记录同时引用）。保留记录顺序；与原来“任一子表映射到非 0 字形即可”
+/// 的合并语义一致，只是不再把全部码位展开成排序表。
+fn unicode_cmaps<'a>(font: &FontRef<'a>) -> Vec<CmapSubtable<'a>> {
+    let mut cmaps: Vec<CmapSubtable<'a>> = Vec::new();
+    let mut offsets: Vec<u32> = Vec::new();
+    let Ok(table) = font.cmap() else {
+        return cmaps;
+    };
+    for record in table.encoding_records() {
+        let offset = record.subtable_offset().to_u32();
+        if offsets.contains(&offset) {
+            continue;
         }
+        let Ok(subtable) = record.subtable(table.offset_data()) else {
+            continue;
+        };
+        if !is_unicode_subtable(record, &subtable) {
+            continue;
+        }
+        offsets.push(offset);
+        cmaps.push(subtable);
     }
-    cmap.sort_unstable_by_key(|entry| entry.0);
-    cmap.dedup_by_key(|entry| entry.0);
-    cmap
+    cmaps
 }
 
 /// 把 `&mut dyn PathSink` 包成 Sized，避免 glyf/CFF 两条路径按 pen 类型
@@ -1130,6 +1222,104 @@ fn guess_language(text: &str) -> Option<&'static str> {
         Some("en")
     } else {
         None
+    }
+}
+
+const RASTER_FORMAT_VERSION: u64 = 1;
+
+/// 字形位图的持久化编码：`w u16 | h u16 | left i16 | top i16 | alpha[w*h]`。
+/// 小端、无对齐要求，逐字节可复现。
+fn glyph_to_bytes(bitmap: &GlyphBitmap) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + bitmap.alpha.len());
+    out.extend_from_slice(&bitmap.w.to_le_bytes());
+    out.extend_from_slice(&bitmap.h.to_le_bytes());
+    out.extend_from_slice(&bitmap.left.to_le_bytes());
+    out.extend_from_slice(&bitmap.top.to_le_bytes());
+    out.extend_from_slice(&bitmap.alpha);
+    out
+}
+
+/// 解码并校验：长度必须严格等于 `w*h + 8`，否则当作未命中。
+fn glyph_from_bytes(bytes: &[u8]) -> Option<GlyphBitmap> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let w = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let h = u16::from_le_bytes([bytes[2], bytes[3]]);
+    let left = i16::from_le_bytes([bytes[4], bytes[5]]);
+    let top = i16::from_le_bytes([bytes[6], bytes[7]]);
+    let len = w as usize * h as usize;
+    if bytes.len() != 8 + len {
+        return None;
+    }
+    Some(GlyphBitmap {
+        w,
+        h,
+        left,
+        top,
+        alpha: bytes[8..].to_vec(),
+    })
+}
+
+/// 字体内容摘要。见 `FontBook::disk_key` 的说明。
+fn face_digest(desc: &FontDesc, bytes: &[u8]) -> u64 {
+    let mut h = Fnv::new();
+    h.str("ebook-face-v1");
+    h.str(&desc.family);
+    h.u16(desc.weight);
+    h.u8(desc.style as u8);
+    h.u32(bytes.len() as u32);
+    let head = bytes.len().min(64);
+    h.bytes(&bytes[..head]);
+    let tail = bytes.len().saturating_sub(64).max(head);
+    h.bytes(&bytes[tail..]);
+    h.finish()
+}
+
+/// 极简 FNV-1a：只用于缓存键，不用于安全用途。
+struct Fnv(u64);
+
+impl Fnv {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn u8(&mut self, value: u8) {
+        self.0 ^= value as u64;
+        self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    fn u16(&mut self, value: u16) {
+        for byte in value.to_le_bytes() {
+            self.u8(byte);
+        }
+    }
+
+    fn u32(&mut self, value: u32) {
+        for byte in value.to_le_bytes() {
+            self.u8(byte);
+        }
+    }
+
+    fn u64(&mut self, value: u64) {
+        for byte in value.to_le_bytes() {
+            self.u8(byte);
+        }
+    }
+
+    fn bytes(&mut self, value: &[u8]) {
+        for &byte in value {
+            self.u8(byte);
+        }
+    }
+
+    fn str(&mut self, value: &str) {
+        self.bytes(value.as_bytes());
+        self.u8(0xff);
+    }
+
+    fn finish(self) -> u64 {
+        self.0
     }
 }
 

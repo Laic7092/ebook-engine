@@ -154,13 +154,42 @@ push(out,
 - **`asset()` 在惰性 reader 上返回 `None`**：`open_lazy` 不建资产缓存，调用
   `asset()` 会静默降级。内核走 `asset_owned`，bench 里原来的尺寸探测也已改
   成它；宿主别在 lazy reader 上指望 `asset()`。
-- **字体解析占首屏 ~17–20%**：每次打开都重新解析。字体缓存上限是
-  4 MiB（shape）+ 8 MiB（raster），滚动 40 帧后实测 `font_bytes` ~4 MB；
-  对“低占用”目标，这个天花板偏高。
-- **layout 内部**：`flow` 约 2/3、`shape` 约 1/3，`units` / `paginate` /
-  `assemble` 合计 <1%。注意 `shape` 阶段包含“整形 + 簇/字符组装”：冷热
-  layout 的差（~84 µs）才是真正 harfbuzz 那部分，其余是逐字符的簇处理。
-- **冷启动首屏**：`paint-cold/glyph` 占 95%，`image` 在封面页只占 3%；
+- ~~**字体解析占首屏 ~17–20%**~~：`build_cmap` 原来把每个 Unicode cmap 子表
+  展开成 `(code, gid)`，排序去重后再二分；700 KB 字体光这一步就 **281 µs**
+  （其中排序 ~200 µs）。现在只保留按偏移去重的子表，查询时走 read-fonts 的
+  `map_codepoint`（它本来也是二分）。`meso/en/font` **282 µs → 20 µs**
+  （归一化 201.7K → 14.2K，-93%）；单次查表 7.3 → 4.4 ns，并不更慢。
+  字体解析不再占首屏的两位数百分比。
+- ~~**每个字形重建 256 项 alpha LUT**~~：不透明墨色的覆盖率就是 alpha
+  （`div255(255·c) == c`），快路径直接用它，不再为每张位图建表。
+  `meso/en/paint` 归一化 147K → 120K（**-18%**），`paint-cold` 439K → 405K
+  （-8%），输出逐字节不变。
+- **`paint-cold/glyph` 现在占冷首屏 96%**：扣掉混合后，大头是真正的光栅化
+  （`micro/raster/miss` 7.5–8 ns/px）和轮廓走两遍——先用 `Bounds` 求包围盒、
+  再走一遍写覆盖率。19px 下 bounds 一次约 251 ns/字形（≈13%），第二遍
+  + 光栅器 ≈1.6 µs。想再快只能从光栅器或“直接用 glyf 头里的 bbox”下手
+  （后者会改变位图尺寸，需先补 parity）。
+- **layout 内部**：`flow` 约 68%、`shape` 约 30%，`units` / `paginate` /
+  `assemble` 合计 <2%。`flow` 里每字符至少两次 cmap 查询
+  （`select_char` 一次、`covers` 一次），是下一步可以合并的地方；
+  `shape` 阶段包含“整形 + 簇/字符组装”，冷热差才是 harfbuzz 本身。
+- ~~**长章首帧是 O(章长)**~~：`flow_tile` 原来要先 `flow_exact_height` →
+  `focus` 把整章排完才能取窗口。现在改为**首屏前缀**：`Layout::layout_flow_bounded`
+  从 0 排到“盖住这一带”就收手（`Flow.partial`），前缀放在独立的 `tile`
+  槽里，不顶替 `last`；`flow_window` 只在带子真的越过章尾时才实测章高。
+  超长单段落还有第二层：整形/断行本身是 O(段落长)，有预算时先按字符上限
+  展平 + 整形，不够一屏再成倍放宽。
+  `macro/book/first-tile`（每章 235,200 字符、且是**一个**段落）：
+  **45.7 ms → 1.4–1.5 ms（约 32×）**，归一化 33.7M → 1.1M。
+  现实中按段落分章的书更快（实测 1.2 ms）。`flow_prefetch` 负责把整章补上
+  （宿主应在首帧上屏后调用）；`flow_complete()` 告诉宿主当前 `blocks()` 是不是整章。
+- **跨会话持久化**（`ebook_ir::Store`）：整章 IR 与字形位图都可以交给宿主
+  存（磁盘、IndexedDB）。键是输入哈希（文档+字体+页宽+样式+模式+策略版本），
+  内核不做 I/O、没有失效逻辑。`macro/book/reopen`（同一 store 第二次打开
+  同一本书、整章 235,200 字符）**2.0 ms**，对比现场排版 ~46 ms。
+  字形位图的键是字体内容摘要 + 合成标志 + 字形号 + 量化后的字号/相位，
+  换字体/换光栅器版本自然失效。
+- **冷启动首屏**：`paint-cold/glyph` 占 96%，`image` 在封面页只占 0.1%；
   图片多的页面单独看 `meso/images/*`。
 - `release`（`opt-level="z"`）与 `perf` 的差：端到端 **1.8×**，IR decode
   **4.5×**，layout **1.4×**。体积档的代价是真实的，性能问题不能拿 release

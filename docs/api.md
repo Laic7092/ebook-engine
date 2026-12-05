@@ -266,6 +266,10 @@ impl Layout {
     pub fn layout_with(&mut self, doc, env, c, opts: &LayoutOptions) -> LayoutResult;
     pub fn layout_parallel(&mut self, doc, env, c, workers: usize,
                            opts: &LayoutOptions) -> LayoutResult;
+    pub fn layout_cached(&mut self, doc, env, c, opts, cache: &mut FlowCache,
+                         rev: u64) -> LayoutResult;
+    pub fn layout_flow_bounded(&mut self, doc, env, c, opts,
+                               budget: f32) -> LayoutResult;
 }
 ```
 
@@ -273,6 +277,13 @@ impl Layout {
 时钟与随机数。同一个 `(doc, env, c)` 必须逐字节产出同一个 `LayoutResult`。
 `layout_with` 只多一层预算；`layout_parallel` 的输出必须是串行结果的逐字节副本
 （详见 [design.md §12](design.md#12-并发只在一次调用内)）。
+
+`layout_flow_bounded` 只用于 `Mode::Flow`：从 0 排到流坐标盖住 `budget` 就
+收手，结果是整章排版的**逐字节前缀**（`truncated == true`，
+`pages[0].size.h` 是覆盖高度）。超长单段落会先按字符上限整形，不够再成倍
+放宽；入口保证返回时要么盖住 `budget`、要么已经处理完整个文档。
+它不进 `FlowCache`（缓存键里没有预算）。`layout_cached` 的 `rev` 必须覆盖
+所有参与排版的文档与字体字节。
 
 ### 4.2 `TextMeasurer`
 
@@ -467,11 +478,20 @@ engine.flow_prefetch(pos, height, scale)?;  // 预热图片，不画
   相位相同，滚动时光栅缓存才能命中。
 - `flow_tile_with` 支持 `skip_images` 与 `cancel`：先只画字（几毫秒上屏），
   图解码好后再用完整版重画同一块。`Cancel` 换代后正在画的那块返回 `None`。
+- **首帧只排一屏**：`flow_tile` 不再先排完整章。它用
+  `Layout::layout_flow_bounded` 从 0 排到“盖住这一带”就停（`LayoutResult.truncated`
+  为真，`pages[0].size.h` 是覆盖高度）。前缀放在独立的 `tile` 槽里，
+  **不顶替** `last`：`blocks()` / `hit()` / `selection()` 看到的永远是整章
+  或上一章。之后要么滚出前缀、要么 `flow_prefetch`，都会把整章补上；
+  `flow_complete()` 报告当前 `last` 是不是整章。
+- 章高仍然懒实测：`flow_window` 用的是当前高度（估计或实测），只有带子
+  真的越过章尾时才 `flow_measure` 实测这一章。
 - 高度索引是 Fenwick 前缀和，单章实测 O(log n) 更新；键 = 书指纹 + 视口 +
   样式 + 字体版本，可跨会话导出/导入（C 面 `eb_plain_flow_index_write` /
   `_read`，postcard 面 `FlowIndexExport` / `FlowIndexImport`）。
 - 一章排不出来不会拖垮整本书：该章 `height == 0`、`ok == false`，后面的章照排。
-- 章节 IR 缓存按 8MB 字节预算淘汰（至少留 2 章）；字体换了
+- 章节 IR 缓存按 8MB 字节预算淘汰（至少留 2 章）；首屏前缀不占这个预算
+  （它单独一份，且不进缓存）；字体换了
   （`register_font`）不会丢会话，实测高度退回估计值，滚到哪章再重新量。
 - 章节流（在线书源）：`Engine::new_book` / `append_chapter` /
   `replace_chapter` / `chapter_rev` / `clear_chapters`。C 面是
@@ -533,7 +553,36 @@ engine.layout_block_window(spine, from_node, to_node, viewport, style)?;
 用 `block_of_locator` / `StyledDoc::block_of_anchor` 得到。内核入口是
 `LayoutOptions::window(from, to)`（`BlockWindow`），`FlowCache` 不参与窗口排版。
 
-### 4.8 `LayoutCache`（`ebook-cache`）
+### 4.8 持久化缝 `Store`（`ebook-ir`）
+
+内核不做 I/O，但整章 IR 和字形位图是天然可跨会话复用的。宿主实现一个
+`u64 → 字节` 的表即可（磁盘文件、SQLite、IndexedDB 都行）：
+
+```rust
+// ebook-ir
+pub trait Store: Send + Sync {
+    fn get(&self, key: u64, out: &mut Vec<u8>) -> bool; // 命中写入 out
+    fn put(&self, key: u64, value: &[u8]);              // 失败静默
+}
+pub struct NoStore;                                     // 默认：永不命中
+
+// ebook-reader
+engine.set_store(Some(store));                          // 或 None 关闭
+engine.store_stats();                                   // (命中, 未命中)，只统计整章 IR
+```
+
+- 键由内核算：整章 IR 是文档（含样式）+ 字体集合 + 页约束 + 模式 +
+  `IR_VERSION` + 策略版本的哈希；字形位图是字体内容摘要 + 合成标志 +
+  字形号 + 量化后的字号/相位 + 光栅格式版本。
+- 因此**没有失效逻辑，也没有全局状态**：换书、换字体、改设置、升级光栅器
+  都会落在新键上，旧条目永远不会被读到。宿主只需要按容量淘汰。
+- 只缓存**整章**结果：窗口排版和首屏前缀不写（它们不是整章）。
+- 写入失败（磁盘满、配额）不影响阅读；字节非法/版本不符时按未命中处理。
+- 这是 Rust 面的缝：`ebook-web` / `ebook-abi` 目前不自动接存储（JS 的
+  IndexedDB、iOS 的磁盘缓存要宿主自己决定键的生命周期与容量）。不接就是
+  `NoStore`，行为与之前完全一致。
+
+### 4.9 `LayoutCache`（`ebook-cache`）
 
 ```rust
 pub struct LayoutCache { /* private */ }
@@ -559,7 +608,7 @@ impl LayoutCache {
   `fingerprint(...)` + 自己持有结果。
 - 缓存是 caller-owned：没有全局单例、没有 `thread_local`。
 
-### 4.9 `Reader` / `Selection` / `SelectionRect`
+### 4.10 `Reader` / `Selection` / `SelectionRect`
 
 ```rust
 pub struct Reader<'a> { /* &LayoutResult */ }

@@ -6,8 +6,9 @@
 //! 命名约定：`<层>/<场景>/<阶段>`。同一场景里的阶段共享一个 `group`，输出时
 //! 会给出它占该场景 `total` 的百分比——这就是“成本分布”。
 
+use std::collections::HashMap;
 use std::hint::black_box;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ebook_font::FontBook;
 use ebook_format::epub::EpubReader;
@@ -24,6 +25,33 @@ use ebook_reader::{Engine, FlowPos, Style, Viewport};
 
 use super::stats::Summary;
 use super::{measure, measure_phases, measure_with_setup, peak_bytes, Cfg};
+
+/// 只存在于 bench 进程里的持久化存储：模拟宿主的磁盘/IndexedDB。
+///
+/// 用 `Mutex` 而不是 `RefCell`：`Store` 要求 `Send + Sync`，宿主侧
+/// （iOS 的磁盘缓存、浏览器的 IndexedDB）本来也都是线程安全的句柄。
+#[derive(Default)]
+struct BenchStore {
+    map: Mutex<HashMap<u64, Vec<u8>>>,
+}
+
+impl ebook_ir::Store for BenchStore {
+    fn get(&self, key: u64, out: &mut Vec<u8>) -> bool {
+        let map = self.map.lock().unwrap();
+        match map.get(&key) {
+            Some(bytes) => {
+                out.clear();
+                out.extend_from_slice(bytes);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn put(&self, key: u64, value: &[u8]) {
+        self.map.lock().unwrap().insert(key, value.to_vec());
+    }
+}
 
 #[derive(Debug)]
 pub struct Outcome {
@@ -1017,6 +1045,93 @@ fn macro_engine(out: &mut Vec<Outcome>) -> Result<(), String> {
     row.counters.push(("frame_px", (480 * 800).to_string()));
     add(out, row);
 
+    // 长章首帧：`flow_tile` 目前会先把整章排完再取窗口，所以这一项是
+    // O(章长) 的。它和下面的滚动帧分开，是为了让“首帧随章长线性增长”
+    // 一直可见——只测预热后的滚动帧会把这个问题藏起来。
+    let chapter_chars = chapter_text.chars().count() as f64;
+    let long_engine: std::cell::RefCell<Option<Engine>> = std::cell::RefCell::new(None);
+    push(
+        out,
+        "macro/book/first-tile",
+        "macro/book",
+        false,
+        "char",
+        chapter_chars,
+        measure_with_setup(
+            Cfg {
+                iters: 5,
+                warmup: 1,
+                reps: 1,
+            },
+            || {
+                let mut engine = Engine::new_book("bench");
+                engine.register_font(font_bytes.clone()).expect("font");
+                for index in 0..6 {
+                    engine
+                        .append_chapter(&format!("chapter {index}"), &chapter_text)
+                        .expect("append_chapter");
+                }
+                *long_engine.borrow_mut() = Some(engine);
+            },
+            || {
+                let mut slot = long_engine.borrow_mut();
+                let engine = slot.as_mut().expect("engine");
+                engine
+                    .flow_begin(Viewport::new(480.0, 800.0), Style::default())
+                    .expect("flow_begin");
+                let bitmap = engine
+                    .flow_tile(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
+                    .expect("tile");
+                black_box(bitmap.rgba.len());
+            },
+        ),
+    );
+    out.last_mut()
+        .expect("first-tile")
+        .counters
+        .push(("chars", chapter_text.chars().count().to_string()));
+
+    // 持久化重开：同一个 store 第二次打开同一本书，整章 IR 从存储里读，
+    // 不再重排。warmup 已经把那一条写进去，采到的都是“重开”的稳态。
+    let store = Arc::new(BenchStore::default());
+    let reopen = || {
+        let mut engine = Engine::new_book("bench");
+        engine.set_store(Some(store.clone()));
+        engine.register_font(font_bytes.clone()).expect("font");
+        for index in 0..6 {
+            engine
+                .append_chapter(&format!("chapter {index}"), &chapter_text)
+                .expect("append");
+        }
+        engine
+            .flow_begin(Viewport::new(480.0, 800.0), Style::default())
+            .expect("flow");
+        engine
+            .layout_flow(0, Viewport::new(480.0, 800.0), Style::default())
+            .expect("layout_flow");
+        black_box(engine.store_stats());
+        let bitmap = engine
+            .flow_tile(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
+            .expect("tile");
+        black_box(bitmap.rgba.len());
+    };
+    push(
+        out,
+        "macro/book/reopen",
+        "macro/book",
+        false,
+        "char",
+        chapter_text.chars().count() as f64,
+        measure(
+            Cfg {
+                iters: 5,
+                warmup: 1,
+                reps: 1,
+            },
+            reopen,
+        ),
+    );
+
     // 长书滚动：预热后逐帧计时，p90 就是“会不会掉帧”。
     let mut engine = Engine::new_book("bench");
     engine.register_font(font_bytes.clone())?;
@@ -1032,6 +1147,11 @@ fn macro_engine(out: &mut Vec<Outcome>) -> Result<(), String> {
         .flow_tile(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
         .map_err(|e| format!("tile: {e:?}"))?;
     black_box((first.width, first.height, first.rgba.len()));
+    // 首帧只排了前缀；宿主的正常动作是紧接着预热整章（首帧已经上屏）。
+    // 不做这一步，整章排版会落进下面的计时循环里，把“滚动帧”测成一次排版。
+    engine
+        .flow_prefetch(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0)
+        .map_err(|e| format!("prefetch: {e:?}"))?;
 
     let mut frames = Vec::new();
     let mut y = 0.0f32;

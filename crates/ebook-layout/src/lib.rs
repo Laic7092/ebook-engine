@@ -213,7 +213,7 @@ impl Layout {
         c: &PageConstraint,
         opts: &LayoutOptions,
     ) -> LayoutResult {
-        self.run(doc, env, c, opts, None, None)
+        self.run(doc, env, c, opts, None, None, None)
     }
 
     /// 把“段落断行之后的工作单元”切成任务并行计算，再按输入顺序拼回。
@@ -230,7 +230,7 @@ impl Layout {
         opts: &LayoutOptions,
     ) -> LayoutResult {
         let workers = workers.max(1);
-        self.run(doc, env, c, opts, Some(workers), None)
+        self.run(doc, env, c, opts, Some(workers), None, None)
     }
 
     /// 与前两个入口相同，但盒树 + 断行 + 整形可以跨调用复用。
@@ -252,7 +252,28 @@ impl Layout {
         cache: &mut FlowCache,
         rev: u64,
     ) -> LayoutResult {
-        self.run(doc, env, c, opts, None, Some((cache, rev)))
+        self.run(doc, env, c, opts, None, Some((cache, rev)), None)
+    }
+
+    /// 只排到「流坐标盖住 `budget`」为止，用于长章的首屏。
+    ///
+    /// `opts.mode` 必须是 [`Mode::Flow`]；返回的是整章结果的**逐字节前缀**：
+    /// 行、字形、块、锚点都和整章排版一致，只是到了预算就停。`truncated`
+    /// 为真，`pages[0].size.h` 是真正覆盖到的高度；调用方据此判断还要不要
+    /// 往下排。预算不是“最多这么多”，而是“够到这么多就收手”，所以画
+    /// `[0, budget]` 的带子一定不缺内容。
+    ///
+    /// 这份结果不会进 `FlowCache`：缓存键里没有预算，前缀不能被当成整章。
+    pub fn layout_flow_bounded(
+        &mut self,
+        doc: &StyledDoc,
+        env: &LayoutEnv<'_>,
+        c: &PageConstraint,
+        opts: &LayoutOptions,
+        budget: f32,
+    ) -> LayoutResult {
+        debug_assert_eq!(opts.mode, Mode::Flow, "bounded layout is flow-only");
+        self.run(doc, env, c, opts, None, None, Some(budget))
     }
 
     fn run(
@@ -263,6 +284,7 @@ impl Layout {
         opts: &LayoutOptions,
         workers: Option<usize>,
         cache: Option<(&mut FlowCache, u64)>,
+        budget: Option<f32>,
     ) -> LayoutResult {
         let limits = opts.limits.resolved();
 
@@ -291,7 +313,39 @@ impl Layout {
         let mut built = {
             let _flow = ebook_ir::perf::scope(ebook_ir::perf::Phase::Flow);
             if let Some(window) = opts.window {
-                flow::flow(doc, env, c, limits.max_lines, typo, Some(window))
+                flow::flow(
+                    doc,
+                    env,
+                    c,
+                    limits.max_lines,
+                    typo,
+                    Some(window),
+                    None,
+                    None,
+                )
+            } else if let Some(budget) = budget {
+                // 有界首屏不问缓存：缓存键不含预算，前缀不能当整章用。
+                // 超长段落先按字符上限整形；如果这样还不够一屏（字很窄、
+                // 行很密），成倍放宽再试。几何增长保证总成本只比最终那次
+                // 多一点，和整章排版是同一个量级。
+                let mut cap = initial_text_cap(budget);
+                loop {
+                    let flow = flow::flow(
+                        doc,
+                        env,
+                        c,
+                        limits.max_lines,
+                        typo,
+                        None,
+                        Some(budget),
+                        Some(cap),
+                    );
+                    // 整段已经处理完，或者高度够了：这就是要的前缀。
+                    if !flow.text_capped || flow.partial || cap >= doc.text.len() {
+                        break flow;
+                    }
+                    cap = cap.saturating_mul(2);
+                }
             } else {
                 match cache {
                     Some((cache, rev)) => {
@@ -299,17 +353,29 @@ impl Layout {
                         match cache.get(key) {
                             Some(flow) => flow,
                             None => {
-                                let flow = flow::flow(doc, env, c, limits.max_lines, typo, None);
+                                let flow = flow::flow(
+                                    doc,
+                                    env,
+                                    c,
+                                    limits.max_lines,
+                                    typo,
+                                    None,
+                                    None,
+                                    None,
+                                );
                                 cache.put(key, &flow);
                                 flow
                             }
                         }
                     }
-                    None => flow::flow(doc, env, c, limits.max_lines, typo, None),
+                    None => flow::flow(doc, env, c, limits.max_lines, typo, None, None, None),
                 }
             }
         };
         let flow_truncated = built.truncated;
+        // 前缀有两种停法：高度够了（`partial`）或者先把超长段落截了一段
+        // （`text_capped`）。两者都只覆盖到账本上写的高度。
+        let flow_partial = built.partial || built.text_capped;
 
         // 分页本身按行串行（页起点依赖上一页终点），但把每个 item 换成分页
         // 单元的映射是纯函数，可以按任务切。任务只写自己的下标，拼回时顺序固定。
@@ -363,7 +429,9 @@ impl Layout {
         let mut ops: Vec<Op> = Vec::new();
         let mut lines: Vec<LineBox> = Vec::new();
         let mut issues: Vec<Issue> = Vec::new();
-        let mut truncated = plan.truncated || flow_truncated;
+        // `partial` 也算截断：IR 只覆盖到预算高度，宿主必须知道。但它不产生
+        // `LimitExceeded` 诊断——那是主动要的前缀，不是内容放不下。
+        let mut truncated = plan.truncated || flow_truncated || flow_partial;
         if plan.truncated {
             issues.push(Issue {
                 node: doc.root,
@@ -592,6 +660,14 @@ impl Layout {
             truncated,
         }
     }
+}
+
+/// 首屏前缀第一次整形多少字符。按“每字符 4px”起步，不够就翻倍。
+fn initial_text_cap(budget: f32) -> usize {
+    if !budget.is_finite() || budget <= 0.0 {
+        return 4096;
+    }
+    (budget * 4.0).max(4096.0) as usize
 }
 
 /// 未解析占位 → 诊断条目。

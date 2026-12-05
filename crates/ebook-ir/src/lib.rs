@@ -11,6 +11,7 @@ pub mod geom;
 pub mod layout;
 pub mod perf;
 pub mod render;
+pub mod store;
 
 pub use codec::{decode, encode, hash_of, read_header, to_bytes, CodecError, MAGIC};
 pub use doc::{
@@ -27,3 +28,4 @@ pub use layout::{
     RunMap, Unresolved, UnresolvedReason, IR_VERSION,
 };
 pub use render::{GlyphBitmap, ImageData, NoResources, RenderError, Renderer, Resources, Surface};
+pub use store::{namespace, NoStore, Store, NS_GLYPH, NS_LAYOUT};

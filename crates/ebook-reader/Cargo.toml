@@ -23,4 +23,5 @@ ebook-format.workspace = true
 ebook-search.workspace = true
 ebook-font.workspace = true
 ebook-raster.workspace = true
+ebook-cache.workspace = true
 ebook-render.workspace = true

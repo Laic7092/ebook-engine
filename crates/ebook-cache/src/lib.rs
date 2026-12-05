@@ -13,7 +13,7 @@ use std::collections::{HashMap, VecDeque};
 use ebook_ir::{FontSet, LayoutResult, StyledDoc};
 use ebook_layout::{Layout, LayoutEnv, PageConstraint};
 
-pub use fingerprint::{fingerprint, font_fingerprint, CacheKey};
+pub use fingerprint::{fingerprint, fingerprint_with_fonts, font_fingerprint, CacheKey};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CacheStats {

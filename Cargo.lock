@@ -199,6 +199,7 @@ dependencies = [
 name = "ebook-reader"
 version = "0.11.0"
 dependencies = [
+ "ebook-cache",
  "ebook-font",
  "ebook-format",
  "ebook-ir",

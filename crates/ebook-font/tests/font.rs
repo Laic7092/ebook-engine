@@ -19,6 +19,14 @@ fn cmap_is_real() {
     assert_ne!(book.glyph_id('A', id), 0x41);
 }
 
+/// 非 BMP 码位只在 format 12 子表里：format 4 查不到时要继续问下一张表。
+#[test]
+fn cmap_falls_through_to_wide_subtable() {
+    let (book, id) = fixture();
+    assert!(book.covers('\u{10300}', id));
+    assert_ne!(book.glyph_id('\u{10300}', id), 0);
+}
+
 #[test]
 fn m_is_wider_than_i() {
     let (book, id) = fixture();

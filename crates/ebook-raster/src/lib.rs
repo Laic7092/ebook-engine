@@ -619,6 +619,12 @@ impl RgbaSurface {
         if color.a == 0 || bx1 <= bx0 || by1 <= by0 {
             return;
         }
+        // 正文墨色通常不透明：覆盖率本身就等于 alpha，省掉每字形一张 256 项
+        // LUT（一页几百个字形时，建表比混合还贵）。`div255(255 * c) == c`，
+        // 所以这条路径的输出与下面逐字节相同。
+        if color.a == 255 {
+            return self.blend_glyph_solid(color, bitmap, gx, gy, bx0, bx1, by0, by1);
+        }
         // `color.a` 整条 run 不变：先把 256 种覆盖率对应的 alpha 算好。
         let mut lut = [0u8; 256];
         for (coverage, slot) in lut.iter_mut().enumerate() {
@@ -635,6 +641,50 @@ impl RgbaSurface {
             let dst = &mut self.pixels[dst_start..dst_start + len];
             for (coverage, out) in src.iter().zip(dst.iter_mut()) {
                 let alpha = lut[*coverage as usize] as u32;
+                if alpha == 0 {
+                    continue;
+                }
+                if alpha == 255 {
+                    *out = Rgba8::new(color.r, color.g, color.b, 255);
+                    continue;
+                }
+                let inv = 255 - alpha;
+                *out = Rgba8::new(
+                    div255(cr * alpha + out.r as u32 * inv) as u8,
+                    div255(cg * alpha + out.g as u32 * inv) as u8,
+                    div255(cb * alpha + out.b as u32 * inv) as u8,
+                    255,
+                );
+            }
+        }
+    }
+
+    /// 不透明墨色的快路径：覆盖率直接当 alpha，不建 LUT。
+    ///
+    /// 与 [`Self::blend_glyph_opaque`] 除查表外完全一致，输出逐字节相同。
+    #[allow(clippy::too_many_arguments)]
+    fn blend_glyph_solid(
+        &mut self,
+        color: Rgba8,
+        bitmap: &GlyphBitmap,
+        gx: i64,
+        gy: i64,
+        bx0: i64,
+        bx1: i64,
+        by0: i64,
+        by1: i64,
+    ) {
+        let w = bitmap.w as usize;
+        let width = self.width as usize;
+        let len = (bx1 - bx0) as usize;
+        let (cr, cg, cb) = (color.r as u32, color.g as u32, color.b as u32);
+        for by in by0..by1 {
+            let src_start = by as usize * w + bx0 as usize;
+            let src = &bitmap.alpha[src_start..src_start + len];
+            let dst_start = (gy + by) as usize * width + (gx + bx0) as usize;
+            let dst = &mut self.pixels[dst_start..dst_start + len];
+            for (coverage, out) in src.iter().zip(dst.iter_mut()) {
+                let alpha = *coverage as u32;
                 if alpha == 0 {
                     continue;
                 }
