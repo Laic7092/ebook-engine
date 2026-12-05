@@ -1,10 +1,14 @@
 name: CI
 
 on:
-  # 只跟分支。tag 触碰同一个 commit，没必要再跑一遍：release 的 gate 是按
-  # commit 找 check-run 的，分支那次就是它要等的那个。
+  # 分支**和 tag**都要跑。release 的 gate 是按 commit 找 check-run 的，而
+  # `push` 事件只为「这次推送的最后一个 commit」跑 workflow：把 7 个 commit
+  # 一次推上 main，只有第 7 个有 CI。tag 如果打在第 3 个上（v0.12.0 就这么
+  # 卡住的），gate 会一直找不到 check-run，白等 30 分钟才失败。
+  # 所以 tag 自己也触发一次，gate 就有东西可等了。
   push:
     branches: ["**"]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 

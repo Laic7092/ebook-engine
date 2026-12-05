@@ -40,13 +40,32 @@ jobs:
             *) echo "not a tag, skipping the gate"; exit 0 ;;
           esac
           check="fmt / clippy / test / xtask"
-          for _ in $(seq 1 60); do
-            conclusion="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs" \
-              --jq "[.check_runs[] | select(.name == \"${check}\")] | .[0].conclusion // \"\"")"
-            case "$conclusion" in
+          # 同一个 commit 上可能有多条同名 check-run（分支推送一条、tag 推送
+          # 又是另一条），所以按「有没有一条成功」判定，不按「第一条」：
+          # 有成功就放过，有失败就拒绝，都还在跑就接着等。
+          for attempt in $(seq 1 60); do
+            state="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs" \
+              --jq "
+                [.check_runs[] | select(.name == \"${check}\") | (.conclusion // \"pending\")] as \$runs
+                | if (\$runs | length) == 0 then \"none\"
+                  elif (\$runs | index(\"pending\")) != null then \"pending\"
+                  elif (\$runs | index(\"success\")) != null then \"success\"
+                  else \"failed\" end")"
+            case "$state" in
               success) echo "CI: success"; exit 0 ;;
-              "") echo "CI not started yet, checking again in 30s"; sleep 30 ;;
-              *) echo "CI: ${conclusion}, refusing to ship" >&2; exit 1 ;;
+              pending) echo "CI running, checking again in 30s"; sleep 30 ;;
+              failed) echo "CI: failed, refusing to ship" >&2; exit 1 ;;
+              none)
+                # 超过 5 分钟还没有任何 check-run，说明这个 commit 根本不会有
+                # CI（tag 打在非推送头的那次错误）。直接说清楚，别白等半小时。
+                if [ "$attempt" -gt 10 ]; then
+                  echo "no CI check-run for ${GITHUB_SHA} after ${attempt} polls;" >&2
+                  echo "tag the tip of main (or push the tag with ci.yml on it)" >&2
+                  exit 1
+                fi
+                echo "CI not started yet, checking again in 30s"
+                sleep 30
+                ;;
             esac
           done
           echo "CI still not green after 30 minutes" >&2
