@@ -153,17 +153,47 @@ pub fn paint_flow_part(
     res: &mut dyn Resources,
     opts: WindowOptions<'_>,
 ) -> Result<(), RenderError> {
-    let page = ir.page(page).ok_or(RenderError::NoSuchPage(page))?;
     if !src_top.is_finite() || !src_height.is_finite() || !dst_top.is_finite() || src_height <= 0.0
     {
         return Ok(());
     }
     // `paint_ops` 用 `op - origin` 得到 surface 坐标：让 `src_top` 落在
     // `dst_top`，所以 origin.y = src_top - dst_top。
-    let origin = PointF::new(page.origin.x - page.inset.left, src_top - dst_top);
+    paint_flow_band(
+        ir,
+        page,
+        src_top - dst_top,
+        (src_top, src_top + src_height),
+        surface,
+        res,
+        opts,
+    )
+}
+
+/// 只画流坐标落在 `band` 里的 op，但平移量与 [`paint_flow_part`] 整段画时**逐位
+/// 相同**：`origin_top` 是落在 surface y=0 的那个流坐标，`band` 只决定选哪些 op。
+///
+/// 这是滚动帧脏矩形复用的接缝：位置没挪的那几条用上一帧的像素，只把露出来的
+/// 一条交回来画。选 op 用的是「和这条带子有交集」，真正的边界由调用方在设备
+/// 像素上 `push_clip`，所以一条 op 横跨接缝时，上半条和下半条各画一次、
+/// 每个像素只被混合一次，结果与整段一次画完逐字节相同。
+pub fn paint_flow_band(
+    ir: &LayoutResult,
+    page: u32,
+    origin_top: f32,
+    band: (f32, f32),
+    surface: &mut dyn Surface,
+    res: &mut dyn Resources,
+    opts: WindowOptions<'_>,
+) -> Result<(), RenderError> {
+    let page = ir.page(page).ok_or(RenderError::NoSuchPage(page))?;
+    if !origin_top.is_finite() || !band.0.is_finite() || !band.1.is_finite() {
+        return Ok(());
+    }
+    let origin = PointF::new(page.origin.x - page.inset.left, origin_top);
     let band = Band {
-        top: src_top,
-        bottom: src_top + src_height,
+        top: band.0,
+        bottom: band.1,
     };
     paint_ops(
         ir,

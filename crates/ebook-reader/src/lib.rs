@@ -10,6 +10,7 @@
 
 mod engine;
 mod heights;
+mod tile_cache;
 mod types;
 
 pub use engine::{insets, Engine};

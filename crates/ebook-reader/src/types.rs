@@ -305,6 +305,8 @@ pub struct MemoryUsage {
     pub search_bytes: usize,
     /// 字体光栅/整形缓存。
     pub font_bytes: usize,
+    /// 上一帧的整块像素（脏矩形复用用）。
+    pub tile_bytes: usize,
     /// 以上之和。
     pub total_bytes: usize,
 }

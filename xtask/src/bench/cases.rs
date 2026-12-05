@@ -1239,45 +1239,73 @@ fn macro_engine(out: &mut Vec<Outcome>) -> Result<(), String> {
     );
 
     // 长书滚动：预热后逐帧计时，p90 就是“会不会掉帧”。
-    let mut engine = Engine::new_book("bench");
-    engine.register_font(font_bytes.clone())?;
-    for index in 0..6 {
+    //
+    // 两档步长：400 px 是「翻半屏」（没得复用的上界），40 px 是手指真的在滑
+    // （上一帧的像素九成还能用）。后者才是滚动这条路的常态，也是脏矩形复用
+    // 值不值钱的判据。
+    let scroll = |step: f32| -> Result<(Vec<u64>, ebook_reader::MemoryUsage), String> {
+        let mut engine = Engine::new_book("bench");
         engine
-            .append_chapter(&format!("chapter {index}"), &chapter_text)
-            .map_err(|e| format!("append_chapter: {e:?}"))?;
-    }
-    engine
-        .flow_begin(Viewport::new(480.0, 800.0), Style::default())
-        .map_err(|e| format!("flow_begin: {e:?}"))?;
-    let first = engine
-        .flow_tile(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
-        .map_err(|e| format!("tile: {e:?}"))?;
-    black_box((first.width, first.height, first.rgba.len()));
-    // 首帧只排了前缀；宿主的正常动作是紧接着预热整章（首帧已经上屏）。
-    // 不做这一步，整章排版会落进下面的计时循环里，把“滚动帧”测成一次排版。
-    engine
-        .flow_prefetch(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0)
-        .map_err(|e| format!("prefetch: {e:?}"))?;
-
-    let mut frames = Vec::new();
-    let mut y = 0.0f32;
-    for _ in 0..40 {
-        let start = std::time::Instant::now();
-        let bitmap = engine
-            .flow_tile(FlowPos { spine: 0, y }, 800.0, 1.0, 0, 0, false)
+            .register_font(font_bytes.clone())
+            .map_err(|e| e.to_string())?;
+        for index in 0..6 {
+            engine
+                .append_chapter(&format!("chapter {index}"), &chapter_text)
+                .map_err(|e| format!("append_chapter: {e:?}"))?;
+        }
+        engine
+            .flow_begin(Viewport::new(480.0, 800.0), Style::default())
+            .map_err(|e| format!("flow_begin: {e:?}"))?;
+        let first = engine
+            .flow_tile(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
             .map_err(|e| format!("tile: {e:?}"))?;
-        frames.push(start.elapsed().as_nanos() as u64);
-        black_box(bitmap.rgba.len());
-        y += 400.0;
-    }
-    let usage = engine.memory_usage();
+        black_box((first.width, first.height, first.rgba.len()));
+        // 首帧只排了前缀；宿主的正常动作是紧接着预热整章（首帧已经上屏）。
+        // 不做这一步，整章排版会落进下面的计时循环里，把“滚动帧”测成一次排版。
+        engine
+            .flow_prefetch(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0)
+            .map_err(|e| format!("prefetch: {e:?}"))?;
+
+        let mut frames = Vec::new();
+        let mut y = 0.0f32;
+        for _ in 0..40 {
+            let start = std::time::Instant::now();
+            let bitmap = engine
+                .flow_tile(FlowPos { spine: 0, y }, 800.0, 1.0, 0, 0, false)
+                .map_err(|e| format!("tile: {e:?}"))?;
+            frames.push(start.elapsed().as_nanos() as u64);
+            black_box(bitmap.rgba.len());
+            y += step;
+        }
+        Ok((frames, engine.memory_usage()))
+    };
+    let (frames, usage) = scroll(400.0)?;
+    add(
+        out,
+        scroll_row("macro/book/scroll", "macro/book", &frames, &usage),
+    );
+    let (frames, usage) = scroll(40.0)?;
+    add(
+        out,
+        scroll_row("macro/book/scroll-fine", "macro/book", &frames, &usage),
+    );
+    Ok(())
+}
+
+/// 滚动帧那一行：单位是帧，附带内存分布。
+fn scroll_row(
+    name: &str,
+    group: &str,
+    frames: &[u64],
+    usage: &ebook_reader::MemoryUsage,
+) -> Outcome {
     let mut row = Outcome {
-        name: String::from("macro/book/scroll"),
-        group: String::from("macro/book"),
+        name: String::from(name),
+        group: String::from(group),
         total: false,
         unit: "frame",
         units: 1.0,
-        summary: super::stats::summarize(&frames),
+        summary: super::stats::summarize(frames),
         bytes: None,
         counters: vec![
             ("frames", frames.len().to_string()),
@@ -1286,12 +1314,12 @@ fn macro_engine(out: &mut Vec<Outcome>) -> Result<(), String> {
             ("flow_bytes", usage.flow_bytes.to_string()),
             ("image_bytes", usage.image_bytes.to_string()),
             ("font_bytes", usage.font_bytes.to_string()),
+            ("tile_bytes", usage.tile_bytes.to_string()),
             ("total_bytes", usage.total_bytes.to_string()),
         ],
     };
     row.counters.push(("frame_px", (480 * 800).to_string()));
-    add(out, row);
-    Ok(())
+    row
 }
 
 // ---------------------------------------------------------------------------
@@ -1386,55 +1414,53 @@ fn macro_zh(out: &mut Vec<Outcome>) -> Result<(), String> {
     // 滚动帧：预热后逐帧计时，p90 就是“会不会掉帧”。
     // 用一个 2.8 万字的长章，40 帧 × 400px 不会跨章——跨章会触发整章实测，
     // 那是另一件事（`meso/zh/layout` 里量着），不该混进“一帧多少钱”。
-    let mut engine = Engine::new_book("bench");
-    engine.register_font(font_bytes.clone())?;
-    let long = text0.repeat(4);
-    for index in 0..2 {
+    let scroll = |step: f32| -> Result<(Vec<u64>, ebook_reader::MemoryUsage), String> {
+        let mut engine = Engine::new_book("bench");
         engine
-            .append_chapter(&format!("chapter {index}"), &long)
-            .map_err(|e| format!("append_chapter: {e:?}"))?;
-    }
-    engine
-        .flow_begin(Viewport::new(480.0, 800.0), Style::default())
-        .map_err(|e| format!("flow_begin: {e:?}"))?;
-    let first = engine
-        .flow_tile(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
-        .map_err(|e| format!("tile: {e:?}"))?;
-    black_box((first.width, first.height, first.rgba.len()));
-    engine
-        .flow_prefetch(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0)
-        .map_err(|e| format!("prefetch: {e:?}"))?;
-
-    let mut frames = Vec::new();
-    let mut y = 0.0f32;
-    for _ in 0..40 {
-        let start = std::time::Instant::now();
-        let bitmap = engine
-            .flow_tile(FlowPos { spine: 0, y }, 800.0, 1.0, 0, 0, false)
+            .register_font(font_bytes.clone())
+            .map_err(|e| e.to_string())?;
+        let long = text0.repeat(4);
+        for index in 0..2 {
+            engine
+                .append_chapter(&format!("chapter {index}"), &long)
+                .map_err(|e| format!("append_chapter: {e:?}"))?;
+        }
+        engine
+            .flow_begin(Viewport::new(480.0, 800.0), Style::default())
+            .map_err(|e| format!("flow_begin: {e:?}"))?;
+        let first = engine
+            .flow_tile(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
             .map_err(|e| format!("tile: {e:?}"))?;
-        frames.push(start.elapsed().as_nanos() as u64);
-        black_box(bitmap.rgba.len());
-        y += 400.0;
-    }
-    let usage = engine.memory_usage();
-    let mut row = Outcome {
-        name: String::from("macro/zh/scroll"),
-        group: String::from("macro/zh"),
-        total: false,
-        unit: "frame",
-        units: 1.0,
-        summary: super::stats::summarize(&frames),
-        bytes: None,
-        counters: vec![
-            ("frames", frames.len().to_string()),
-            ("layout_bytes", usage.layout_bytes.to_string()),
-            ("flow_bytes", usage.flow_bytes.to_string()),
-            ("font_bytes", usage.font_bytes.to_string()),
-            ("total_bytes", usage.total_bytes.to_string()),
-        ],
+        black_box((first.width, first.height, first.rgba.len()));
+        engine
+            .flow_prefetch(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0)
+            .map_err(|e| format!("prefetch: {e:?}"))?;
+
+        let mut frames = Vec::new();
+        let mut y = 0.0f32;
+        for _ in 0..40 {
+            let start = std::time::Instant::now();
+            let bitmap = engine
+                .flow_tile(FlowPos { spine: 0, y }, 800.0, 1.0, 0, 0, false)
+                .map_err(|e| format!("tile: {e:?}"))?;
+            frames.push(start.elapsed().as_nanos() as u64);
+            black_box(bitmap.rgba.len());
+            y += step;
+        }
+        Ok((frames, engine.memory_usage()))
     };
-    row.counters.push(("frame_px", (480 * 800).to_string()));
-    add(out, row);
+    // 中文一帧的像素量是英文的 1.8 倍（同一屏汉字更多、更密），所以脏矩形
+    // 复用在这里的绝对值更大。
+    let (frames, usage) = scroll(400.0)?;
+    add(
+        out,
+        scroll_row("macro/zh/scroll", "macro/zh", &frames, &usage),
+    );
+    let (frames, usage) = scroll(40.0)?;
+    add(
+        out,
+        scroll_row("macro/zh/scroll-fine", "macro/zh", &frames, &usage),
+    );
 
     // 拖字号：中文阅读器最常改的设置。每步都是一屏新排版 + 新字形。
     // 字号目前没有量化档位，所以每一步都会重建这一屏的全部字形位图。

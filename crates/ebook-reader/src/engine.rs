@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use ebook_ir::{
     codec, Anchor, AnchorRange, BlockBox, EdgesF, FontId, GlyphBitmap, ImageData, ImageId,
-    LayoutResult, Location, NodeId, PointF, Resources, Rgba8, SizeF, Store, StyledDoc, Surface,
-    IR_VERSION, NS_LAYOUT,
+    LayoutResult, Location, NodeId, PointF, RectF, Resources, Rgba8, SizeF, Store, StyledDoc,
+    Surface, IR_VERSION, NS_LAYOUT,
 };
 use ebook_layout::{
     BlockWindow, FlowCache, Layout, LayoutEnv, LayoutOptions, Mode, NoImageSizes, PageConstraint,
@@ -28,6 +28,7 @@ use ebook_render::{ScaledSurface, WindowOptions};
 use ebook_search::{SearchCache, SearchOptions, SearchText};
 
 use crate::heights::{estimate_height, index_key, HeightIndex};
+use crate::tile_cache::{self, Key as TileKey, TileCache};
 use crate::types::{
     Bitmap, EngineError, FlowChapter, FlowHit, FlowMetrics, FlowPos, Limits, Locator, LocatorRange,
     MemoryUsage, PageBox, SearchHit, SearchResults, SelectionResult, Style, Viewport,
@@ -445,6 +446,10 @@ pub struct Engine {
     /// 首屏前缀：只有 `flow_tile` 画带子时用。它不顶替 `last`，所以
     /// `blocks()` / `hit()` / `selection()` 看到的永远不是半章。
     tile: Option<LastLayout>,
+    /// 上一帧画出来的整块像素：滚动只挪整数像素时整行搬（见 `tile_cache`）。
+    tiles: TileCache,
+    /// 关掉脏矩形复用。宿主要逐字节对照「每帧都重画」时用。
+    tile_reuse: bool,
     /// 宿主提供的持久化缝（整章 IR + 字形位图）。`None` = 不持久化。
     store: Option<Arc<dyn Store>>,
     /// 持久化命中/未命中次数，宿主可观测。
@@ -491,6 +496,8 @@ impl Engine {
             flow_inputs: None,
             search_cache: SearchCache::new(SEARCH_CACHE_BYTES),
             tile: None,
+            tiles: TileCache::new(),
+            tile_reuse: true,
             store: None,
             store_hits: 0,
             store_misses: 0,
@@ -521,6 +528,8 @@ impl Engine {
             flow_inputs: None,
             search_cache: SearchCache::new(SEARCH_CACHE_BYTES),
             tile: None,
+            tiles: TileCache::new(),
+            tile_reuse: true,
             store: None,
             store_hits: 0,
             store_misses: 0,
@@ -1159,6 +1168,22 @@ impl Engine {
         self.store_misses = 0;
     }
 
+    /// 脏矩形复用的命中/未命中次数（按帧算）。
+    pub fn tile_cache_stats(&self) -> (u64, u64) {
+        self.tiles.stats()
+    }
+
+    /// 关掉滚动帧的脏矩形复用：每一帧都整块重画。
+    ///
+    /// 结果逐字节相同（`tests/tile_reuse.rs` 就是这么比的），只有速度不一样。
+    /// 调试像素、或者宿主自己做逐帧合成时用得上。
+    pub fn set_tile_reuse(&mut self, on: bool) {
+        self.tile_reuse = on;
+        if !on {
+            self.tiles.clear();
+        }
+    }
+
     /// 持久化命中/未命中次数（只统计整章 IR；字形位图由 `FontBook` 内部决定）。
     pub fn store_stats(&self) -> (u64, u64) {
         (self.store_hits, self.store_misses)
@@ -1188,6 +1213,7 @@ impl Engine {
         let image_bytes = self.images.bytes();
         let search_bytes = self.search_cache.bytes();
         let font_bytes = self.font.as_ref().map_or(0, FontBook::cache_bytes);
+        let tile_bytes = self.tiles.bytes();
         MemoryUsage {
             layout_bytes,
             chapters_bytes,
@@ -1195,12 +1221,14 @@ impl Engine {
             image_bytes,
             search_bytes,
             font_bytes,
+            tile_bytes,
             total_bytes: layout_bytes
                 .saturating_add(chapters_bytes)
                 .saturating_add(flow_bytes)
                 .saturating_add(image_bytes)
                 .saturating_add(search_bytes)
-                .saturating_add(font_bytes),
+                .saturating_add(font_bytes)
+                .saturating_add(tile_bytes),
         }
     }
 
@@ -1211,6 +1239,7 @@ impl Engine {
     /// [`layout`](Self::layout) 或直接 drop `Engine`。
     pub fn trim_memory(&mut self) {
         self.tile = None;
+        self.tiles.clear();
         self.chapters.clear();
         self.flow_cache.clear();
         self.search_cache.clear();
@@ -1835,11 +1864,69 @@ impl Engine {
             });
         }
 
+        let paper_key = paper;
         let paper = if paper == 0 {
             Rgba8::WHITE
         } else {
             unpack_rgba(paper)
         };
+        // 上一帧的瓦片还能不能用：视口、样式、字体版本、内容指纹、这屏由哪几段
+        // 拼成，全都一样、位置又只差整数个设备像素时才搬行（见 `tile_cache`）。
+        let key = TileKey {
+            width,
+            rows,
+            scale,
+            ink,
+            paper: paper_key,
+            bold,
+            spine: pos.spine as usize,
+            y_dev: (pos.y as f64 * scale as f64).round() as i64,
+            viewport,
+            style,
+            font_rev: self.font_rev,
+            limits: self.limits,
+            content: self.fingerprint,
+            cuts: match self.flow.as_ref() {
+                Some(flow) => segments
+                    .iter()
+                    .map(|segment| (segment.spine, flow.heights.top(segment.spine).to_bits()))
+                    .collect(),
+                None => Vec::new(),
+            },
+        };
+        // 只画字的那一版和半路收工的帧都是临时的，不进缓存也不复用。
+        let reusable = self.tile_reuse && !opts.skip_images && opts.cancel.is_none();
+        let mut plan = tile_cache::Plan {
+            skip: 0,
+            paint: [Some((0, rows)), None],
+        };
+        let mut carried = None;
+        if reusable {
+            match self.tiles.take() {
+                Some((prev, rgba)) => match tile_cache::plan(&prev, &key) {
+                    Some(reuse) => {
+                        self.tiles.hit();
+                        plan = reuse;
+                        carried = Some(rgba);
+                    }
+                    None => self.tiles.miss(),
+                },
+                None => self.tiles.miss(),
+            }
+        }
+
+        if plan.nothing_to_paint() {
+            if let Some(src) = carried {
+                // 一行都没挪：直接把上一帧的像素还回去，连表面都不用建。
+                self.tiles.store(key, src.clone());
+                return Ok(Some(Bitmap {
+                    width,
+                    height: rows,
+                    rgba: src,
+                }));
+            }
+        }
+
         let mut surface = RgbaSurface::new(width, rows);
         if ink != 0 {
             surface.set_tone(Some(Tone::text(unpack_rgba(ink))));
@@ -1849,60 +1936,99 @@ impl Engine {
             surface.clear(paper);
         }
 
-        for segment in segments {
+        // 图没解开时画的是占位虚线：那是「暂时」的样子，画过它的瓦片不留缓存，
+        // 否则下一帧会把虚线整行搬到已经解好图的一屏上。
+        let mut placeholder = 0usize;
+        for (first, last) in plan.paint.into_iter().flatten() {
+            if last <= first {
+                continue;
+            }
             if opts.cancel.is_some_and(|cancel| cancel.is_cancelled()) {
+                self.tiles.clear();
                 return Ok(None);
             }
-            // 首屏可能只排到这一带子的底边；前缀放在 `tile` 槽里。
-            let slot = self.focus_tile(
-                segment.spine,
-                viewport,
-                style,
-                segment.src_y + segment.height,
-            )?;
-            let layout = match slot {
-                TileSlot::Full => self.last.take(),
-                TileSlot::Tile => self.tile.take(),
+            // 设备行 → 流坐标，两头都放宽一像素：op 的选择宁宽勿窄，
+            // 真正的边界是下面这个设备像素上的 clip。
+            let dirty_top = pos.y + first as f32 / scale - 1.0;
+            let dirty_bottom = pos.y + last as f32 / scale + 1.0;
+            surface.push_clip(RectF::new(
+                0.0,
+                first as f32,
+                width as f32,
+                (last - first) as f32,
+            ));
+            for segment in &segments {
+                let top = dirty_top.max(segment.src_y);
+                let bottom = dirty_bottom.min(segment.src_y + segment.height);
+                if bottom <= top {
+                    continue;
+                }
+                // 首屏可能只排到这一带子的底边；前缀放在 `tile` 槽里。
+                let slot = self.focus_tile(
+                    segment.spine,
+                    viewport,
+                    style,
+                    segment.src_y + segment.height,
+                )?;
+                let layout = match slot {
+                    TileSlot::Full => self.last.take(),
+                    TileSlot::Tile => self.tile.take(),
+                }
+                .ok_or(EngineError::NoLayout)?;
+                if ink != 0 {
+                    surface.set_ink_replacing(Some(unpack_rgba(ink)), layout.text_color);
+                }
+                {
+                    let mut res = PageResources {
+                        font: self.font.as_mut(),
+                        bold,
+                        book: &self.backend,
+                        images: &layout.doc.images,
+                        srcs: Vec::new(),
+                        cache: &mut self.images,
+                        budget: self.limits.image_cache_bytes,
+                        decoded: 0,
+                        failed: 0,
+                        store: self.store.as_deref(),
+                    };
+                    let mut scaled = ScaledSurface::new(&mut surface, scale);
+                    // 平移量取整段的值（`src_y - dst_y`），不是这一条带子的：
+                    // 同一块位置整段画和分带画才有逐位相同的落点。
+                    ebook_render::paint_flow_band(
+                        &layout.ir,
+                        0,
+                        segment.src_y - segment.dst_y,
+                        (top, bottom),
+                        &mut scaled,
+                        &mut res,
+                        opts,
+                    )
+                    .map_err(|_| EngineError::Render(format!("flow spine {}", segment.spine)))?;
+                    placeholder += res.failed;
+                }
+                match slot {
+                    TileSlot::Full => self.last = Some(layout),
+                    TileSlot::Tile => self.tile = Some(layout),
+                }
             }
-            .ok_or(EngineError::NoLayout)?;
-            if ink != 0 {
-                surface.set_ink_replacing(Some(unpack_rgba(ink)), layout.text_color);
-            }
-            {
-                let mut res = PageResources {
-                    font: self.font.as_mut(),
-                    bold,
-                    book: &self.backend,
-                    images: &layout.doc.images,
-                    srcs: Vec::new(),
-                    cache: &mut self.images,
-                    budget: self.limits.image_cache_bytes,
-                    decoded: 0,
-                    store: self.store.as_deref(),
-                };
-                let mut scaled = ScaledSurface::new(&mut surface, scale);
-                ebook_render::paint_flow_part(
-                    &layout.ir,
-                    0,
-                    segment.src_y,
-                    segment.height,
-                    segment.dst_y,
-                    &mut scaled,
-                    &mut res,
-                    opts,
-                )
-                .map_err(|_| EngineError::Render(format!("flow spine {}", segment.spine)))?;
-            }
-            match slot {
-                TileSlot::Full => self.last = Some(layout),
-                TileSlot::Tile => self.tile = Some(layout),
-            }
+            surface.pop_clip();
         }
         surface.finish();
+        let mut rgba = surface.into_rgba();
+        if let Some(src) = carried {
+            tile_cache::blit(&src, plan.skip, width as usize * 4, &mut rgba);
+        }
+        if reusable && placeholder == 0 {
+            self.tiles.store(key, rgba.clone());
+        } else {
+            // 临时版本（只画字 / 半路收工），或者这一屏的图只画得出占位虚线：
+            // 不留缓存，免得下一帧把「暂时」的样子整行搬到别处。
+            self.tiles.clear();
+        }
         Ok(Some(Bitmap {
             width,
             height: rows,
-            rgba: surface.into_rgba(),
+            rgba,
         }))
     }
 
@@ -2441,6 +2567,7 @@ fn render_bitmap(
             cache: images,
             budget: limits.image_cache_bytes,
             decoded: 0,
+            failed: 0,
             store,
         };
         let mut scaled = ScaledSurface::new(&mut surface, scale);
@@ -2494,6 +2621,7 @@ fn prefetch_bitmap(
         cache: images,
         budget: limits.image_cache_bytes,
         decoded: 0,
+        failed: 0,
         store: None,
     };
     let _touched = ebook_render::prefetch_window(&layout.ir, page, top, height, scale, &mut res)
@@ -2515,6 +2643,8 @@ struct PageResources<'a> {
     /// How many pictures this view has decoded (a band that is drawn and a band
     /// that is only warmed share the code; the warm pass reports this).
     decoded: usize,
+    /// 解不出来的图有几张：画了占位虚线的瓦片不进脏矩形缓存。
+    failed: usize,
     /// 宿主持久化缝：字形位图命中/回填。`None` = 只用内存缓存。
     store: Option<&'a dyn Store>,
 }
@@ -2568,6 +2698,9 @@ impl Resources for PageResources<'_> {
             .asset_owned(&src)
             .and_then(|(bytes, _)| ebook_format::image::decode_image_scaled(&bytes, tw, th))
             .map(Arc::new);
+        if decoded.is_none() {
+            self.failed += 1;
+        }
         let hit = decoded.clone();
         self.cache.insert(src, tw, th, decoded, self.budget);
         hit
