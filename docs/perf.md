@@ -26,8 +26,8 @@ norm  ns * 1e6 / calib_ns      ← 闸门只看这个
 | 层 | 名字 | 回答的问题 | 单位 |
 |---|---|---|---|
 | micro | `micro/shape/*`、`micro/raster/*`、`micro/codec/*`、`micro/image/*` | 单个算法每单位工作量多贵 | glyph / px / op / KB |
-| meso | `meso/en/*`、`meso/images/*` | 打开一本真实书时，时间花在哪个阶段 | KB / glyph / px / page |
-| macro | `macro/epub/*`、`macro/book/*` | 产品动作（开书、首屏、滚动帧）够不够快、占多少内存 | frame / KB |
+| meso | `meso/en/*`、`meso/zh/*`、`meso/images/*` | 打开一本真实书时，时间花在哪个阶段 | KB / glyph / px / page |
+| macro | `macro/epub/*`、`macro/book/*`、`macro/zh/*` | 产品动作（开书、首屏、滚动帧、拖字号）够不够快、占多少内存 | frame / char / KB |
 
 meso 的每个阶段都属于一个 `group`，组里有一个 `total`。输出里的 `share` 就是
 该阶段占 `total` 的百分比：这就是成本分布，不用猜。
@@ -41,6 +41,18 @@ meso 的每个阶段都属于一个 `group`，组里有一个 `total`。输出�
 
 关闭 feature 时 `perf::scope` 内联成空操作，调用点不需要 `cfg`，wasm 与发布
 产物不进这段代码。多线程排版只统计调用线程。
+
+中英文各有一条 `meso` 流水线，阶段名逐项对齐，可以直接横着比：`meso/zh`
+用 `fixtures/zh-novel.epub` 第 1 章（散文，真实用字分布），
+`meso/zh/dense/paint-cold` 用第 2 章（稠密语料，一页几乎没有重复字形）——
+那是中文冷光栅的上界。字体是 `fixtures/font/zh.ttf`（文泉驿微米黑的子集，
+见 `fixtures/font/NOTICE-zh.md`）。
+
+两个中文夹具都不入库（和别的夹具一样）。`scripts/generate.sh` 生成：
+`fixtures/zh-novel.epub` 只用 Python 标准库；`zh.ttf` 需要
+`pip install fonttools`（`ZH_FONT_SRC` 可指定别的中文字体），
+因为要裁子集——用 5 MB 全集中文体会让 `meso/zh/font` 量的是字体解码而不是排版。
+缺夹具时 `scripts/bench.sh` 直接停下并给出这句提示，不会跑到一半才报错。
 
 `bytes` 与的时候由计数分配器给出：采样窗口内净存活的**峰值**（不是累计分配）。
 macro 还会输出 `Engine::memory_usage()` 的分解（IR、跨章缓存、图片、字体…），
@@ -124,10 +136,62 @@ push(out,
 3. **冷热分开**。首屏和稳态是两个数：`paint` 与 `paint-cold`、`shape/miss` 与
    `shape/hit` 都要有。
 
-## 7. 已暴露的问题（保持更新）
+## 7. 中文是另一本账
+
+同一台机器、同一个 `600×800` 页、同样 19px，`meso/en` 与 `meso/zh` 的对比
+（perf 档原始值，当归一化到 `en/total` 的 100%）：
+
+| | 英文（`en.epub` 第 1 章） | 中文（`zh-novel.epub` 第 1 章） |
+|---|---|---|
+| 字形数 / 不同字形 | 1,638 / **39** | 7,012 / **184** |
+| `layout` | 286 µs | 2,653 µs |
+| └ per glyph | 123 ns | **285 ns** |
+| `paint-cold` | 540 µs | 1,538 µs |
+| └ `glyph` 占比 | 96.6% | **98.4%** |
+| `paint`（暖） | 166 µs | 308 µs |
+| `total`（含 open/chapter/codec） | 1.17 ms | 4.68 ms |
+| 单字形冷光栅（`micro/raster` 同类） | ~1.0 µs / 16px | **6.4 µs / 19px** |
+
+四点结论：
+
+1. **光栅是绝对大头，而且汉字比拉丁贵 3 倍/像素**：`paint-cold/glyph` 98.4%，
+   19px 汉字 317 像素、20 ns/px。原因是复杂轮廓——一条扫描线几十条活动边，
+   `ab_glyph_rasterizer` 的边表步进是主要成本，SIMD 累积救不了短 span。
+   稠密章（`meso/zh/dense/paint-cold`）2.80 ms/页，是散文章的 1.8 倍：
+   用字越分散，冷启动越贵。
+2. **中文排版 per glyph 是英文的 2.3 倍**（285 vs 123 ns），`flow` 里
+   227 vs 85 ns/glyph。这里面只有约 30 ns 能归给 cmap（20k 条子表，16 ns/次，
+   每字符 2–3 次）。剩下的差距指向“每个字都是断行候选”这条路径，
+   是目前最大的一块**没人解释**的常数，值得单独查。
+3. **拖字号是中文阅读器的专属热路径**：`macro/zh/font-size-drag` 每步
+   **2.5 ms**（6 步 15 ms）。字号没有量化档位（`RasterKey` 用的是
+   `px.to_bits()`），滑杆每动一点就是一屏新字形。中文一屏 ~650 个字，
+   拉丁只有 ~40 个不同字形，所以这个成本几乎只有中文付。
+4. **首屏**：`macro/zh/first-screen` 2.5 ms，对比 `macro/epub/first-screen`
+   250 µs。渐进首屏对中文同样有效（排到一屏就停），但它救不了字形光栅——
+   一屏要见 200+ 个新汉字，这本来就是首次打开的固有成本。
+
+顺带确认的两件事：`macro/zh/scroll` 352 µs/帧，和英文的 370 µs 同量级
+（暖帧是面积受限，不是字形数受限）；`macro/zh/reopen` 0.6 ms，说明整章 IR +
+字形位图的持久化对中文更值钱（英文这笔账只有 1/6 大）。
+
+## 8. 已暴露的问题（保持更新）
 
 首轮基线已经指向几个明确方向。数字是 `perf` 档的原始 ns（不是归一化值）：
 
+- **中文 `flow` 每字 227 ns，是英文的 2.7 倍**，而 cmap 只能解释约 30 ns。
+  猜测是“每个字都是断行候选”让 `break_lines` 的候选/试排次数从“每 6 个字符
+  一次”变成“每字一次”，但还没验证。这是现在最大的、没有解释的常数。
+- **字号没有量化档位**：`RasterKey` 用 `px.to_bits()` 做键，拖字号滑杆每
+  0.02 倍就是一整屏新字形（`macro/zh/font-size-drag` 2.5 ms/步，中文专属）。
+  修法有两条：排版层把字号量化到 0.5 px 档（确定性不变，但会动 golden），
+  或者光栅层按档位取整后缩放（会糊，不推荐）。先量，再决定。
+- **中文冷首屏的固有成本**：一屏 200+ 个新汉字 × 6.4 µs ≈ 1.3 ms 光栅。
+  想把它压下去只有“字形位图跨会话复用”（已做）和“预生成字体子集/
+  atlas”（宿主侧）。光栅器换算法（signed-area coverage）能到 2–3×，
+  但汉字短 span 吃不到 SIMD 红利，别指望 10×。
+- **`meso/zh/dense/paint-cold` 是上界而不是常态**：2.80 ms/页，散文章 1.54 ms。
+  定预算时用散文那本，稠密那本单独当上界看着。
 - ~~**`decode_image_scaled` 名不副实**~~：PNG 现在是**流式**解压（16 KB 块）
   加逐行反滤波，边解边按目标尺寸区域平均：
   - 6 MP 缩放解码 100.5 → 31.4 ms（16.8 → 5.2 ns/px）；

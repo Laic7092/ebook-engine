@@ -172,6 +172,16 @@ if [ "$WITH_CJK" = 1 ] && { [ "$FORCE" = 1 ] || [ ! -s "$ROOT/web/cjk.woff2" ]; 
 		echo "下载到的不是 WOFF2 文件，已删除" >&2
 		exit 1
 	fi
+
+	# 基准用的中文子集字体（不入库）：只保留 fixtures/zh_chars.py 里的字。
+	# 用子集而不是 5 MB 全集，是为了让 meso/zh 量的是排版与光栅，不是字体解码。
+	if "$PYTHON" -c "import fontTools" 2>/dev/null; then
+		say "生成中文基准字体 fixtures/font/zh.ttf"
+		"$PYTHON" fixtures/make_zh_font.py || true
+	elif [ ! -s "$ROOT/fixtures/font/zh.ttf" ]; then
+		say "跳过 fixtures/font/zh.ttf：需要 fonttools（pip install fonttools），"
+		say "  或用 ZH_FONT_SRC 指定系统里的中文字体。没有它，bench 的 meso/zh 与 macro/zh 无法运行。"
+	fi
 fi
 
 # ---------------------------------------------------------------- Unicode / 断字
@@ -204,8 +214,10 @@ if [ "$WEB_ONLY" = 0 ]; then
 	"$PYTHON" fixtures/make_epub.py
 	"$PYTHON" fixtures/make_en_epub.py
 	"$PYTHON" fixtures/make_zh_epub.py
+	"$PYTHON" fixtures/make_zh_novel.py
 	"$PYTHON" fixtures/make_images_epub.py
 	"$PYTHON" fixtures/make_misc_epubs.py
+
 fi
 
 # ---------------------------------------------------------------- Web 图标

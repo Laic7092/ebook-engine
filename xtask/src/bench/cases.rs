@@ -56,7 +56,7 @@ impl ebook_ir::Store for BenchStore {
 #[derive(Debug)]
 pub struct Outcome {
     pub name: String,
-    pub group: &'static str,
+    pub group: String,
     pub total: bool,
     pub unit: &'static str,
     pub units: f64,
@@ -68,11 +68,13 @@ pub struct Outcome {
 pub fn collect() -> Result<Vec<Outcome>, String> {
     let mut out = Vec::new();
     meso_en(&mut out)?;
+    meso_zh(&mut out)?;
     meso_images(&mut out)?;
     micro_font(&mut out)?;
     micro_codec(&mut out)?;
     micro_image(&mut out)?;
     macro_engine(&mut out)?;
+    macro_zh(&mut out)?;
     Ok(out)
 }
 
@@ -86,8 +88,8 @@ fn add(out: &mut Vec<Outcome>, o: Outcome) {
 
 fn push(
     out: &mut Vec<Outcome>,
-    name: &'static str,
-    group: &'static str,
+    name: &str,
+    group: &str,
     total: bool,
     unit: &'static str,
     units: f64,
@@ -97,7 +99,7 @@ fn push(
         out,
         Outcome {
             name: String::from(name),
-            group,
+            group: String::from(group),
             total,
             unit,
             units,
@@ -115,7 +117,7 @@ fn push(
 fn add_phases(
     out: &mut Vec<Outcome>,
     prefix: &str,
-    group: &'static str,
+    group: &str,
     total: Summary,
     phases: &[(&str, Summary)],
     unit: &'static str,
@@ -126,7 +128,7 @@ fn add_phases(
         covered = covered.saturating_add(summary.p50);
         out.push(Outcome {
             name: format!("{prefix}/{label}"),
-            group,
+            group: String::from(group),
             total: false,
             unit,
             units,
@@ -146,7 +148,7 @@ fn add_phases(
         };
         out.push(Outcome {
             name: format!("{prefix}/other"),
-            group,
+            group: String::from(group),
             total: false,
             unit,
             units,
@@ -157,7 +159,7 @@ fn add_phases(
     }
     out.push(Outcome {
         name: format!("{prefix}/total"),
-        group,
+        group: String::from(group),
         total: true,
         unit,
         units,
@@ -222,19 +224,25 @@ impl Resources for FontsOnly<'_> {
     }
 }
 
-fn meso_en(out: &mut Vec<Outcome>) -> Result<(), String> {
-    let epub = read("fixtures/en.epub")?;
-    let font_bytes = read("fixtures/font/test.ttf")?;
+fn meso_doc(
+    out: &mut Vec<Outcome>,
+    group: &str,
+    book: &str,
+    font: &str,
+    chapter: usize,
+) -> Result<(), String> {
+    let epub = read(book)?;
+    let font_bytes = read(font)?;
     let mut src = MemorySource::new();
-    src.insert("en.epub", epub.clone());
-    let opened = ebook_format::open(&src).map_err(|e| format!("en.epub: {e:?}"))?;
+    src.insert(book, epub.clone());
+    let opened = ebook_format::open(&src).map_err(|e| format!("{book}: {e:?}"))?;
     let doc = opened
-        .chapter(&src, 0)
-        .map_err(|e| format!("en.epub chapter: {e:?}"))?;
+        .chapter(&src, chapter)
+        .map_err(|e| format!("{book} chapter: {e:?}"))?;
     let mut fonts = FontBook::new();
-    fonts
+    let fid = fonts
         .add(font_bytes.clone())
-        .ok_or_else(|| String::from("fixtures/font/test.ttf: parse failed"))?;
+        .ok_or_else(|| format!("{font}: parse failed"))?;
     let c = constraint();
     let ir = {
         let env = LayoutEnv {
@@ -245,7 +253,7 @@ fn meso_en(out: &mut Vec<Outcome>) -> Result<(), String> {
     };
     let stats = ir.stats_with_doc(&doc);
     let encoded = codec::to_bytes(&ir).map_err(|e| format!("encode: {e:?}"))?;
-    let page = ir.page(0).ok_or_else(|| String::from("en.epub: no page"))?;
+    let page = ir.page(0).ok_or_else(|| format!("{book}: no page"))?;
     let mut surface = RgbaSurface::from_page(page);
     let pixels = (surface.width() * surface.height()) as f64;
 
@@ -257,8 +265,8 @@ fn meso_en(out: &mut Vec<Outcome>) -> Result<(), String> {
 
     push(
         out,
-        "meso/en/open",
-        "meso/en",
+        &format!("{group}/open"),
+        group,
         false,
         "KB",
         kb,
@@ -268,8 +276,8 @@ fn meso_en(out: &mut Vec<Outcome>) -> Result<(), String> {
     );
     push(
         out,
-        "meso/en/chapter",
-        "meso/en",
+        &format!("{group}/chapter"),
+        group,
         false,
         "KB text",
         text_bytes / 1024.0,
@@ -279,8 +287,8 @@ fn meso_en(out: &mut Vec<Outcome>) -> Result<(), String> {
     );
     push(
         out,
-        "meso/en/font",
-        "meso/en",
+        &format!("{group}/font"),
+        group,
         false,
         "KB",
         font_kb,
@@ -299,8 +307,8 @@ fn meso_en(out: &mut Vec<Outcome>) -> Result<(), String> {
     });
     push(
         out,
-        "meso/en/layout",
-        "meso/en",
+        &format!("{group}/layout"),
+        group,
         false,
         "glyph",
         glyphs,
@@ -314,8 +322,8 @@ fn meso_en(out: &mut Vec<Outcome>) -> Result<(), String> {
     flow_exclusive.max = flow_exclusive.max.saturating_sub(shape.max);
     add_phases(
         out,
-        "meso/en/layout",
-        "meso/en/layout",
+        &format!("{group}/layout"),
+        &format!("{group}/layout"),
         layout_total,
         &[
             ("flow", flow_exclusive),
@@ -329,8 +337,8 @@ fn meso_en(out: &mut Vec<Outcome>) -> Result<(), String> {
     );
     push(
         out,
-        "meso/en/layout-cold",
-        "meso/en",
+        &format!("{group}/layout-cold"),
+        group,
         false,
         "glyph",
         glyphs,
@@ -345,8 +353,8 @@ fn meso_en(out: &mut Vec<Outcome>) -> Result<(), String> {
     );
     push(
         out,
-        "meso/en/encode",
-        "meso/en",
+        &format!("{group}/encode"),
+        group,
         false,
         "KB IR",
         ir_bytes / 1024.0,
@@ -356,8 +364,8 @@ fn meso_en(out: &mut Vec<Outcome>) -> Result<(), String> {
     );
     push(
         out,
-        "meso/en/decode",
-        "meso/en",
+        &format!("{group}/decode"),
+        group,
         false,
         "KB IR",
         ir_bytes / 1024.0,
@@ -369,8 +377,8 @@ fn meso_en(out: &mut Vec<Outcome>) -> Result<(), String> {
         let mut res = FontsOnly { fonts: &fonts };
         push(
             out,
-            "meso/en/paint",
-            "meso/en",
+            &format!("{group}/paint"),
+            group,
             false,
             "px",
             pixels,
@@ -389,8 +397,8 @@ fn meso_en(out: &mut Vec<Outcome>) -> Result<(), String> {
         });
         push(
             out,
-            "meso/en/paint-cold",
-            "meso/en",
+            &format!("{group}/paint-cold"),
+            group,
             false,
             "px",
             pixels,
@@ -398,8 +406,8 @@ fn meso_en(out: &mut Vec<Outcome>) -> Result<(), String> {
         );
         add_phases(
             out,
-            "meso/en/paint-cold",
-            "meso/en/paint-cold",
+            &format!("{group}/paint-cold"),
+            &format!("{group}/paint-cold"),
             paint_total,
             &[
                 ("glyph", paint_phases[Phase::Glyph.index()]),
@@ -432,8 +440,8 @@ fn meso_en(out: &mut Vec<Outcome>) -> Result<(), String> {
     };
     let alloc = super::alloc_stats(&mut run_total);
     let mut total = Outcome {
-        name: String::from("meso/en/total"),
-        group: "meso/en",
+        name: format!("{group}/total"),
+        group: String::from(group),
         total: true,
         unit: "page",
         units: 1.0,
@@ -443,6 +451,17 @@ fn meso_en(out: &mut Vec<Outcome>) -> Result<(), String> {
             ("nodes", stats.nodes.to_string()),
             ("lines", stats.lines.to_string()),
             ("glyphs", stats.glyphs.to_string()),
+            ("chars", doc.text.chars().count().to_string()),
+            (
+                "distinct",
+                doc.text
+                    .chars()
+                    .filter(|ch| !ch.is_whitespace())
+                    .map(|ch| TextMeasurer::glyph_id(&fonts, ch, fid))
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    .to_string(),
+            ),
             ("ops", stats.ops.to_string()),
             ("ir_bytes", encoded.len().to_string()),
             ("layout_bytes", stats.layout_bytes.to_string()),
@@ -452,6 +471,93 @@ fn meso_en(out: &mut Vec<Outcome>) -> Result<(), String> {
     };
     total.counters.push(("pages", stats.pages.to_string()));
     add(out, total);
+    Ok(())
+}
+
+/// 英文书的整条流水线。
+fn meso_en(out: &mut Vec<Outcome>) -> Result<(), String> {
+    meso_doc(
+        out,
+        "meso/en",
+        "fixtures/en.epub",
+        "fixtures/font/test.ttf",
+        0,
+    )
+}
+
+/// 中文书的整条流水线。
+///
+/// 第 1 章是散文（真实用字分布）；`zh-novel.epub` 其余 7 章是稠密语料，
+/// 一页几乎没有重复字形，那是中文冷光栅的上界，需要时单独取一章看。
+fn meso_zh(out: &mut Vec<Outcome>) -> Result<(), String> {
+    if !std::path::Path::new("fixtures/font/zh.ttf").exists() {
+        return Err(String::from(
+            "中文夹具缺失：跑 scripts/generate.sh（需要 fonttools 或 ZH_FONT_SRC）",
+        ));
+    }
+    meso_doc(
+        out,
+        "meso/zh",
+        "fixtures/zh-novel.epub",
+        "fixtures/font/zh.ttf",
+        0,
+    )?;
+    meso_zh_dense(out)
+}
+
+/// 稠密章：一页几乎没有重复字形（真实小说一页约 250 个不同字，这里 600 多）。
+///
+/// 只量冷首屏。它和 `meso/zh` 的差就是“用字分散度”这一项的影响，中文冷启动
+/// 的上界在这里看得见——不用等一本真的诗集来暴露。
+fn meso_zh_dense(out: &mut Vec<Outcome>) -> Result<(), String> {
+    let epub = read("fixtures/zh-novel.epub")?;
+    let font_bytes = read("fixtures/font/zh.ttf")?;
+    let mut src = MemorySource::new();
+    src.insert("zh-novel.epub", epub);
+    let opened = ebook_format::open(&src).map_err(|e| format!("zh-novel.epub: {e:?}"))?;
+    let doc = opened
+        .chapter(&src, 1)
+        .map_err(|e| format!("zh-novel.epub chapter 1: {e:?}"))?;
+    let mut fonts = FontBook::new();
+    let fid = fonts
+        .add(font_bytes)
+        .ok_or_else(|| String::from("fixtures/font/zh.ttf: parse failed"))?;
+    let ir = {
+        let env = LayoutEnv {
+            measurer: &fonts,
+            resources: &NoImageSizes,
+        };
+        Layout::new().layout(&doc, &env, &constraint())
+    };
+    let page = ir
+        .page(0)
+        .ok_or_else(|| String::from("zh-novel.epub: no page"))?;
+    let mut surface = RgbaSurface::from_page(page);
+    let pixels = (surface.width() * surface.height()) as f64;
+    let mut res = FontsOnly { fonts: &fonts };
+    push(
+        out,
+        "meso/zh/dense/paint-cold",
+        "meso/zh/dense",
+        false,
+        "px",
+        pixels,
+        measure(LIGHT, || {
+            fonts.clear_caches();
+            surface.render_page(&ir, 0, &mut res).expect("paint");
+            black_box(surface.pixel(0, 0));
+        }),
+    );
+    out.last_mut().expect("dense").counters.push((
+        "distinct",
+        doc.text
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .map(|ch| TextMeasurer::glyph_id(&fonts, ch, fid))
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            .to_string(),
+    ));
     Ok(())
 }
 
@@ -717,7 +823,7 @@ fn meso_images(out: &mut Vec<Outcome>) -> Result<(), String> {
         out,
         Outcome {
             name: String::from("meso/images/total"),
-            group: "meso/images",
+            group: String::from("meso/images"),
             total: true,
             unit: "page",
             units: 1.0,
@@ -1027,7 +1133,7 @@ fn macro_engine(out: &mut Vec<Outcome>) -> Result<(), String> {
     };
     let mut row = Outcome {
         name: String::from("macro/epub/first-screen"),
-        group: "macro/epub",
+        group: String::from("macro/epub"),
         total: false,
         unit: "frame",
         units: 1.0,
@@ -1167,7 +1273,7 @@ fn macro_engine(out: &mut Vec<Outcome>) -> Result<(), String> {
     let usage = engine.memory_usage();
     let mut row = Outcome {
         name: String::from("macro/book/scroll"),
-        group: "macro/book",
+        group: String::from("macro/book"),
         total: false,
         unit: "frame",
         units: 1.0,
@@ -1186,6 +1292,198 @@ fn macro_engine(out: &mut Vec<Outcome>) -> Result<(), String> {
     row.counters.push(("frame_px", (480 * 800).to_string()));
     add(out, row);
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 中文：产品动作
+// ---------------------------------------------------------------------------
+
+/// 中文不是“换一本书”：字形成本高、用字分散、字号是最常改的设置。
+/// 这三个用例分别盯首屏、滚动帧、拖字号。
+fn macro_zh(out: &mut Vec<Outcome>) -> Result<(), String> {
+    let font_bytes = read("fixtures/font/zh.ttf")?;
+    let epub = read("fixtures/zh-novel.epub")?;
+    // 正文从夹具里取：字和子集字体是同一套生成脚本产出的，不会出现缺字方框。
+    let text0 = zh_chapter_text(&epub, 0)?;
+    let text1 = zh_chapter_text(&epub, 1)?;
+
+    let open = || {
+        let mut engine = Engine::open(epub.clone(), "zh-novel.epub").expect("open");
+        engine.register_font(font_bytes.clone()).expect("font");
+        engine
+    };
+
+    let first_screen = || {
+        let mut engine = open();
+        engine
+            .flow_begin(Viewport::new(480.0, 800.0), Style::default())
+            .expect("flow");
+        let bitmap = engine
+            .flow_tile(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
+            .expect("tile");
+        black_box((bitmap.width, bitmap.height, bitmap.rgba.len()));
+    };
+    let mut row = Outcome {
+        name: String::from("macro/zh/first-screen"),
+        group: String::from("macro/zh"),
+        total: false,
+        unit: "frame",
+        units: 1.0,
+        summary: measure(
+            Cfg {
+                iters: 7,
+                warmup: 1,
+                reps: 1,
+            },
+            first_screen,
+        ),
+        bytes: Some(peak_bytes(first_screen)),
+        counters: Vec::new(),
+    };
+    row.counters.push(("frame_px", (480 * 800).to_string()));
+    add(out, row);
+
+    // 重开：整章 IR + 字形位图都从 store 回来。中文的这笔账比英文大一个量级。
+    let store = Arc::new(BenchStore::default());
+    let reopen = || {
+        let mut engine = Engine::new_book("bench");
+        engine.set_store(Some(store.clone()));
+        engine.register_font(font_bytes.clone()).expect("font");
+        for (index, text) in [&text0, &text1].into_iter().enumerate() {
+            engine
+                .append_chapter(&format!("chapter {index}"), text)
+                .expect("append");
+        }
+        engine
+            .flow_begin(Viewport::new(480.0, 800.0), Style::default())
+            .expect("flow");
+        engine
+            .layout_flow(0, Viewport::new(480.0, 800.0), Style::default())
+            .expect("layout_flow");
+        black_box(engine.store_stats());
+        let bitmap = engine
+            .flow_tile(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
+            .expect("tile");
+        black_box(bitmap.rgba.len());
+    };
+    push(
+        out,
+        "macro/zh/reopen",
+        "macro/zh",
+        false,
+        "char",
+        text0.chars().count() as f64,
+        measure(
+            Cfg {
+                iters: 5,
+                warmup: 1,
+                reps: 1,
+            },
+            reopen,
+        ),
+    );
+
+    // 滚动帧：预热后逐帧计时，p90 就是“会不会掉帧”。
+    // 用一个 2.8 万字的长章，40 帧 × 400px 不会跨章——跨章会触发整章实测，
+    // 那是另一件事（`meso/zh/layout` 里量着），不该混进“一帧多少钱”。
+    let mut engine = Engine::new_book("bench");
+    engine.register_font(font_bytes.clone())?;
+    let long = text0.repeat(4);
+    for index in 0..2 {
+        engine
+            .append_chapter(&format!("chapter {index}"), &long)
+            .map_err(|e| format!("append_chapter: {e:?}"))?;
+    }
+    engine
+        .flow_begin(Viewport::new(480.0, 800.0), Style::default())
+        .map_err(|e| format!("flow_begin: {e:?}"))?;
+    let first = engine
+        .flow_tile(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
+        .map_err(|e| format!("tile: {e:?}"))?;
+    black_box((first.width, first.height, first.rgba.len()));
+    engine
+        .flow_prefetch(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0)
+        .map_err(|e| format!("prefetch: {e:?}"))?;
+
+    let mut frames = Vec::new();
+    let mut y = 0.0f32;
+    for _ in 0..40 {
+        let start = std::time::Instant::now();
+        let bitmap = engine
+            .flow_tile(FlowPos { spine: 0, y }, 800.0, 1.0, 0, 0, false)
+            .map_err(|e| format!("tile: {e:?}"))?;
+        frames.push(start.elapsed().as_nanos() as u64);
+        black_box(bitmap.rgba.len());
+        y += 400.0;
+    }
+    let usage = engine.memory_usage();
+    let mut row = Outcome {
+        name: String::from("macro/zh/scroll"),
+        group: String::from("macro/zh"),
+        total: false,
+        unit: "frame",
+        units: 1.0,
+        summary: super::stats::summarize(&frames),
+        bytes: None,
+        counters: vec![
+            ("frames", frames.len().to_string()),
+            ("layout_bytes", usage.layout_bytes.to_string()),
+            ("flow_bytes", usage.flow_bytes.to_string()),
+            ("font_bytes", usage.font_bytes.to_string()),
+            ("total_bytes", usage.total_bytes.to_string()),
+        ],
+    };
+    row.counters.push(("frame_px", (480 * 800).to_string()));
+    add(out, row);
+
+    // 拖字号：中文阅读器最常改的设置。每步都是一屏新排版 + 新字形。
+    // 字号目前没有量化档位，所以每一步都会重建这一屏的全部字形位图。
+    let steps = 6;
+    let drag = || {
+        let mut engine = open();
+        for step in 0..steps {
+            let style = Style {
+                font_scale: 1.0 + step as f32 * 0.02,
+                ..Style::default()
+            };
+            engine
+                .flow_begin(Viewport::new(480.0, 800.0), style)
+                .expect("flow_begin");
+            let bitmap = engine
+                .flow_tile(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
+                .expect("tile");
+            black_box(bitmap.rgba.len());
+        }
+    };
+    push(
+        out,
+        "macro/zh/font-size-drag",
+        "macro/zh",
+        false,
+        "step",
+        steps as f64,
+        measure(
+            Cfg {
+                iters: 5,
+                warmup: 1,
+                reps: 1,
+            },
+            drag,
+        ),
+    );
+    Ok(())
+}
+
+/// 取中文基准书某一章的正文。`append_chapter` 要的是纯文本，排版要的是
+/// `StyledDoc`，这里统一从格式层取，保证和夹具里的字完全一致。
+fn zh_chapter_text(epub: &[u8], index: usize) -> Result<String, String> {
+    let mut src = MemorySource::new();
+    src.insert("zh-novel.epub", epub.to_vec());
+    let opened = ebook_format::open(&src).map_err(|e| format!("zh-novel.epub: {e:?}"))?;
+    let doc = opened
+        .chapter(&src, index)
+        .map_err(|e| format!("zh-novel.epub chapter {index}: {e:?}"))?;
+    Ok(doc.text.clone())
 }
 
 // ---------------------------------------------------------------------------

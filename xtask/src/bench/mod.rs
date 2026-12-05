@@ -265,7 +265,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
     let mut totals = std::collections::BTreeMap::new();
     for case in &selected {
         if case.total {
-            totals.insert(case.group, case.summary.p50 as f64);
+            totals.insert(case.group.as_str(), case.summary.p50 as f64);
         }
     }
 
@@ -284,7 +284,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
             0.0
         };
         let share = totals
-            .get(&case.group)
+            .get(case.group.as_str())
             .filter(|total| **total > 0.0)
             .map(|total| ns as f64 * 100.0 / total);
         let bytes = case.bytes.filter(|bytes| *bytes > 0);
@@ -315,7 +315,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
 fn print_table(
     selected: &[&cases::Outcome],
     calib: u64,
-    totals: &std::collections::BTreeMap<&'static str, f64>,
+    totals: &std::collections::BTreeMap<&str, f64>,
 ) {
     let width = selected
         .iter()
@@ -329,7 +329,7 @@ fn print_table(
     );
     for case in selected {
         let share = totals
-            .get(&case.group)
+            .get(case.group.as_str())
             .filter(|total| **total > 0.0)
             .map(|total| format!("{:.1}%", case.summary.p50 as f64 * 100.0 / total))
             .unwrap_or_default();

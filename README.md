@@ -230,6 +230,7 @@ scripts/setup.sh --skip-cjk      # 不下 5 MB 的中文字体
 scripts/generate.sh              # 只重建生成资源；--force / --skip-cjk / --skip-web
 scripts/generate.sh --skip-web   # CI：不生成图标/启动图和中文字体
 scripts/check.sh                 # fmt + clippy(-D warnings) + test + xtask all
+# bench 需要中文夹具：generate.sh 会做 zh-novel.epub 与 zh.ttf（后者要 fonttools 或 ZH_FONT_SRC）
 scripts/bench.sh                 # 查预算；有本地基线时再做 A/B
 scripts/bench.sh --save          # 记录本机基线（不入库）
 scripts/bench.sh --list          # 列出用例与单位

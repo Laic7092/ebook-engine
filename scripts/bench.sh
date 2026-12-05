@@ -69,6 +69,18 @@ if ((list)); then
 	exec cargo run --profile "$profile" -q -p xtask -- bench --list
 fi
 
+# 中文用例的夹具（书 + 子集字体）不入库；缺了就别跑到一半才报错。
+if [[ -z $filter || $filter == *meso* || $filter == *zh* || $filter == *macro* ]]; then
+	missing=()
+	[[ -s fixtures/zh-novel.epub ]] || missing+=("fixtures/zh-novel.epub")
+	[[ -s fixtures/font/zh.ttf ]] || missing+=("fixtures/font/zh.ttf")
+	if ((${#missing[@]} > 0)); then
+		echo "error: 缺中文夹具 ${missing[*]}" >&2
+		echo "       跑 scripts/generate.sh（zh.ttf 需要 fonttools 或 ZH_FONT_SRC）" >&2
+		exit 1
+	fi
+fi
+
 if [[ ! $count =~ ^[1-9][0-9]*$ ]]; then
 	echo "error: BENCH_COUNT 必须是正整数" >&2
 	exit 2
