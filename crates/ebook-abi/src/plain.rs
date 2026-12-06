@@ -24,9 +24,9 @@
 //!
 //! 平台侧只读它：iOS 包成 `CGImage`，GTK 包成 `GdkMemoryTexture`。
 //!
-//! 连续流（`eb_plain_flow_begin`）：位置是 `(spine, y)` 的章内坐标；章高由
-//! `eb_plain_flow_chapter` 实测，全书总高只是滚动条用的估计值。跨章瓦片
-//! （`eb_plain_flow_tile` / `_tile_bytes`）、命中、行/锚点换算都由引擎给，
+//! 连续流（`eb_plain_view_begin`）：位置是 `(spine, y)` 的章内坐标；章高由
+//! `eb_plain_view_chapter` 实测，全书总高只是滚动条用的估计值。跨章瓦片
+//! （`eb_plain_view_tile` / `_tile_bytes`）、命中、行/锚点换算都由引擎给，
 //! 宿主不用自己维护“章节 top 表”，也不用把位置存成全书 `y`。
 //!
 //! 所有出位图的入口都收 `ink` / `paper`，是 `0xRRGGBBAA`：`ink == 0` 不修正墨色，
@@ -56,14 +56,14 @@ pub const EB_STRUCT_PAGE_INFO: u32 = 1;
 pub const EB_STRUCT_LOC: u32 = 2;
 pub const EB_STRUCT_SELECTION_RECT: u32 = 3;
 pub const EB_STRUCT_LINK: u32 = 4;
-pub const EB_STRUCT_FLOW_POS: u32 = 5;
-pub const EB_STRUCT_FLOW_CHAPTER: u32 = 6;
+pub const EB_STRUCT_VIEW_POS: u32 = 5;
+pub const EB_STRUCT_VIEW_CHAPTER: u32 = 6;
 pub const EB_STRUCT_METADATA: u32 = 7;
 pub const EB_STRUCT_IMAGE_INFO: u32 = 8;
 pub const EB_STRUCT_LAYOUT_OPTIONS: u32 = 9;
-pub const EB_STRUCT_FLOW_TILE_OPTIONS: u32 = 10;
+pub const EB_STRUCT_VIEW_TILE_OPTIONS: u32 = 10;
 pub const EB_STRUCT_SELECTION: u32 = 11;
-pub const EB_STRUCT_FLOW_HIT: u32 = 12;
+pub const EB_STRUCT_VIEW_HIT: u32 = 12;
 
 pub const EB_CAP_EPUB: u32 = 1;
 pub const EB_CAP_TXT: u32 = 2;
@@ -77,6 +77,8 @@ pub const EB_CAP_FONTS: u32 = 16;
 pub struct EbPageInfo {
     /// 1 有，0 没有。
     pub ok: i32,
+    /// 页顶在章内流坐标里的位置。
+    pub start: f32,
     /// 内容盒的宽高（点），不含留白。
     pub width: f32,
     pub height: f32,
@@ -158,7 +160,7 @@ pub struct EbMetadata {
     pub cover_href: *const c_char,
 }
 
-/// 一次排版/flow 会话的全部参数。`size` 由宿主填 `sizeof(EbLayoutOptions)`，
+/// 一次排版/view 会话的全部参数。`size` 由宿主填 `sizeof(EbLayoutOptions)`，
 /// `version` 填 `EB_LAYOUT_OPTIONS_VERSION`；以后加字段只增大 `size`。
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -189,7 +191,7 @@ pub const EB_LAYOUT_OPTIONS_VERSION: u32 = 2;
 /// 连续滚动的位置：章 + 章内流坐标（点）。
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct EbFlowPos {
+pub struct EbViewPos {
     pub spine: u32,
     pub y: f32,
 }
@@ -197,7 +199,7 @@ pub struct EbFlowPos {
 /// 连续滚动的一章。`estimated == 0` 时 `height` 是实测值。
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct EbFlowChapter {
+pub struct EbViewChapter {
     /// 1 这一章排好了；0 排不出来（`height` 按 0 计）。
     pub ok: i32,
     pub spine: u32,
@@ -209,7 +211,7 @@ pub struct EbFlowChapter {
 /// 连续滚动的命中。`ok == 0` 表示没有命中。
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct EbFlowHit {
+pub struct EbViewHit {
     pub ok: i32,
     pub spine: u32,
     pub line: u32,
@@ -218,14 +220,14 @@ pub struct EbFlowHit {
     pub y: f32,
 }
 
-/// 画一屏 flow 的参数。
+/// 画一屏 view 的参数。
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct EbFlowTileOptions {
+pub struct EbViewTileOptions {
     pub size: u32,
     pub version: u32,
     /// 视口顶边在章内的位置。
-    pub pos: EbFlowPos,
+    pub pos: EbViewPos,
     /// 视口高（点）。
     pub height: f32,
     /// 设备像素比。
@@ -239,7 +241,7 @@ pub struct EbFlowTileOptions {
     pub skip_images: bool,
 }
 
-pub const EB_FLOW_TILE_OPTIONS_VERSION: u32 = 1;
+pub const EB_VIEW_TILE_OPTIONS_VERSION: u32 = 1;
 
 /// 当前章的一张图片。`id` 就是 `eb_plain_image_full_write` / `_bytes` 的入参。
 #[repr(C)]
@@ -296,7 +298,7 @@ fn with_engine<T>(
 }
 
 /// 同 [`with_engine`]，但把句柄上的换代计数交给闭包：长任务（画一块带子）
-/// 带走开始时的计数，宿主中途 `eb_plain_flow_cancel` 一下，它就能在解下一
+/// 带走开始时的计数，宿主中途 `eb_plain_view_cancel` 一下，它就能在解下一
 /// 张图之前收工，锁不必替一块没人要的带子握到画完。
 fn with_engine_cancellable<T>(
     engine: *mut EbEngine,
@@ -489,16 +491,16 @@ pub extern "C" fn eb_plain_chapter_rev(engine: *mut EbEngine, spine: u32) -> u64
     .unwrap_or(0)
 }
 
-/// 导出高度索引到 `path`。返回写入字节数；-1 没有 flow 配置/句柄错，-3 写失败。
+/// 导出高度索引到 `path`。返回写入字节数；-1 没有 view 配置/句柄错，-3 写失败。
 #[no_mangle]
-pub extern "C" fn eb_plain_flow_index_write(engine: *mut EbEngine, path: *const c_char) -> i32 {
+pub extern "C" fn eb_plain_view_index_write(engine: *mut EbEngine, path: *const c_char) -> i32 {
     guard(|| {
         let Some(path) = c_path(path) else {
             return -1;
         };
-        let bytes = with_engine(engine, |engine| engine.flow_index_export().ok());
+        let bytes = with_engine(engine, |engine| engine.view_index_export().ok());
         let Some(Some(bytes)) = bytes else {
-            crate::set_last_error("还没有 flow 配置");
+            crate::set_last_error("还没有 view 配置");
             return -1;
         };
         if let Err(error) = std::fs::write(&path, bytes.as_slice()) {
@@ -511,7 +513,7 @@ pub extern "C" fn eb_plain_flow_index_write(engine: *mut EbEngine, path: *const 
 
 /// 从 `path` 导入高度索引。1 成功，0 键/章数不匹配或文件不可读，-1 句柄/参数错。
 #[no_mangle]
-pub extern "C" fn eb_plain_flow_index_read(engine: *mut EbEngine, path: *const c_char) -> i32 {
+pub extern "C" fn eb_plain_view_index_read(engine: *mut EbEngine, path: *const c_char) -> i32 {
     guard(|| {
         let Some(path) = c_path(path) else {
             return -1;
@@ -519,7 +521,7 @@ pub extern "C" fn eb_plain_flow_index_read(engine: *mut EbEngine, path: *const c
         let Ok(bytes) = std::fs::read(&path) else {
             return 0;
         };
-        match with_engine(engine, |engine| engine.flow_index_import(&bytes)) {
+        match with_engine(engine, |engine| engine.view_index_import(&bytes)) {
             None => -1,
             Some(Ok(true)) => 1,
             Some(Ok(false)) => 0,
@@ -1025,6 +1027,7 @@ pub extern "C" fn eb_plain_page_count(engine: *mut EbEngine) -> u32 {
 pub extern "C" fn eb_plain_page_info(engine: *mut EbEngine, page: u32) -> EbPageInfo {
     let none = EbPageInfo {
         ok: 0,
+        start: 0.0,
         width: 0.0,
         height: 0.0,
         progress: -1.0,
@@ -1032,6 +1035,7 @@ pub extern "C" fn eb_plain_page_info(engine: *mut EbEngine, page: u32) -> EbPage
     with_engine(engine, |engine| {
         engine.page(page).map_or(none, |item| EbPageInfo {
             ok: 1,
+            start: item.start,
             width: item.width,
             height: item.height,
             progress: item.progress,
@@ -1042,14 +1046,14 @@ pub extern "C" fn eb_plain_page_info(engine: *mut EbEngine, page: u32) -> EbPage
 
 // ---------------------------------------------------------------- 连续滚动
 
-/// 开始/重设 flow：设置 viewport/style，建立全章高度估计。不排版任何章。
+/// 开始/重设 view：设置 viewport/style，建立全章高度估计。不排版任何章。
 ///
 /// 返回章节数（>=1）；-1 句柄/参数错，-2 空书。
 ///
 /// # Safety
 /// `options` 必须可读至少 `size` 字节。
 #[no_mangle]
-pub unsafe extern "C" fn eb_plain_flow_begin(
+pub unsafe extern "C" fn eb_plain_view_begin(
     engine: *mut EbEngine,
     options: *const EbLayoutOptions,
 ) -> i32 {
@@ -1058,7 +1062,7 @@ pub unsafe extern "C" fn eb_plain_flow_begin(
             return -1;
         };
         let (viewport, style) = viewport_style(options);
-        match with_engine(engine, |core| core.flow_begin(viewport, style)) {
+        match with_engine(engine, |core| core.view_begin(viewport, style)) {
             Some(Ok(count)) => count as i32,
             Some(Err(error)) => {
                 crate::set_last_error(format!("{error:?}"));
@@ -1069,24 +1073,24 @@ pub unsafe extern "C" fn eb_plain_flow_begin(
     })
 }
 
-/// 书的章节数（flow 的章下标范围就是它）。
+/// 书的章节数（view 的章下标范围就是它）。
 #[no_mangle]
-pub extern "C" fn eb_plain_flow_chapter_count(engine: *mut EbEngine) -> u32 {
+pub extern "C" fn eb_plain_view_chapter_count(engine: *mut EbEngine) -> u32 {
     with_engine(engine, |core| core.chapter_count() as u32).unwrap_or(0)
 }
 
 /// 实测一章的内容高度。会排版这一章。
 #[no_mangle]
-pub extern "C" fn eb_plain_flow_chapter(engine: *mut EbEngine, spine: u32) -> EbFlowChapter {
-    let none = EbFlowChapter {
+pub extern "C" fn eb_plain_view_chapter(engine: *mut EbEngine, spine: u32) -> EbViewChapter {
+    let none = EbViewChapter {
         ok: 0,
         spine,
         height: 0.0,
         estimated: 0,
     };
-    with_engine(engine, |core| core.flow_chapter(spine as usize))
+    with_engine(engine, |core| core.view_chapter(spine as usize))
         .and_then(Result::ok)
-        .map_or(none, |chapter| EbFlowChapter {
+        .map_or(none, |chapter| EbViewChapter {
             ok: chapter.ok as i32,
             spine: chapter.spine,
             height: chapter.height,
@@ -1096,16 +1100,16 @@ pub extern "C" fn eb_plain_flow_chapter(engine: *mut EbEngine, spine: u32) -> Eb
 
 /// 一章的估计高度；不排版。
 #[no_mangle]
-pub extern "C" fn eb_plain_flow_estimate(engine: *mut EbEngine, spine: u32) -> EbFlowChapter {
-    let none = EbFlowChapter {
+pub extern "C" fn eb_plain_view_estimate(engine: *mut EbEngine, spine: u32) -> EbViewChapter {
+    let none = EbViewChapter {
         ok: 0,
         spine,
         height: 0.0,
         estimated: 1,
     };
-    with_engine(engine, |core| core.flow_estimate(spine as usize))
+    with_engine(engine, |core| core.view_estimate(spine as usize))
         .and_then(Result::ok)
-        .map_or(none, |chapter| EbFlowChapter {
+        .map_or(none, |chapter| EbViewChapter {
             ok: chapter.ok as i32,
             spine: chapter.spine,
             height: chapter.height,
@@ -1115,26 +1119,26 @@ pub extern "C" fn eb_plain_flow_estimate(engine: *mut EbEngine, spine: u32) -> E
 
 /// 全书估计总高（滚动条 contentSize）。不排整本书。
 #[no_mangle]
-pub extern "C" fn eb_plain_flow_total_estimate(engine: *mut EbEngine) -> f32 {
-    with_engine(engine, |core| core.flow_total_estimate())
+pub extern "C" fn eb_plain_view_total_estimate(engine: *mut EbEngine) -> f32 {
+    with_engine(engine, |core| core.view_total_estimate())
         .and_then(Result::ok)
         .unwrap_or(-1.0)
 }
 
 /// 位置 + 步进（点）→ 新位置。宿主做跟手滑动时用。
 #[no_mangle]
-pub extern "C" fn eb_plain_flow_advance(
+pub extern "C" fn eb_plain_view_advance(
     engine: *mut EbEngine,
-    pos: EbFlowPos,
+    pos: EbViewPos,
     dy: f32,
-) -> EbFlowPos {
-    let none = EbFlowPos {
+) -> EbViewPos {
+    let none = EbViewPos {
         spine: u32::MAX,
         y: -1.0,
     };
     with_engine(engine, |core| {
-        core.flow_advance(
-            ebook_reader::FlowPos {
+        core.view_advance(
+            ebook_reader::ViewPos {
                 spine: pos.spine,
                 y: pos.y,
             },
@@ -1142,7 +1146,7 @@ pub extern "C" fn eb_plain_flow_advance(
         )
     })
     .and_then(Result::ok)
-    .map_or(none, |pos| EbFlowPos {
+    .map_or(none, |pos| EbViewPos {
         spine: pos.spine,
         y: pos.y,
     })
@@ -1150,15 +1154,15 @@ pub extern "C" fn eb_plain_flow_advance(
 
 /// 行号 → 位置（行盒顶边）。没有这一行时 `spine == UINT32_MAX`。
 #[no_mangle]
-pub extern "C" fn eb_plain_flow_line(engine: *mut EbEngine, spine: u32, line: u32) -> EbFlowPos {
-    let none = EbFlowPos {
+pub extern "C" fn eb_plain_view_line(engine: *mut EbEngine, spine: u32, line: u32) -> EbViewPos {
+    let none = EbViewPos {
         spine: u32::MAX,
         y: -1.0,
     };
-    with_engine(engine, |core| core.flow_line(spine as usize, line))
+    with_engine(engine, |core| core.view_line(spine as usize, line))
         .and_then(Result::ok)
         .flatten()
-        .map_or(none, |pos| EbFlowPos {
+        .map_or(none, |pos| EbViewPos {
             spine: pos.spine,
             y: pos.y,
         })
@@ -1169,22 +1173,22 @@ pub extern "C" fn eb_plain_flow_line(engine: *mut EbEngine, spine: u32, line: u3
 /// # Safety
 /// `fragment` 必须是 NUL 结尾的可读字符串。
 #[no_mangle]
-pub unsafe extern "C" fn eb_plain_flow_anchor(
+pub unsafe extern "C" fn eb_plain_view_anchor(
     engine: *mut EbEngine,
     spine: u32,
     fragment: *const c_char,
-) -> EbFlowPos {
-    let none = EbFlowPos {
+) -> EbViewPos {
+    let none = EbViewPos {
         spine: u32::MAX,
         y: -1.0,
     };
     let Some(fragment) = c_path(fragment) else {
         return none;
     };
-    with_engine(engine, |core| core.flow_anchor(spine as usize, &fragment))
+    with_engine(engine, |core| core.view_anchor(spine as usize, &fragment))
         .and_then(Result::ok)
         .flatten()
-        .map_or(none, |pos| EbFlowPos {
+        .map_or(none, |pos| EbViewPos {
             spine: pos.spine,
             y: pos.y,
         })
@@ -1192,13 +1196,13 @@ pub unsafe extern "C" fn eb_plain_flow_anchor(
 
 /// 位置 + 视口内点 → 原文位置。
 #[no_mangle]
-pub extern "C" fn eb_plain_flow_hit(
+pub extern "C" fn eb_plain_view_hit(
     engine: *mut EbEngine,
-    pos: EbFlowPos,
+    pos: EbViewPos,
     x: f32,
     viewport_y: f32,
-) -> EbFlowHit {
-    let none = EbFlowHit {
+) -> EbViewHit {
+    let none = EbViewHit {
         ok: 0,
         spine: u32::MAX,
         line: 0,
@@ -1206,8 +1210,8 @@ pub extern "C" fn eb_plain_flow_hit(
         y: -1.0,
     };
     with_engine(engine, |core| {
-        core.flow_hit(
-            ebook_reader::FlowPos {
+        core.view_hit(
+            ebook_reader::ViewPos {
                 spine: pos.spine,
                 y: pos.y,
             },
@@ -1217,7 +1221,7 @@ pub extern "C" fn eb_plain_flow_hit(
     })
     .and_then(Result::ok)
     .flatten()
-    .map_or(none, |hit| EbFlowHit {
+    .map_or(none, |hit| EbViewHit {
         ok: 1,
         spine: hit.spine,
         line: hit.line,
@@ -1228,9 +1232,9 @@ pub extern "C" fn eb_plain_flow_hit(
 
 /// 位置 → 全书进度 0..=1（估计；只用于进度条）。
 #[no_mangle]
-pub extern "C" fn eb_plain_flow_progress(engine: *mut EbEngine, pos: EbFlowPos) -> f32 {
+pub extern "C" fn eb_plain_view_progress(engine: *mut EbEngine, pos: EbViewPos) -> f32 {
     with_engine(engine, |core| {
-        core.flow_progress(ebook_reader::FlowPos {
+        core.view_progress(ebook_reader::ViewPos {
             spine: pos.spine,
             y: pos.y,
         })
@@ -1239,15 +1243,15 @@ pub extern "C" fn eb_plain_flow_progress(engine: *mut EbEngine, pos: EbFlowPos) 
     .unwrap_or(-1.0)
 }
 
-/// 画一屏 flow，写成 `EQP1`。返回 0 成功，-1 句柄/路径错，-2 画不出来，
-/// [`EB_FLOW_CANCELLED`](crate::EB_FLOW_CANCELLED) 被取消（未落盘）。
+/// 画一屏 view，写成 `EQP1`。返回 0 成功，-1 句柄/路径错，-2 画不出来，
+/// [`EB_VIEW_CANCELLED`](crate::EB_VIEW_CANCELLED) 被取消（未落盘）。
 ///
 /// # Safety
 /// `options` 必须可读至少 `size` 字节。
 #[no_mangle]
-pub unsafe extern "C" fn eb_plain_flow_tile(
+pub unsafe extern "C" fn eb_plain_view_tile(
     engine: *mut EbEngine,
-    options: *const EbFlowTileOptions,
+    options: *const EbViewTileOptions,
     path: *const c_char,
 ) -> i32 {
     guard(|| {
@@ -1255,7 +1259,7 @@ pub unsafe extern "C" fn eb_plain_flow_tile(
             crate::set_last_error("位图路径为空");
             return -1;
         };
-        let Some(options) = flow_tile_options(options) else {
+        let Some(options) = view_tile_options(options) else {
             return -2;
         };
         let drawn = with_engine_cancellable(engine, |core, cancel| {
@@ -1263,8 +1267,8 @@ pub unsafe extern "C" fn eb_plain_flow_tile(
                 skip_images: options.skip_images,
                 cancel: Some(cancel),
             };
-            core.flow_tile_with(
-                ebook_reader::FlowPos {
+            core.view_tile_with(
+                ebook_reader::ViewPos {
                     spine: options.pos.spine,
                     y: options.pos.y,
                 },
@@ -1278,7 +1282,7 @@ pub unsafe extern "C" fn eb_plain_flow_tile(
         });
         match drawn {
             Some(Ok(Some(bitmap))) => write_raw(&path, &bitmap),
-            Some(Ok(None)) => crate::EB_FLOW_CANCELLED,
+            Some(Ok(None)) => crate::EB_VIEW_CANCELLED,
             Some(Err(error)) => {
                 crate::set_last_error(format!("{error:?}"));
                 -2
@@ -1294,16 +1298,16 @@ pub unsafe extern "C" fn eb_plain_flow_tile(
 /// `options` 必须可读至少 `size` 字节；`out_len` 必须可写。
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 #[no_mangle]
-pub unsafe extern "C" fn eb_plain_flow_tile_bytes(
+pub unsafe extern "C" fn eb_plain_view_tile_bytes(
     engine: *mut EbEngine,
-    options: *const EbFlowTileOptions,
+    options: *const EbViewTileOptions,
     out_len: *mut usize,
 ) -> *mut u8 {
     if out_len.is_null() {
         return std::ptr::null_mut();
     }
     unsafe { *out_len = 0 };
-    let Some(options) = flow_tile_options(options) else {
+    let Some(options) = view_tile_options(options) else {
         return std::ptr::null_mut();
     };
     let Some(Ok(bitmap)) = with_engine_cancellable(engine, |core, cancel| {
@@ -1311,8 +1315,8 @@ pub unsafe extern "C" fn eb_plain_flow_tile_bytes(
             skip_images: options.skip_images,
             cancel: Some(cancel),
         };
-        core.flow_tile_with(
-            ebook_reader::FlowPos {
+        core.view_tile_with(
+            ebook_reader::ViewPos {
                 spine: options.pos.spine,
                 y: options.pos.y,
             },
@@ -1339,16 +1343,16 @@ pub unsafe extern "C" fn eb_plain_flow_tile_bytes(
 /// 宿主用它把"图"从"字"里分出来：先 `skip_images` 画字（几毫秒），再在
 /// 读者要走到之前把这几个位置的图先解掉（一张几十毫秒），走到时那块就只剩 blit。
 #[no_mangle]
-pub extern "C" fn eb_plain_flow_prefetch(
+pub extern "C" fn eb_plain_view_prefetch(
     engine: *mut EbEngine,
-    pos: EbFlowPos,
+    pos: EbViewPos,
     height: f32,
     scale: f32,
 ) -> i32 {
     guard(|| {
         let warmed = with_engine(engine, |core| {
-            core.flow_prefetch(
-                ebook_reader::FlowPos {
+            core.view_prefetch(
+                ebook_reader::ViewPos {
                     spine: pos.spine,
                     y: pos.y,
                 },
@@ -1370,7 +1374,7 @@ pub extern "C" fn eb_plain_flow_prefetch(
 /// 画面换代：正在画的那一块在解下一张图之前停下。不取引擎锁。
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 #[no_mangle]
-pub extern "C" fn eb_plain_flow_cancel(engine: *mut EbEngine) {
+pub extern "C" fn eb_plain_view_cancel(engine: *mut EbEngine) {
     if engine.is_null() {
         return;
     }
@@ -1378,16 +1382,16 @@ pub extern "C" fn eb_plain_flow_cancel(engine: *mut EbEngine) {
     unsafe { &*engine }.cancel.fetch_add(1, Ordering::Relaxed);
 }
 
-fn flow_tile_options<'a>(options: *const EbFlowTileOptions) -> Option<&'a EbFlowTileOptions> {
+fn view_tile_options<'a>(options: *const EbViewTileOptions) -> Option<&'a EbViewTileOptions> {
     if options.is_null() {
-        crate::set_last_error("flow tile options 为空");
+        crate::set_last_error("view tile options 为空");
         return None;
     }
     let options = unsafe { &*options };
-    if options.version != EB_FLOW_TILE_OPTIONS_VERSION
-        || options.size < core::mem::size_of::<EbFlowTileOptions>() as u32
+    if options.version != EB_VIEW_TILE_OPTIONS_VERSION
+        || options.size < core::mem::size_of::<EbViewTileOptions>() as u32
     {
-        crate::set_last_error("flow tile options 版本或大小不匹配");
+        crate::set_last_error("view tile options 版本或大小不匹配");
         return None;
     }
     Some(options)

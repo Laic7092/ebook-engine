@@ -165,7 +165,7 @@ pub fn analyze(ir: &LayoutResult, measurer: &dyn TextMeasurer) -> Report {
     let mut head_char: Vec<Option<char>> = alloc::vec![None; lines.len()];
     let mut shaped: Vec<ShapeGlyph> = Vec::new();
     for page in &ir.pages {
-        for op in ir.display.op_slice(page.ops) {
+        for op in page_ops(ir, page) {
             let Op::GlyphRun(run) = op else { continue };
             let Some(index) = line_of_glyph(lines, run.glyphs.start) else {
                 continue;
@@ -272,14 +272,17 @@ pub fn analyze(ir: &LayoutResult, measurer: &dyn TextMeasurer) -> Report {
         let top = page.origin.y + page.inset.top;
         if ir.runs.lines[page.lines.as_range()]
             .last()
-            .is_some_and(|line| line.rect.y + line.rect.h > top + grid + unit * 0.5)
+            .is_some_and(|line| {
+                line.rect.y + ir.page_shift(page.index, line.rect.y) + line.rect.h
+                    > top + grid + unit * 0.5
+            })
         {
             report.over_pages += 1;
         }
         let bottom = page.origin.y + page.size.h - page.inset.bottom;
         let used = ir.runs.lines[page.lines.as_range()]
             .last()
-            .map(|line| line.rect.y + line.rect.h)
+            .map(|line| line.rect.y + ir.page_shift(page.index, line.rect.y) + line.rect.h)
             .unwrap_or(top);
         let slack = (bottom - used).max(0.0) / unit;
         wasted += slack;
@@ -402,11 +405,38 @@ fn body_line_height(ir: &LayoutResult) -> Option<f32> {
         .map(|(h, _)| h)
 }
 
+/// 一页视图里的 op：按页窗口过滤，页底齐平的位移也计入。
+fn page_ops<'a>(ir: &'a LayoutResult, page: &ebook_ir::Page) -> Vec<&'a Op> {
+    let top = page.origin.y;
+    let bottom = top + page.size.h;
+    ir.display
+        .ops
+        .iter()
+        .filter(|op| {
+            let (y, h) = op_bounds_quality(op);
+            let y = y + ir.page_shift(page.index, y);
+            y < bottom && y + h > top
+        })
+        .collect()
+}
+
+fn op_bounds_quality(op: &Op) -> (f32, f32) {
+    match op {
+        Op::GlyphRun(run) => (run.origin.y - run.size, run.size * 1.4),
+        Op::Rect { rect, .. } => (rect.y, rect.h),
+        Op::Border(border) => (border.rect.y, border.rect.h),
+        Op::Image { rect, .. } => (rect.y, rect.h),
+        Op::Unresolved(u) => (u.rect.y, u.rect.h),
+        Op::Clip { rect, .. } => (rect.y, rect.h),
+        Op::Link { rect, .. } => (rect.y, rect.h),
+    }
+}
+
 /// 正文字号：字形 run 的尺寸里出现次数最多的一档。
 fn body_em(ir: &LayoutResult) -> Option<f32> {
     let mut buckets: Vec<(f32, usize)> = Vec::new();
     for page in &ir.pages {
-        for op in ir.display.op_slice(page.ops) {
+        for op in page_ops(ir, page) {
             if let Op::GlyphRun(run) = op {
                 if run.size > 0.0 {
                     bump(&mut buckets, run.size);

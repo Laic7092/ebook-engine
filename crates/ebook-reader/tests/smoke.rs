@@ -128,21 +128,21 @@ fn flow_is_one_tall_page_per_chapter() {
         bottom: 0.0,
         left: 24.0,
     };
-    engine.flow_begin(viewport, Style::default()).unwrap();
-    let first = engine.flow_chapter(0).unwrap();
+    engine.view_begin(viewport, Style::default()).unwrap();
+    let first = engine.view_chapter(0).unwrap();
     assert!(first.ok);
     let height = first.height;
     assert!(height > 0.0, "content height {height}");
     assert_eq!(engine.page_count(), 1);
 
-    let pos = ebook_reader::FlowPos { spine: 0, y: 0.0 };
-    let top = engine.flow_tile(pos, 120.0, 1.0, 0, 0, false).unwrap();
+    let pos = ebook_reader::ViewPos { spine: 0, y: 0.0 };
+    let top = engine.view_tile(pos, 120.0, 1.0, 0, 0, false).unwrap();
     assert_eq!(top.width, 400);
     assert_eq!(top.height, 120);
     assert_eq!(top.rgba.len(), 400 * 120 * 4);
     let bottom = engine
-        .flow_tile(
-            ebook_reader::FlowPos {
+        .view_tile(
+            ebook_reader::ViewPos {
                 spine: 0,
                 y: (height - 120.0).max(0.0),
             },
@@ -157,20 +157,20 @@ fn flow_is_one_tall_page_per_chapter() {
     assert_eq!(bottom.height, 120);
 
     // 窗口必须是正的。
-    assert!(engine.flow_tile(pos, 0.0, 1.0, 0, 0, false).is_err());
+    assert!(engine.view_tile(pos, 0.0, 1.0, 0, 0, false).is_err());
 
-    let hit = engine.flow_hit(pos, 60.0, 40.0).unwrap().expect("第一行");
+    let hit = engine.view_hit(pos, 60.0, 40.0).unwrap().expect("第一行");
     assert_eq!(hit.spine, 0);
     let progress = engine
-        .flow_progress(ebook_reader::FlowPos { spine: 0, y: hit.y })
+        .view_progress(ebook_reader::ViewPos { spine: 0, y: hit.y })
         .unwrap();
     assert!((0.0..=1.0).contains(&progress));
     let later = engine
-        .flow_hit(pos, 60.0, height / 2.0)
+        .view_hit(pos, 60.0, height / 2.0)
         .unwrap()
         .expect("中间一行");
     let later_progress = engine
-        .flow_progress(ebook_reader::FlowPos {
+        .view_progress(ebook_reader::ViewPos {
             spine: 0,
             y: later.y,
         })
@@ -193,11 +193,11 @@ fn flow_tiles_render_on_independent_engines() {
                     bottom: 0.0,
                     left: 24.0,
                 };
-                engine.flow_begin(viewport, Style::default()).unwrap();
-                let height = engine.flow_chapter(0).unwrap().height;
+                engine.view_begin(viewport, Style::default()).unwrap();
+                let height = engine.view_chapter(0).unwrap().height;
                 let tile = engine
-                    .flow_tile(
-                        ebook_reader::FlowPos {
+                    .view_tile(
+                        ebook_reader::ViewPos {
                             spine: 0,
                             y: height / 3.0,
                         },

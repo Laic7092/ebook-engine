@@ -69,7 +69,7 @@ pub(crate) enum Item {
     Op(Op),
 }
 
-/// 盒树 + 断行 + 整形的结果。`Clone` 只为 [`FlowCache`](crate::FlowCache)
+/// 盒树 + 断行 + 整形的结果。`Clone` 只为 [`BreakCache`](crate::BreakCache)
 /// 的命中路径服务：命中时把缓存的那一份拷出来交给分页，缓存本身留着下次用。
 #[derive(Clone, Default)]
 pub(crate) struct Flow {

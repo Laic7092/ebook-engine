@@ -59,22 +59,27 @@ ByteSource ──format──> StyledDoc ──layout──> LayoutResult ──
 
 ```
 LayoutResult
-├── version: IrVersion       // 1.5
+├── version: IrVersion       // 2.0
 ├── spine: u32               // 与 StyledDoc.meta.spine 一致
-├── pages: Vec<Page>
+├── content_height: f32      // 章内连续流总高（滚动/视口定位只认它）
+├── pages: Vec<Page>         // 页切点，不是另一份内容
+├── shifts: Vec<PageShift>   // 页底齐平的页内位移
+├── pages_truncated: bool    // 页切点被 max_pages 截断；内容流仍完整
 ├── display: DisplayList { ops: Vec<Op>, glyphs: Vec<Glyph> }
 ├── runs: RunMap { lines: Vec<LineBox> }
-├── blocks: Vec<BlockBox>   // 块级排版单元（1.5）
+├── blocks: Vec<BlockBox>
 ├── dirty: Vec<DirtyBlock>
 ├── issues: Vec<Issue>       // 可恢复问题的诊断流（见 2.3）
-└── truncated: bool          // 因 Limits 截断过；结果仍是合法 IR
+└── truncated: bool          // 内容流因 Limits 截断；结果仍是合法 IR
 ```
 
 | 结构 | 约定 |
 |---|---|
-| `Page.ops` / `Page.lines` | 指向 `display.ops` / `runs.lines` 的连续切片 |
-| `Page.origin` | 该页在**排版流**里的起点；只移动它，不改 op 坐标 |
-| `Page.size` | 内容区尺寸（不含 `inset`） |
+| `display.ops` / `runs.lines` | 只有一份，坐标是章内流坐标；不再按页切片 |
+| `Page.origin` | 页顶在**章内流**里的位置；分页视图用它做窗口起点 |
+| `Page.lines` | 本页覆盖的全局行区间 |
+| `Page.shifts` | 本页 `PageShift` 区间；页底齐平的页内位移 |
+| `Page.size` | 内容区尺寸（不含 `inset`）；突出版心的页会更高 |
 | `Page.inset` | 页边距；`box_size()` = 内容尺寸 + 四边 |
 | `Page.anchor` | 页首锚点，可能为空 |
 | `GlyphRun.glyphs` | 指向 `display.glyphs` 的连续切片 |
@@ -232,7 +237,7 @@ IR 里有两个互补的枚举：
 
 ### 3.3 版本与兼容策略
 
-当前 `IR_VERSION = 1.5`。
+当前 `IR_VERSION = 2.0`。
 
 - **major 表示字节布局。** 增删字段、改字段顺序、增删/重排枚举变体、改整数宽度，
   必须升 major。旧解码器遇到不同 major 直接拒绝。
@@ -266,9 +271,9 @@ impl Layout {
     pub fn layout_with(&mut self, doc, env, c, opts: &LayoutOptions) -> LayoutResult;
     pub fn layout_parallel(&mut self, doc, env, c, workers: usize,
                            opts: &LayoutOptions) -> LayoutResult;
-    pub fn layout_cached(&mut self, doc, env, c, opts, cache: &mut FlowCache,
+    pub fn layout_cached(&mut self, doc, env, c, opts, cache: &mut BreakCache,
                          rev: u64) -> LayoutResult;
-    pub fn layout_flow_bounded(&mut self, doc, env, c, opts,
+    pub fn layout_view_bounded(&mut self, doc, env, c, opts,
                                budget: f32) -> LayoutResult;
 }
 ```
@@ -278,12 +283,11 @@ impl Layout {
 `layout_with` 只多一层预算；`layout_parallel` 的输出必须是串行结果的逐字节副本
 （详见 [design.md §12](design.md#12-并发只在一次调用内)）。
 
-`layout_flow_bounded` 只用于 `Mode::Flow`：从 0 排到流坐标盖住 `budget` 就
-收手，结果是整章排版的**逐字节前缀**（`truncated == true`，
-`pages[0].size.h` 是覆盖高度）。超长单段落会先按字符上限整形，不够再成倍
-放宽；入口保证返回时要么盖住 `budget`、要么已经处理完整个文档。
-它不进 `FlowCache`（缓存键里没有预算）。`layout_cached` 的 `rev` 必须覆盖
-所有参与排版的文档与字体字节。
+`layout_bounded` 从 0 排到流坐标盖住 `budget` 就收手，结果是整章排版的
+**逐字节前缀**（`truncated == true`，`content_height` 是覆盖高度）。超长单段落
+会先按字符上限整形，不够再成倍放宽；入口保证返回时要么盖住 `budget`、要么
+已经处理完整个文档。它不进 `BreakCache`（缓存键里没有预算）。`layout_cached`
+的 `rev` 必须覆盖所有参与排版的文档与字体字节。
 
 ### 4.2 `TextMeasurer`
 
@@ -358,21 +362,17 @@ fn image_size(&self, id: ImageId) -> Option<SizeF>;
 ### 4.6 `LayoutOptions` / `Limits`
 
 ```rust
-pub enum Mode { Paged, Flow }
-
 /// 版式档案：语言知识的那张表，见 text-rules.md。
 pub enum Profile { Generic, ZhHans }
 
 pub struct LayoutOptions {
     pub limits: Limits,
-    pub mode: Mode,
     pub window: Option<BlockWindow>,
     /// `Some` 时用这张档案，否则按 `StyledDoc.meta.lang` 选。
     pub profile: Option<Profile>,
 }
 impl LayoutOptions {
     pub fn with_limits(limits: Limits) -> Self;
-    pub fn flow() -> Self;
 }
 
 pub struct Limits {
@@ -409,13 +409,14 @@ pub struct Limits {
 
 `max_image_pixels` 是**像素数**不是字节数（`w × h`，按资源给出的固有尺寸）。
 
-### 4.7 连续流（Flow）
+### 4.7 统一视口（分页 + 连续滚动）
+
+排版层没有 `Paged` / `Flow` 两种模式：同一份章内连续流 + 页切点。
+分页视图把视口吸附到 `Page.origin`，连续滚动用自由 `y`。
 
 ```rust
-pub enum Mode { Paged, Flow }
-
 // ebook-render
-pub fn paint_flow_part(
+pub fn paint_view_part(
     ir: &LayoutResult,
     page: u32,
     src_top: f32,
@@ -427,76 +428,76 @@ pub fn paint_flow_part(
 ) -> Result<(), RenderError>;
 ```
 
-- `Mode::Flow` 只改变“整章一页”：断行与块布局和 `Mode::Paged` 完全相同，
-  所以分页/连续流切换不会让行或排版位置分裂。
-- 整章产出一页：`Page.origin == (0, 0)`，`Page.size.h` 是**真实内容高度**
-  （最后一行底边），不做视口高取整。短章就是短章，章间默认没有空隙。
-- 上下 `PageConstraint.margin` 应传 0，左右保留；宿主在滚动容器上自己留
-  上下白，瓦片之间才没有空白带。
-- 位置是 [`FlowPos`]：`(spine, y)`，`y` 是**章内**流坐标，不是全书 `y`。
+- 断行与块布局只有一份；`pages` 只是高度维度的切点，切换分页/滚动不会让行
+  或排版位置分裂。
+- `content_height` 是章内连续流总高（最后一行/装饰的底边），不做视口高取整。
+  短章就是短章，章间默认没有空隙。
+- 滚动视图上下 `PageConstraint.margin` 传 0，左右保留；宿主在滚动容器上自己
+  留上下白，瓦片之间才没有空白带。分页视图传完整页边距。
+- 位置是 [`ViewPos`]：`(spine, y)`，`y` 是**章内**流坐标，不是全书 `y`。
   全书总高只给滚动条/progress，不参与渲染、命中或锚点。
-- `paint_flow_part` 把一章的 `[src_top, src_top + src_height)` 画到 surface 的
+- `paint_view_part` 把一章的 `[src_top, src_top + src_height)` 画到 surface 的
   `dst_top`；跨章由调用方按顺序调用多次。窗口外的 op 直接跳过，代价只跟
   窗口高有关，不跟章高有关。
-- 单章入口：`Engine::layout_flow`；C ABI：`eb_plain_layout` +
-  `eb_plain_flow_*`。
+- 单章入口：`Engine::layout`；C ABI：`eb_plain_layout` +
+  `eb_plain_view_*`。
 
 #### 4.7.1 跨章连续流
 
 ```rust
 // ebook-reader
-engine.flow_begin(viewport, style)?;        // 上下留白置 0；只算估计高度，不排版
-engine.flow_chapter(i)?;                    // 实测第 i 章；{ estimated } 区分估计/实测
-engine.flow_chapters()?;                    // 实测全书（显式；会逐章排版）
-engine.flow_chapters_estimated()?;          // 不排版的全书表（估计值）
-engine.flow_metrics()?;                     // { total_estimate, measured, count }
-engine.flow_index_export()?;                // 已实测高度 → 字节
-engine.flow_index_import(&bytes)?;          // 键/章数不匹配返回 false
-engine.flow_total_estimate()?;              // 滚动条总高（估计 + 实测），不排整本
-engine.flow_normalize(pos)?;                // 折回 [0, height(spine))
-engine.flow_advance(pos, dy)?;              // 跟手滑动；跨章会测相邻章
-engine.flow_offset(pos)?;                   // 估计全书偏移，只给滚动条
-engine.flow_pos_at_offset(offset)?;         // 滚动条拖拽 → 位置
-engine.flow_tile(pos, height, scale, ink, paper, bold)?;  // 可跨章的一屏
-engine.flow_tile_size(height, scale)?;                    // → (width, height) 设备像素
-engine.flow_tile_view(pos, height, scale, ink, paper, bold, opts)?;  // 同上，像素借给你
-engine.flow_tile_into(pos, height, scale, ink, paper, bold, opts, canvas)?; // 画进你的缓冲
-engine.flow_hit(pos, x, viewport_y)?;       // → { spine, line, byte, y }
-engine.flow_line(spine, line)?;             // 行 → FlowPos（只量这一章）
-engine.flow_anchor(spine, "#frag")?;        // 目录/链接 → FlowPos（只量这一章）
-engine.flow_progress(pos)?;                 // 位置 → 0..1；不排整本
-engine.flow_prefetch(pos, height, scale)?;  // 预热图片，不画
+engine.view_begin(viewport, style)?;        // 上下留白置 0；只算估计高度，不排版
+engine.view_chapter(i)?;                    // 实测第 i 章；{ estimated } 区分估计/实测
+engine.view_chapters()?;                    // 实测全书（显式；会逐章排版）
+engine.view_chapters_estimated()?;          // 不排版的全书表（估计值）
+engine.view_metrics()?;                     // { total_estimate, measured, count }
+engine.view_index_export()?;                // 已实测高度 → 字节
+engine.view_index_import(&bytes)?;          // 键/章数不匹配返回 false
+engine.view_total_estimate()?;              // 滚动条总高（估计 + 实测），不排整本
+engine.view_normalize(pos)?;                // 折回 [0, height(spine))
+engine.view_advance(pos, dy)?;              // 跟手滑动；跨章会测相邻章
+engine.view_offset(pos)?;                   // 估计全书偏移，只给滚动条
+engine.view_pos_at_offset(offset)?;         // 滚动条拖拽 → 位置
+engine.view_tile(pos, height, scale, ink, paper, bold)?;  // 可跨章的一屏
+engine.view_tile_size(height, scale)?;                    // → (width, height) 设备像素
+engine.view_tile_view(pos, height, scale, ink, paper, bold, opts)?;  // 同上，像素借给你
+engine.view_tile_into(pos, height, scale, ink, paper, bold, opts, canvas)?; // 画进你的缓冲
+engine.view_hit(pos, x, viewport_y)?;       // → { spine, line, byte, y }
+engine.view_line(spine, line)?;             // 行 → ViewPos（只量这一章）
+engine.view_anchor(spine, "#frag")?;        // 目录/链接 → ViewPos（只量这一章）
+engine.view_progress(pos)?;                 // 位置 → 0..1；不排整本
+engine.view_prefetch(pos, height, scale)?;  // 预热图片，不画
 ```
 
-- `flow_begin` **不排版任何章**：每章先有一个估计高度（章节字节数 + 视口 +
-  样式），滚动条立即可用。`flow_chapter(i)` 只实测第 i 章；未实测章
-  `FlowChapter::estimated == true`。`flow_total_estimate` 返回“实测 + 估计”
+- `view_begin` **不排版任何章**：每章先有一个估计高度（章节字节数 + 视口 +
+  样式），滚动条立即可用。`view_chapter(i)` 只实测第 i 章；未实测章
+  `ViewChapter::estimated == true`。`view_total_estimate` 返回“实测 + 估计”
   的当前总和，所以总高会随着实测收敛，这是预期行为。
 - **位置不随懒测量移动**：渲染/命中/锚点只用 `(spine, y)`。测量后面的章只会
   改变滚动条总高，不会改变当前屏的行。这是旧“全书 y”模型做不到的。
-- 一屏由 `flow_window` 从 `pos` **只向后**走：按 `spine` 顺序取章，章内从
-  `pos.y` 起；章与章之间 `gap == 0`。每一段交给 `paint_flow_part`，拼进同一张
+- 一屏由 `view_window` 从 `pos` **只向后**走：按 `spine` 顺序取章，章内从
+  `pos.y` 起；章与章之间 `gap == 0`。每一段交给 `paint_view_part`，拼进同一张
   surface；章缝不会错行，内容之外是纸色。
 - 起点会对齐到设备像素栅格（偏差不超过半个设备像素），相邻瓦片的字形亚像素
   相位相同，滚动时光栅缓存才能命中。
-- `flow_tile_with` 支持 `skip_images` 与 `cancel`：先只画字（几毫秒上屏），
+- `view_tile_with` 支持 `skip_images` 与 `cancel`：先只画字（几毫秒上屏），
   图解码好后再用完整版重画同一块。`Cancel` 换代后正在画的那块返回 `None`。
-- **像素有三种交付方式，字节完全相同**：`flow_tile` 复制一份（`Bitmap`）；
-  `flow_tile_view` 把引擎自己那块缓冲借出去（零拷贝，切片在下一次绘制前
-  有效）；`flow_tile_into` 画进宿主给的 `&mut [u8]`（`flow_tile_size` 给的
+- **像素有三种交付方式，字节完全相同**：`view_tile` 复制一份（`Bitmap`）；
+  `view_tile_view` 把引擎自己那块缓冲借出去（零拷贝，切片在下一次绘制前
+  有效）；`view_tile_into` 画进宿主给的 `&mut [u8]`（`view_tile_size` 给的
   `width * height * 4`）。滚动时每一帧都复制一份，等于每帧多拷一遍整屏
   （1.5 MB 起步），所以能借就别复制。
-- **首帧只排一屏**：`flow_tile` 不再先排完整章。它用
-  `Layout::layout_flow_bounded` 从 0 排到“盖住这一带”就停（`LayoutResult.truncated`
+- **首帧只排一屏**：`view_tile` 不再先排完整章。它用
+  `Layout::layout_view_bounded` 从 0 排到“盖住这一带”就停（`LayoutResult.truncated`
   为真，`pages[0].size.h` 是覆盖高度）。前缀放在独立的 `tile` 槽里，
   **不顶替** `last`：`blocks()` / `hit()` / `selection()` 看到的永远是整章
-  或上一章。之后要么滚出前缀、要么 `flow_prefetch`，都会把整章补上；
-  `flow_complete()` 报告当前 `last` 是不是整章。
-- 章高仍然懒实测：`flow_window` 用的是当前高度（估计或实测），只有带子
-  真的越过章尾时才 `flow_measure` 实测这一章。
+  或上一章。之后要么滚出前缀、要么 `view_prefetch`，都会把整章补上；
+  `view_complete()` 报告当前 `last` 是不是整章。
+- 章高仍然懒实测：`view_window` 用的是当前高度（估计或实测），只有带子
+  真的越过章尾时才 `view_measure` 实测这一章。
 - 高度索引是 Fenwick 前缀和，单章实测 O(log n) 更新；键 = 书指纹 + 视口 +
-  样式 + 字体版本，可跨会话导出/导入（C 面 `eb_plain_flow_index_write` /
-  `_read`，postcard 面 `FlowIndexExport` / `FlowIndexImport`）。
+  样式 + 字体版本，可跨会话导出/导入（C 面 `eb_plain_view_index_write` /
+  `_read`，postcard 面 `ViewIndexExport` / `ViewIndexImport`）。
 - 一章排不出来不会拖垮整本书：该章 `height == 0`、`ok == false`，后面的章照排。
 - 章节 IR 缓存按 8MB 字节预算淘汰（至少留 2 章）；首屏前缀不占这个预算
   （它单独一份，且不进缓存）；字体换了
@@ -506,10 +507,10 @@ engine.flow_prefetch(pos, height, scale)?;  // 预热图片，不画
   `eb_plain_new_book` / `_append_chapter` / `_replace_chapter` / `_chapter_rev` /
   `_clear_chapters`，postcard 面是 `Request::AppendChapter` 等；`chapter_rev`
   变化即该章内容变了，宿主用它做页位图键。
-- C ABI：`eb_plain_flow_begin` / `_chapter_count` / `_chapter` / `_estimate` /
+- C ABI：`eb_plain_view_begin` / `_chapter_count` / `_chapter` / `_estimate` /
   `_total_estimate` / `_advance` / `_line` / `_anchor` / `_hit` / `_progress` /
   `_tile` / `_tile_bytes` / `_cancel` / `_index_write` / `_index_read`；协议面是
-  `Request::Flow*`（`FlowTile` 直接回 `Response::Bitmap`，不需要落盘）。
+  `Request::View*`（`ViewTile` 直接回 `Response::Bitmap`，不需要落盘）。
 - 并发与分页相同：一个 `Engine` 是 `&mut`，多个引擎可以同时排版/取瓦片；
   没有全局状态。
 
@@ -559,7 +560,7 @@ engine.layout_block_window(spine, from_node, to_node, viewport, style)?;
 窗口外的块不进入 `flow`：不整形、不产生行和 op，坐标归一化到 0 附近；
 `pages` / `bitmap` / `hit` 都只看到这一窗。`from`/`to` 是文档节点 id，
 用 `block_of_locator` / `StyledDoc::block_of_anchor` 得到。内核入口是
-`LayoutOptions::window(from, to)`（`BlockWindow`），`FlowCache` 不参与窗口排版。
+`LayoutOptions::window(from, to)`（`BlockWindow`），`BreakCache` 不参与窗口排版。
 
 ### 4.8 持久化缝 `Store`（`ebook-ir`）
 
@@ -982,7 +983,7 @@ JS 侧解码器是手写的，IR 版本、枚举 tag、字段顺序都见本文�
 
 `EB_ABI_VERSION` 已升到 5。v1 的整数句柄、进程级字符串环、13 参数
 `eb_plain_layout`、v4 的全书 `y` 与 `scroll_*` 都不再保留；宿主需要按新头文件
-重编。连续流的位置是 `EbFlowPos { spine, y }`，全书总高只是滚动条估计值。
+重编。连续流的位置是 `EbViewPos { spine, y }`，全书总高只是滚动条估计值。
 
 | 面 | 入口 | 适合 |
 |---|---|---|
@@ -993,7 +994,7 @@ JS 侧解码器是手写的，IR 版本、枚举 tag、字段顺序都见本文�
   `crates/ebook-abi/src/protocol.rs`；新增能力只加枚举变体，不往 C 面加函数。
 - 标量面每条能力一个函数，参数与结果都是标量/字符串/`repr(C)` 结构体；
   像素与封面既可以写文件，也可以走 `_bytes` 直接返回内存。
-- 排版参数走 `EbLayoutOptions` / `EbFlowTileOptions`（带 `size` + `version`），
+- 排版参数走 `EbLayoutOptions` / `EbViewTileOptions`（带 `size` + `version`），
   不再用 13/22 个裸参数。
 - 两面共用同一个不透明句柄 `EbEngine *`：句柄内部是 `Mutex<Engine>`，标量面
   不再有整数句柄表，也不再有进程级字符串环。
@@ -1020,7 +1021,7 @@ JS 侧解码器是手写的，IR 版本、枚举 tag、字段顺序都见本文�
   只加新函数不算破坏性变更。
 - `eb_struct_size(kind)` 返回各 `repr(C)` 结构体的字节数（kind 1..12），宿主可
   用来二次校验头文件与库同源。
-- `EbLayoutOptions` / `EbFlowTileOptions` 都带 `size` + `version`；以后加字段
+- `EbLayoutOptions` / `EbViewTileOptions` 都带 `size` + `version`；以后加字段
   只增大 `size`，不再改函数签名。
 - 库版本串由 `CARGO_PKG_VERSION` 编进来（不再手写）。
 
@@ -1034,16 +1035,16 @@ JS 侧解码器是手写的，IR 版本、枚举 tag、字段顺序都见本文�
 写文件是原子的：先写同目录的 `{path}.{pid}.{seq}.part`，再 `rename` 到目标
 路径；宿主用「文件存在」判断可用时不会读到半张位图。
 `eb_plain_page_raw` / `eb_plain_page_bytes` 出一页；连续流用
-`eb_plain_flow_tile` / `eb_plain_flow_tile_bytes` 出**跨章**的一屏：输入是
-`EbFlowPos { spine, y }` 与 `height`（点），不是全书 `y`。同一位置同一视口
+`eb_plain_view_tile` / `eb_plain_view_tile_bytes` 出**跨章**的一屏：输入是
+`EbViewPos { spine, y }` 与 `height`（点），不是全书 `y`。同一位置同一视口
 逐字节可复现；章高是真实内容高度，不做视口取整。
 
-瓦片可以分两次画：`EbFlowTileOptions.skip_images != 0` 时只画字形，图片的位置
+瓦片可以分两次画：`EbViewTileOptions.skip_images != 0` 时只画字形，图片的位置
 留纸色（同一块位置、同一尺寸，可直接替换），先把几毫秒能出的那一版交给读者，
 图解码好之后用 `skip_images == 0` 重画同一块。每开始画一块先调一次
-`eb_plain_flow_cancel`：正在画的那一块在解下一张图之前退出，回
-`EB_FLOW_CANCELLED`（-3）并且**不落盘** —— 滑动时新的一块不必排在旧的那块
-的一整幅图后面。`eb_plain_flow_cancel` 不取引擎锁，可以在锁被画瓦片的握着的时候调。
+`eb_plain_view_cancel`：正在画的那一块在解下一张图之前退出，回
+`EB_VIEW_CANCELLED`（-3）并且**不落盘** —— 滑动时新的一块不必排在旧的那块
+的一整幅图后面。`eb_plain_view_cancel` 不取引擎锁，可以在锁被画瓦片的握着的时候调。
 平台侧只读它：iOS 包成 `CGImage`，GTK 包成 `GdkMemoryTexture`。
 
 ### 9.5 书目与图片

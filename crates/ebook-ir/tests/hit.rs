@@ -48,14 +48,14 @@ fn line(x: f32, y: f32, w: f32, src: Span, glyphs: Span, offset: u32) -> LineBox
     }
 }
 
-fn page(index: u32, origin: PointF, inset: f32, ops: Span, lines: Span) -> Page {
+fn page(index: u32, origin: PointF, inset: f32, _ops: Span, lines: Span) -> Page {
     Page {
         index,
         origin,
         size: SizeF::new(100.0, 100.0),
         inset: EdgesF::all(inset),
-        ops,
         lines,
+        shifts: Span::new(0, 0),
         anchor: None,
     }
 }
@@ -76,6 +76,9 @@ fn result() -> LayoutResult {
     LayoutResult {
         version: IR_VERSION,
         spine: 3,
+        content_height: 500.0,
+        shifts: alloc::vec![],
+        pages_truncated: false,
         pages: alloc::vec![
             page(0, PointF::ORIGIN, 0.0, Span::new(0, 2), Span::new(0, 2)),
             page(

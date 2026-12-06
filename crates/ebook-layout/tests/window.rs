@@ -2,9 +2,7 @@
 
 use ebook_format::xhtml;
 use ebook_ir::{NodeId, NodeKind, StyledDoc, Tag};
-use ebook_layout::{
-    layout, LayoutEnv, LayoutOptions, Mode, NoImageSizes, PageConstraint, StubMeasurer,
-};
+use ebook_layout::{layout, LayoutEnv, LayoutOptions, NoImageSizes, PageConstraint, StubMeasurer};
 
 fn doc(paragraphs: usize) -> StyledDoc {
     let mut body = String::new();
@@ -40,8 +38,10 @@ fn a_block_window_lays_out_only_the_requested_blocks() {
     let c = PageConstraint::new(320.0, 480.0);
 
     let full = layout(&doc, &env(), &c);
-    let mut opts = LayoutOptions::flow();
-    opts.window = Some(ebook_layout::BlockWindow { from, to });
+    let opts = LayoutOptions {
+        window: Some(ebook_layout::BlockWindow { from, to }),
+        ..LayoutOptions::default()
+    };
     let window = layout(&doc, &env(), &c); // 先确认默认不受影响
     let win = {
         let mut l = ebook_layout::Layout::new();
@@ -81,7 +81,6 @@ fn a_window_inside_one_paragraph_keeps_the_paragraph_whole() {
     let p = paragraph(&doc, 1);
     let c = PageConstraint::new(200.0, 300.0);
     let opts = LayoutOptions {
-        mode: Mode::Flow,
         window: Some(ebook_layout::BlockWindow { from: p, to: p }),
         ..LayoutOptions::default()
     };
@@ -100,7 +99,6 @@ fn an_invalid_window_falls_back_to_the_full_chapter() {
     let doc = doc(2);
     let c = PageConstraint::new(200.0, 300.0);
     let opts = LayoutOptions {
-        mode: Mode::Flow,
         window: Some(ebook_layout::BlockWindow {
             from: 999_999,
             to: 999_999,
@@ -119,7 +117,6 @@ fn a_reversed_window_falls_back_to_the_full_chapter() {
     let to = paragraph(&doc, 1);
     let c = PageConstraint::new(200.0, 300.0);
     let opts = LayoutOptions {
-        mode: Mode::Flow,
         window: Some(ebook_layout::BlockWindow { from, to }),
         ..LayoutOptions::default()
     };

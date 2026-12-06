@@ -1,11 +1,11 @@
-//! 一屏像素的三种交付方式：复制出去（`flow_tile`）、借出去（`flow_tile_view`）、
-//! 画进宿主自己的画布（`flow_tile_into`）。
+//! 一屏像素的三种交付方式：复制出去（`view_tile`）、借出去（`view_tile_view`）、
+//! 画进宿主自己的画布（`view_tile_into`）。
 //!
 //! 三条路必须逐字节相同——省掉拷贝不能省掉任何像素。借出去那一版还多一层
 //! 责任：缓冲归引擎所有，下一次绘制就会覆盖它，所以这里连「文字没变时借出的
 //! 切片内容不变」也一并钉住。
 
-use ebook_reader::{EdgesF, Engine, FlowPos, Style, Viewport, WindowOptions};
+use ebook_reader::{EdgesF, Engine, Style, ViewPos, Viewport, WindowOptions};
 
 fn font() -> Option<Vec<u8>> {
     std::fs::read(concat!(
@@ -47,14 +47,14 @@ fn book(font: &[u8]) -> Engine {
             .expect("append");
     }
     engine
-        .flow_begin(viewport(), Style::default())
-        .expect("flow_begin");
+        .view_begin(viewport(), Style::default())
+        .expect("view_begin");
     engine
 }
 
 fn tile(engine: &mut Engine, y: f32) -> ebook_reader::Bitmap {
     engine
-        .flow_tile(FlowPos { spine: 0, y }, 800.0, 1.0, 0, 0, false)
+        .view_tile(ViewPos { spine: 0, y }, 800.0, 1.0, 0, 0, false)
         .expect("tile")
 }
 
@@ -69,8 +69,8 @@ fn the_borrowed_tile_is_the_same_pixels() {
     let expected = tile(&mut copied, 0.0);
 
     let view = borrowed
-        .flow_tile_view(
-            FlowPos { spine: 0, y: 0.0 },
+        .view_tile_view(
+            ViewPos { spine: 0, y: 0.0 },
             800.0,
             1.0,
             0,
@@ -94,12 +94,12 @@ fn drawing_into_a_host_canvas_is_the_same_pixels() {
     let mut lined = book(&font_bytes);
     let expected = tile(&mut copied, 0.0);
 
-    let (width, rows) = lined.flow_tile_size(800.0, 1.0);
+    let (width, rows) = lined.view_tile_size(800.0, 1.0);
     assert_eq!((width, rows), (expected.width, expected.height));
     let mut canvas = vec![0u8; width as usize * rows as usize * 4];
     let drawn = lined
-        .flow_tile_into(
-            FlowPos { spine: 0, y: 0.0 },
+        .view_tile_into(
+            ViewPos { spine: 0, y: 0.0 },
             800.0,
             1.0,
             0,
@@ -121,8 +121,8 @@ fn a_short_canvas_is_an_error_not_a_crop() {
     };
     let mut engine = book(&font_bytes);
     let mut canvas = vec![0u8; 16];
-    let drawn = engine.flow_tile_into(
-        FlowPos { spine: 0, y: 0.0 },
+    let drawn = engine.view_tile_into(
+        ViewPos { spine: 0, y: 0.0 },
         800.0,
         1.0,
         0,
@@ -149,8 +149,8 @@ fn a_scroll_hands_back_the_same_pixels_it_would_have_copied() {
     for frame in 0..12 {
         let expected = tile(&mut fresh, y);
         let view = reused
-            .flow_tile_view(
-                FlowPos { spine: 0, y },
+            .view_tile_view(
+                ViewPos { spine: 0, y },
                 800.0,
                 1.0,
                 0,

@@ -143,8 +143,10 @@ fn zh_flushes_the_page_bottom_into_paragraph_gaps() {
     let first_page = &zh.runs.lines[zh.pages[0].lines.as_range()];
     assert_eq!(first_page.len(), 28);
     let mut gaps = Vec::new();
+    let page = &zh.pages[0];
     for pair in first_page.windows(2) {
-        let gap = pair[1].rect.y - (pair[0].rect.y + pair[0].rect.h);
+        let gap = pair[1].rect.y + zh.page_shift(page.index, pair[1].rect.y)
+            - (pair[0].rect.y + zh.page_shift(page.index, pair[0].rect.y) + pair[0].rect.h);
         if gap > 0.5 {
             gaps.push(gap);
         }
@@ -154,13 +156,10 @@ fn zh_flushes_the_page_bottom_into_paragraph_gaps() {
         assert!((gap - 12.4).abs() < 0.01, "{gap}");
     }
     let last = first_page.last().unwrap();
-    assert!(
-        (last.rect.y + last.rect.h - 709.2).abs() < 0.01,
-        "{}",
-        last.rect.y + last.rect.h
-    );
+    let last_bottom = last.rect.y + zh.page_shift(page.index, last.rect.y) + last.rect.h;
+    assert!((last_bottom - 709.2).abs() < 0.01, "{last_bottom}");
     // 差的那 34.8px 是承意的：撑不下就留白，别把整页撑松。
-    assert!(last.rect.y + last.rect.h <= 744.0 + 0.01);
+    assert!(last_bottom <= 744.0 + 0.01);
 }
 
 #[test]

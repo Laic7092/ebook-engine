@@ -1,11 +1,9 @@
-//! 连续流：整章排成一页，断行与分页模式逐行一致，`Page.size.h` 是内容
-//! 实际高度，所有 op/line 都在这一页里。
+//! 一份流 + 页切点：`content_height` 是真实章高，`pages` 只是切点，
+//! 行/op 永远只有一份。
 
 use ebook_format::xhtml::{build, NoAssets};
 use ebook_ir::{EdgesF, LayoutResult, StyledDoc};
-use ebook_layout::{
-    Layout, LayoutEnv, LayoutOptions, Mode, NoImageSizes, PageConstraint, StubMeasurer,
-};
+use ebook_layout::{Layout, LayoutEnv, NoImageSizes, PageConstraint, StubMeasurer};
 
 const CHARS_PER_LINE: usize = 66;
 
@@ -13,7 +11,7 @@ fn lines(n: usize) -> String {
     "a".repeat(n * CHARS_PER_LINE)
 }
 
-fn layout_html(mode: Mode, css: &str, body: &str) -> LayoutResult {
+fn layout_html(css: &str, body: &str) -> LayoutResult {
     let html = format!(
         "<html><head><style>body{{margin:0}}p{{margin:0;line-height:24px}}\
          h2{{margin:0;line-height:24px}}{css}</style></head><body>{body}</body></html>"
@@ -24,67 +22,52 @@ fn layout_html(mode: Mode, css: &str, body: &str) -> LayoutResult {
         resources: &NoImageSizes,
     };
     let constraint = PageConstraint::new(600.0, 800.0).with_margin(EdgesF::all(24.0));
-    let options = LayoutOptions {
-        mode,
-        ..LayoutOptions::default()
-    };
-    Layout::new().layout_with(&doc, &env, &constraint, &options)
+    Layout::new().layout(&doc, &env, &constraint)
 }
 
 #[test]
-fn flow_is_one_page_with_every_line() {
+fn one_flow_with_page_cuts() {
     let body = format!("<p>{}</p>", lines(40));
-    let paged = layout_html(Mode::Paged, "", &body);
-    let flow = layout_html(Mode::Flow, "", &body);
+    let ir = layout_html("", &body);
 
-    assert!(paged.pages.len() > 1, "分页模式应该不止一页");
-    assert_eq!(flow.pages.len(), 1, "连续流整章一页");
-    assert_eq!(
-        paged.runs.lines.len(),
-        flow.runs.lines.len(),
-        "滚动不重新断行，行数必须相同"
-    );
+    assert!(ir.pages.len() > 1, "长章应该有多页切点");
+    assert!(!ir.display.ops.is_empty());
+    assert!(ir.content_height > 800.0 - 48.0, "整章比一屏高");
 
-    let page = &flow.pages[0];
-    assert_eq!(page.origin.x, 0.0);
-    assert_eq!(page.origin.y, 0.0);
-    assert_eq!(page.ops.start, 0);
-    assert_eq!(page.ops.len as usize, flow.display.ops.len());
-    assert_eq!(page.lines.start, 0);
-    assert_eq!(page.lines.len as usize, flow.runs.lines.len());
-    // 内容盒宽仍是正文宽；高是最后一行底边，不是视口高。
-    assert!((page.size.w - (600.0 - 48.0)).abs() < 0.01);
-    let last_bottom = flow.runs.lines.last().unwrap().rect.bottom();
+    let mut lines = 0;
+    for page in &ir.pages {
+        assert_eq!(page.lines.start, lines);
+        lines += page.lines.len;
+    }
+    assert_eq!(lines as usize, ir.runs.lines.len());
+    let last_bottom = ir.runs.lines.last().unwrap().rect.bottom();
     assert!(
-        (page.size.h - last_bottom).abs() < 0.01,
-        "page {} vs last line {}",
-        page.size.h,
+        ir.content_height + 0.01 >= last_bottom,
+        "content {} vs last line {}",
+        ir.content_height,
         last_bottom
     );
-    assert!(page.size.h > 800.0 - 48.0, "整章比一屏高");
 }
 
 #[test]
-fn flow_shares_breaks_and_glyphs_with_paged() {
+fn paged_and_scroll_share_the_same_lines() {
     let body = format!("<p>{}</p><h2>heading</h2><p>{}</p>", lines(29), lines(40));
-    let paged = layout_html(Mode::Paged, "p{widows:2;orphans:2}", &body);
-    let flow = layout_html(Mode::Flow, "p{widows:2;orphans:2}", &body);
-    assert_eq!(flow.runs.lines, paged.runs.lines);
-    assert_eq!(flow.display.glyphs, paged.display.glyphs);
+    let first = layout_html("p{widows:2;orphans:2}", &body);
+    let second = layout_html("p{widows:2;orphans:2}", &body);
+    assert_eq!(first.runs.lines, second.runs.lines);
+    assert_eq!(first.display.glyphs, second.display.glyphs);
 }
 
 #[test]
 fn flow_is_deterministic() {
     let body = format!("<p>{}</p><p>{}</p>", lines(29), lines(17));
-    assert_eq!(
-        layout_html(Mode::Flow, "", &body),
-        layout_html(Mode::Flow, "", &body)
-    );
+    assert_eq!(layout_html("", &body), layout_html("", &body));
 }
 
 #[test]
 fn an_empty_chapter_makes_no_page() {
-    let flow = layout_html(Mode::Flow, "", "");
+    let flow = layout_html("", "");
     assert!(flow.pages.is_empty());
     assert!(flow.runs.lines.is_empty());
+    assert_eq!(flow.content_height, 0.0);
 }

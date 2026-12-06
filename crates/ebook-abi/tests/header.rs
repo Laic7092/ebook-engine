@@ -27,9 +27,9 @@ const RETURN_TYPES: [&str; 20] = [
     "EbLoc",
     "EbSelectionRect",
     "EbLink",
-    "EbFlowPos",
-    "EbFlowChapter",
-    "EbFlowHit",
+    "EbViewPos",
+    "EbViewChapter",
+    "EbViewHit",
     "EbMetadata",
     "EbImageInfo",
     "EbSelection",
@@ -148,8 +148,8 @@ fn every_options_version_matches_the_header() {
             ebook_abi::plain::EB_LAYOUT_OPTIONS_VERSION,
         ),
         (
-            "EB_FLOW_TILE_OPTIONS_VERSION",
-            ebook_abi::plain::EB_FLOW_TILE_OPTIONS_VERSION,
+            "EB_VIEW_TILE_OPTIONS_VERSION",
+            ebook_abi::plain::EB_VIEW_TILE_OPTIONS_VERSION,
         ),
     ];
     for (name, want) in pairs {
@@ -183,16 +183,16 @@ fn struct_sizes_match_the_header_kinds() {
         size_of::<ebook_abi::plain::EbLink>()
     );
     assert_eq!(
-        ebook_abi::eb_struct_size(ebook_abi::plain::EB_STRUCT_FLOW_POS),
-        size_of::<ebook_abi::plain::EbFlowPos>()
+        ebook_abi::eb_struct_size(ebook_abi::plain::EB_STRUCT_VIEW_POS),
+        size_of::<ebook_abi::plain::EbViewPos>()
     );
     assert_eq!(
-        ebook_abi::eb_struct_size(ebook_abi::plain::EB_STRUCT_FLOW_CHAPTER),
-        size_of::<ebook_abi::plain::EbFlowChapter>()
+        ebook_abi::eb_struct_size(ebook_abi::plain::EB_STRUCT_VIEW_CHAPTER),
+        size_of::<ebook_abi::plain::EbViewChapter>()
     );
     assert_eq!(
-        ebook_abi::eb_struct_size(ebook_abi::plain::EB_STRUCT_FLOW_HIT),
-        size_of::<ebook_abi::plain::EbFlowHit>()
+        ebook_abi::eb_struct_size(ebook_abi::plain::EB_STRUCT_VIEW_HIT),
+        size_of::<ebook_abi::plain::EbViewHit>()
     );
     assert_eq!(
         ebook_abi::eb_struct_size(ebook_abi::plain::EB_STRUCT_METADATA),
@@ -207,8 +207,8 @@ fn struct_sizes_match_the_header_kinds() {
         size_of::<ebook_abi::plain::EbLayoutOptions>()
     );
     assert_eq!(
-        ebook_abi::eb_struct_size(ebook_abi::plain::EB_STRUCT_FLOW_TILE_OPTIONS),
-        size_of::<ebook_abi::plain::EbFlowTileOptions>()
+        ebook_abi::eb_struct_size(ebook_abi::plain::EB_STRUCT_VIEW_TILE_OPTIONS),
+        size_of::<ebook_abi::plain::EbViewTileOptions>()
     );
     assert_eq!(
         ebook_abi::eb_struct_size(ebook_abi::plain::EB_STRUCT_SELECTION),
@@ -237,21 +237,21 @@ _Static_assert(EB_STRUCT_PAGE_INFO == 1, "kind 1");
 _Static_assert(EB_STRUCT_LOC == 2, "kind 2");
 _Static_assert(EB_STRUCT_SELECTION_RECT == 3, "kind 3");
 _Static_assert(EB_STRUCT_LINK == 4, "kind 4");
-_Static_assert(EB_STRUCT_FLOW_POS == 5, "kind 5");
-_Static_assert(EB_STRUCT_FLOW_CHAPTER == 6, "kind 6");
+_Static_assert(EB_STRUCT_VIEW_POS == 5, "kind 5");
+_Static_assert(EB_STRUCT_VIEW_CHAPTER == 6, "kind 6");
 _Static_assert(EB_STRUCT_METADATA == 7, "kind 7");
 _Static_assert(EB_STRUCT_IMAGE_INFO == 8, "kind 8");
 _Static_assert(EB_STRUCT_LAYOUT_OPTIONS == 9, "kind 9");
-_Static_assert(EB_STRUCT_FLOW_TILE_OPTIONS == 10, "kind 10");
+_Static_assert(EB_STRUCT_VIEW_TILE_OPTIONS == 10, "kind 10");
 _Static_assert(EB_STRUCT_SELECTION == 11, "kind 11");
-_Static_assert(EB_STRUCT_FLOW_HIT == 12, "kind 12");
+_Static_assert(EB_STRUCT_VIEW_HIT == 12, "kind 12");
 
 _Static_assert(sizeof(EbPageInfo) == {page_info}, "EbPageInfo");
 _Static_assert(sizeof(EbLoc) == {loc}, "EbLoc");
-_Static_assert(sizeof(EbFlowPos) == {flow_pos}, "EbFlowPos");
-_Static_assert(sizeof(EbFlowChapter) == {flow_chapter}, "EbFlowChapter");
-_Static_assert(sizeof(EbFlowHit) == {flow_hit}, "EbFlowHit");
-_Static_assert(sizeof(EbFlowTileOptions) == {flow_tile}, "EbFlowTileOptions");
+_Static_assert(sizeof(EbViewPos) == {view_pos}, "EbViewPos");
+_Static_assert(sizeof(EbViewChapter) == {view_chapter}, "EbViewChapter");
+_Static_assert(sizeof(EbViewHit) == {view_hit}, "EbViewHit");
+_Static_assert(sizeof(EbViewTileOptions) == {view_tile}, "EbViewTileOptions");
 _Static_assert(sizeof(EbSelectionRect) == {rect}, "EbSelectionRect");
 _Static_assert(sizeof(EbLink) == {link}, "EbLink");
 _Static_assert(sizeof(EbMetadata) == {metadata}, "EbMetadata");
@@ -270,18 +270,18 @@ void probe_types(void) {{
   EbSelection *selected = eb_plain_select((EbEngine *)0, 0, 0, 0, 0, 0, 0);
   eb_plain_selection_free(selected);
   EbLink link = eb_plain_resolve_link((EbEngine *)0, (const char *)0);
-  EbFlowChapter chapter = eb_plain_flow_chapter((EbEngine *)0, 0);
-  EbFlowPos pos = eb_plain_flow_line((EbEngine *)0, 0, 0);
-  EbFlowHit hit = eb_plain_flow_hit((EbEngine *)0, pos, 0.0f, 0.0f);
+  EbViewChapter chapter = eb_plain_view_chapter((EbEngine *)0, 0);
+  EbViewPos pos = eb_plain_view_line((EbEngine *)0, 0, 0);
+  EbViewHit hit = eb_plain_view_hit((EbEngine *)0, pos, 0.0f, 0.0f);
   EbMetadata meta = eb_plain_metadata((EbEngine *)0);
   EbLayoutOptions layout = {{0}};
   int32_t lay = eb_plain_layout((EbEngine *)0, &layout);
-  EbFlowTileOptions slice = {{0}};
-  int32_t sl = eb_plain_flow_tile((EbEngine *)0, &slice, (const char *)0);
+  EbViewTileOptions slice = {{0}};
+  int32_t sl = eb_plain_view_tile((EbEngine *)0, &slice, (const char *)0);
   (void)lay; (void)sl;
   EbImageInfo image = eb_plain_image_info((EbEngine *)0, 0);
   size_t len = 0;
-  uint8_t *bytes = eb_plain_flow_tile_bytes((EbEngine *)0, &slice, &len);
+  uint8_t *bytes = eb_plain_view_tile_bytes((EbEngine *)0, &slice, &len);
   (void)info; (void)loc; (void)link; (void)chapter; (void)hit;
   (void)meta; (void)image; (void)bytes;
 }}
@@ -291,10 +291,10 @@ void probe_types(void) {{
         loc = size_of::<ebook_abi::plain::EbLoc>(),
         rect = size_of::<ebook_abi::plain::EbSelectionRect>(),
         link = size_of::<ebook_abi::plain::EbLink>(),
-        flow_pos = size_of::<ebook_abi::plain::EbFlowPos>(),
-        flow_chapter = size_of::<ebook_abi::plain::EbFlowChapter>(),
-        flow_hit = size_of::<ebook_abi::plain::EbFlowHit>(),
-        flow_tile = size_of::<ebook_abi::plain::EbFlowTileOptions>(),
+        view_pos = size_of::<ebook_abi::plain::EbViewPos>(),
+        view_chapter = size_of::<ebook_abi::plain::EbViewChapter>(),
+        view_hit = size_of::<ebook_abi::plain::EbViewHit>(),
+        view_tile = size_of::<ebook_abi::plain::EbViewTileOptions>(),
         metadata = size_of::<ebook_abi::plain::EbMetadata>(),
         image_info = size_of::<ebook_abi::plain::EbImageInfo>(),
         layout_options = size_of::<ebook_abi::plain::EbLayoutOptions>(),

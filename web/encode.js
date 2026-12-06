@@ -127,13 +127,18 @@ function writeAnchor(w, value) {
   w.varint(value.offset);
 }
 
+function writePageShift(w, value) {
+  w.f32(value.y);
+  w.f32(value.dy);
+}
+
 function writePage(w, value) {
   w.varint(value.index);
   writePoint(w, value.origin);
   writeSize(w, value.size);
   writeSidesF(w, value.inset);
-  writeSpan(w, value.ops);
   writeSpan(w, value.lines);
+  writeSpan(w, value.shifts);
   w.option(value.anchor, writeAnchor);
 }
 
@@ -254,7 +259,10 @@ export function encodeLayout(layout) {
   w.varint(layout.version.major);
   w.varint(layout.version.minor);
   w.varint(layout.spine);
+  w.f32(layout.content_height);
   w.vec(layout.pages, writePage);
+  w.vec(layout.shifts, writePageShift);
+  w.u8(layout.pages_truncated ? 1 : 0);
   w.vec(layout.display.ops, writeOp);
   w.vec(layout.display.glyphs, writeGlyph);
   w.vec(layout.runs.lines, writeLineBox);

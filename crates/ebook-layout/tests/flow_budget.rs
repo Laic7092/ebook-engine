@@ -5,9 +5,7 @@
 
 use ebook_format::xhtml::{build, NoAssets};
 use ebook_ir::{EdgesF, StyledDoc};
-use ebook_layout::{
-    Layout, LayoutEnv, LayoutOptions, Mode, NoImageSizes, PageConstraint, StubMeasurer,
-};
+use ebook_layout::{Layout, LayoutEnv, LayoutOptions, NoImageSizes, PageConstraint, StubMeasurer};
 
 fn doc(body: &str) -> StyledDoc {
     let html = format!(
@@ -18,10 +16,7 @@ fn doc(body: &str) -> StyledDoc {
 }
 
 fn flow_options() -> LayoutOptions {
-    LayoutOptions {
-        mode: Mode::Flow,
-        ..LayoutOptions::default()
-    }
+    LayoutOptions::default()
 }
 
 fn full(doc: &StyledDoc) -> ebook_ir::LayoutResult {
@@ -39,7 +34,7 @@ fn bounded(doc: &StyledDoc, budget: f32) -> ebook_ir::LayoutResult {
         resources: &NoImageSizes,
     };
     let c = PageConstraint::new(600.0, 800.0).with_margin(EdgesF::all(24.0));
-    Layout::new().layout_flow_bounded(doc, &env, &c, &flow_options(), budget)
+    Layout::new().layout_bounded(doc, &env, &c, &flow_options(), budget)
 }
 
 fn paragraph(sentences: usize) -> String {
@@ -59,13 +54,13 @@ fn bounded_flow_covers_the_budget() {
     let budget = 640.0;
     let part = bounded(&doc, budget);
 
-    assert!(full.pages[0].size.h > budget * 3.0, "整章要高过预算很多");
+    assert!(full.content_height > budget * 3.0, "整章要高过预算很多");
     assert_eq!(part.pages.len(), 1);
     assert!(part.truncated, "前缀必须明确标记为截断");
     assert!(
-        part.pages[0].size.h >= budget,
+        part.content_height >= budget,
         "覆盖高度 {} 不够预算 {budget}",
-        part.pages[0].size.h
+        part.content_height
     );
     assert!(
         part.runs.lines.len() < full.runs.lines.len(),
@@ -80,7 +75,7 @@ fn bounded_flow_covers_the_budget() {
     );
     // 产出的 op 只覆盖前缀：预算不会把后面的行也组装进来。
     assert!(part.display.ops.len() < full.display.ops.len());
-    assert_eq!(part.display.ops.len(), part.runs.lines.len());
+    assert!(part.display.ops.len() >= part.runs.lines.len());
 }
 
 #[test]

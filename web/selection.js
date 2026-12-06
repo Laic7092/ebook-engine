@@ -20,7 +20,7 @@ function now() {
 export function createSelection(options) {
   const {
     canvas,
-    page,
+    geometry,
     hit,
     select,
     linkAt,
@@ -69,31 +69,15 @@ export function createSelection(options) {
     }
   }
 
-  function geometry() {
-    const state = page();
-    if (!state) {
+  function toView(event) {
+    const box = canvas.getBoundingClientRect();
+    const size = geometry ? geometry() : null;
+    if (!box.width || !box.height || !size) {
       return null;
     }
-    return { state, box: canvas.getBoundingClientRect() };
-  }
-
-  // 客户端坐标 → 页内逻辑坐标（canvas 可能被 CSS 缩放，宽高比来自 IR 的页尺寸）。
-  function toPage(event) {
-    const geo = geometry();
-    if (!geo) {
-      return null;
-    }
-    const { state, box } = geo;
-    if (!box.width || !box.height) {
-      return null;
-    }
-    const info = state.info;
-    const width = info.size.w + info.inset.left + info.inset.right;
-    const height = info.size.h + info.inset.top + info.inset.bottom;
     return {
-      page: state.index,
-      x: ((event.clientX - box.left) / box.width) * width,
-      y: ((event.clientY - box.top) / box.height) * height,
+      x: ((event.clientX - box.left) / box.width) * size.width,
+      y: ((event.clientY - box.top) / box.height) * size.height,
     };
   }
 
@@ -101,7 +85,7 @@ export function createSelection(options) {
     if (!point) {
       return Promise.resolve(null);
     }
-    return Promise.resolve(hit(point.page, point.x, point.y)).catch(() => null);
+    return Promise.resolve(hit(point.x, point.y)).catch(() => null);
   }
 
   async function refresh() {
@@ -181,7 +165,7 @@ export function createSelection(options) {
     if (!linkAt || !onLink) {
       return false;
     }
-    const href = await Promise.resolve(linkAt(point.page, point.x, point.y)).catch(() => null);
+    const href = await Promise.resolve(linkAt(point.x, point.y)).catch(() => null);
     if (href) {
       onLink(href);
       return true;
@@ -208,7 +192,7 @@ export function createSelection(options) {
       clearTimeout(timer);
       timer = 0;
     }
-    const point = toPage(event);
+    const point = toView(event);
     if (dragging) {
       // 拖动结束：保留高亮，写剪贴板。
       if (moved && anchor && focus && (anchor.line !== focus.line || anchor.byte !== focus.byte)) {
@@ -240,7 +224,7 @@ export function createSelection(options) {
     pressed = true;
     startClient = { x: event.clientX, y: event.clientY };
     moved = false;
-    const point = toPage(event);
+    const point = toView(event);
     if (event.pointerType === "touch") {
       // 触屏：先等长按，长按前移动/抬手都算轻点；横向拖动则进入翻页手势。
       timer = setTimeout(() => {
@@ -357,7 +341,7 @@ export function createSelection(options) {
       return;
     }
     moved = true;
-    lastPoint = toPage(event);
+    lastPoint = toView(event);
     event.preventDefault();
     if (dragFrame) {
       return;
@@ -458,8 +442,8 @@ export function createSelection(options) {
     text() {
       return text;
     },
-    /** 在 render() 末尾调用：只画当前页的矩形。 */
-    draw(ctx, pageIndex) {
+    /** 在 render() 末尾调用：矩形已经是视口坐标。 */
+    draw(ctx) {
       if (!rects.length) {
         return;
       }
@@ -467,9 +451,6 @@ export function createSelection(options) {
       ctx.save();
       ctx.fillStyle = "rgba(64,120,220,0.28)";
       for (const item of rects) {
-        if (item.page !== pageIndex) {
-          continue;
-        }
         ctx.fillRect(item.x, item.y, item.w, item.h);
         painted = true;
       }

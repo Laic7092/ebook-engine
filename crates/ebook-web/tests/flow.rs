@@ -1,13 +1,14 @@
-//! `ebook-web` 的连续流入口：直接验证 wasm 面背后的同一套 `Engine::flow_*`。
+//! `ebook-web` 的连续流入口：直接验证 wasm 面背后的同一套 `Engine::view_*`。
 //!
-//! 与 `ebook-reader/tests/flow.rs` 用同一本 `demo.epub`；这里重点检查
+//! 与 `ebook-reader/tests/view.rs` 用同一本 `demo.epub`；这里重点检查
 //! wasm 适配层的字节/JSON 形状，而不是重复排版细节。
 
 #![cfg(feature = "epub")]
 
 use ebook_web::{
-    flow_advance_json, flow_anchor_json, flow_begin, flow_chapter_json, flow_hit_json,
-    flow_line_json, flow_normalize_json, flow_progress, flow_tile, flow_total_estimate, open_book,
+    open_book, view_advance_json, view_anchor_json, view_begin, view_chapter_json, view_hit_json,
+    view_line_json, view_link_json, view_normalize_json, view_progress, view_selection_json,
+    view_tile, view_total_estimate,
 };
 
 fn demo() -> Vec<u8> {
@@ -19,24 +20,24 @@ fn demo() -> Vec<u8> {
 }
 
 #[test]
-fn flow_round_trips_through_the_wasm_shapes() {
+fn view_round_trips_through_the_wasm_shapes() {
     let info = open_book(&demo());
     assert!(!info.contains("error"), "{info}");
     assert_eq!(
-        flow_begin(400.0, 700.0, 24.0, 24.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0),
+        view_begin(400.0, 700.0, 24.0, 24.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0),
         2
     );
 
-    let first = flow_chapter_json(0);
-    let second = flow_chapter_json(1);
+    let first = view_chapter_json(0);
+    let second = view_chapter_json(1);
     assert!(first.contains("\"ok\":true"), "{first}");
     assert!(second.contains("\"ok\":true"), "{second}");
-    let total = flow_total_estimate();
+    let total = view_total_estimate();
     assert!(total > 0.0);
 
     // 跨章一屏：从第 0 章末尾起，返回 8 字节头 + RGBA。
     let y = 40.0_f32.max(0.0);
-    let tile = flow_tile(0, y, 120.0, 1.0, 0, 0, false);
+    let tile = view_tile(0, y, 120.0, 1.0, 0, 0, false);
     assert!(tile.len() >= 8, "tile");
     let width = u32::from_le_bytes(tile[0..4].try_into().unwrap());
     let height = u32::from_le_bytes(tile[4..8].try_into().unwrap());
@@ -44,24 +45,30 @@ fn flow_round_trips_through_the_wasm_shapes() {
     assert_eq!(height, 120);
     assert_eq!(tile.len(), 8 + 400 * 120 * 4);
 
-    let hit = flow_hit_json(1, 0.0, 60.0, 30.0);
+    let hit = view_hit_json(1, 0.0, 60.0, 30.0);
     assert!(hit.contains("\"ok\":true"), "{hit}");
     assert!(hit.contains("\"spine\":1"), "{hit}");
 
-    let line = flow_line_json(1, 0);
+    let line = view_line_json(1, 0);
     assert!(line.contains("\"spine\":1"), "{line}");
-    let anchor = flow_anchor_json(0, "note");
+
+    let link = view_link_json(1, 0.0, 60.0, 30.0);
+    assert_eq!(link, "{\"href\":null}");
+    let selection = view_selection_json(1, 0, 0, 0, 2);
+    assert!(selection.contains("\"rects\":["), "{selection}");
+    assert!(selection.contains("\"text\":"), "{selection}");
+    let anchor = view_anchor_json(0, "note");
     assert!(anchor.contains("\"spine\":0"), "{anchor}");
     assert_eq!(
-        flow_anchor_json(0, "no-such-anchor"),
+        view_anchor_json(0, "no-such-anchor"),
         "{\"spine\":4294967295,\"y\":0}"
     );
 
-    let normalized = flow_normalize_json(0, -10.0);
+    let normalized = view_normalize_json(0, -10.0);
     assert_eq!(normalized, "{\"spine\":0,\"y\":0}");
-    let advanced = flow_advance_json(0, 0.0, total);
+    let advanced = view_advance_json(0, 0.0, total);
     assert!(advanced.contains("\"spine\":1"), "{advanced}");
 
-    assert!(flow_progress(0, 0.0) < 1.0e-6);
-    assert!((flow_progress(1, total) - 1.0).abs() < 1.0e-6);
+    assert!(view_progress(0, 0.0) < 1.0e-6);
+    assert!((view_progress(1, total) - 1.0).abs() < 1.0e-6);
 }

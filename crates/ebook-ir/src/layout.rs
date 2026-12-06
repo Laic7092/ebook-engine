@@ -12,7 +12,7 @@ pub struct IrVersion {
     pub minor: u16,
 }
 
-pub const IR_VERSION: IrVersion = IrVersion { major: 1, minor: 5 };
+pub const IR_VERSION: IrVersion = IrVersion { major: 2, minor: 0 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Rotate {
@@ -131,14 +131,27 @@ impl DisplayList {
     }
 }
 
+/// 一页的切点与视图变换。内容本身只有一份：`LayoutResult.display` /
+/// `runs` 永远是章内流坐标；`Page` 只记录这一页从流的哪里开始、盖住多高，
+/// 以及页底齐平需要的额外位移。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PageShift {
+    /// 流坐标。从这条内容开始，页内坐标要额外下移 `dy`。
+    pub y: f32,
+    pub dy: f32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Page {
     pub index: u32,
+    /// 页顶在章内流坐标里的位置。分页视图用它做窗口起点。
     pub origin: PointF,
     pub size: SizeF,
     pub inset: EdgesF,
-    pub ops: Span,
+    /// 本页覆盖的全局行区间。流视图忽略它，分页视图只画这一区间。
     pub lines: Span,
+    /// 页底齐平的位移表（`PageShift` 的区间）；空区间表示不拉伸。
+    pub shifts: Span,
     pub anchor: Option<Anchor>,
 }
 
@@ -315,7 +328,15 @@ pub struct DirtyBlock {
 pub struct LayoutResult {
     pub version: IrVersion,
     pub spine: u32,
+    /// 章内连续流的总高。连续滚动/视口定位只认它，不看分页页盒。
+    pub content_height: f32,
+    /// 页切点。连续流视图可以不看；分页视图用它吸附与裁剪。
     pub pages: Vec<Page>,
+    /// 页底齐平的全局位移表，由 `Page.shifts` 引用。
+    pub shifts: Vec<PageShift>,
+    /// 页切点是否因为 `max_pages` 被截断。注意：内容本身仍完整，连续流
+    /// 视图可以继续显示截断点之后的内容。
+    pub pages_truncated: bool,
     pub display: DisplayList,
     pub runs: RunMap,
     /// 块级排版单元表，按 `rect.y` 排序（同 y 父块在前）。
@@ -403,6 +424,22 @@ impl LayoutResult {
             .find(|p| line >= p.lines.start && line < p.lines.end())
     }
 
+    /// 一页的累计位移：流坐标 `y` 在页内被下移多少。
+    pub fn page_shift(&self, page: u32, y: f32) -> f32 {
+        let Some(page) = self.page(page) else {
+            return 0.0;
+        };
+        let shifts = self.shifts.get(page.shifts.as_range()).unwrap_or(&[]);
+        let mut dy = 0.0;
+        for shift in shifts {
+            if shift.y > y + 0.001 {
+                break;
+            }
+            dy = shift.dy;
+        }
+        dy
+    }
+
     /// 全局行号 → 行盒。越界返回 `None`。
     pub fn line(&self, index: u32) -> Option<&LineBox> {
         self.runs.lines.get(index as usize)
@@ -415,32 +452,25 @@ impl LayoutResult {
             .unwrap_or(&[])
     }
 
-    /// 页内坐标 → 排版流坐标。逆着 `paint` 的平移：
-    /// `页内 = 流 - origin + inset`，所以 `流 = 页内 + origin - inset`。
-    fn flow_point(&self, page: u32, p: PointF) -> Option<PointF> {
-        let page = self.page(page)?;
-        Some(PointF::new(
-            p.x + page.origin.x - page.inset.left,
-            p.y + page.origin.y - page.inset.top,
-        ))
-    }
-
     /// 页内坐标命中行盒，再在行内找最近的字形，返回原文位置。
     ///
     /// 字形区间用 `Glyph.dx` 累计：点落在某个字形的前进宽度内就算命中该字形，
     /// 否则取左右最近的边界（左边界优先，保证结果确定）。
     pub fn hit_test(&self, page: u32, p: PointF) -> Option<Location> {
         let page_ref = self.page(page)?;
-        let flow = self.flow_point(page, p)?;
+        let flow_x = p.x + page_ref.origin.x - page_ref.inset.left;
         let start = page_ref.lines.start as usize;
         let end = page_ref.lines.end() as usize;
         let lines = self.runs.lines.get(start..end)?;
-        let (offset, line) = lines
-            .iter()
-            .enumerate()
-            .find(|(_, line)| line.rect.contains(flow))?;
+        let (offset, line) = lines.iter().enumerate().find(|(_, line)| {
+            let top = line.rect.y + self.page_shift(page_ref.index, line.rect.y)
+                - page_ref.origin.y
+                + page_ref.inset.top;
+            let left = line.rect.x - page_ref.origin.x + page_ref.inset.left;
+            p.x >= left && p.x <= left + line.rect.w && p.y >= top && p.y <= top + line.rect.h
+        })?;
         let index = start + offset;
-        let byte = self.nearest_byte(page_ref, line, flow.x);
+        let byte = self.nearest_byte(line, flow_x);
         Some(Location {
             page: page_ref.index,
             line: index as u32,
@@ -449,9 +479,9 @@ impl LayoutResult {
     }
 
     /// 行内离 `x` 最近的字形在本行 `src` 文本里的字节偏移。
-    fn nearest_byte(&self, page: &Page, line: &LineBox, x: f32) -> u32 {
+    fn nearest_byte(&self, line: &LineBox, x: f32) -> u32 {
         let mut best: Option<(f32, u32)> = None;
-        for op in self.display.op_slice(page.ops) {
+        for op in &self.display.ops {
             let Op::GlyphRun(run) = op else { continue };
             if run.glyphs.start < line.glyphs.start || run.glyphs.end() > line.glyphs.end() {
                 continue;
@@ -476,6 +506,43 @@ impl LayoutResult {
             }
         }
         best.map(|(_, ch)| ch).unwrap_or(0)
+    }
+
+    /// 流坐标 → 链接地址。连续滚动/统一视口用它。
+    pub fn link_at_flow(&self, p: PointF) -> Option<&str> {
+        for op in &self.display.ops {
+            if let Op::Link { rect, href } = op {
+                if rect.contains(p) {
+                    return Some(href.as_str());
+                }
+            }
+        }
+        None
+    }
+
+    /// 流坐标 → 原文位置。连续滚动/统一视口用它；分页视图仍用
+    /// [`Self::hit_test`]（它负责页内偏移与页底齐平变换）。
+    pub fn hit_flow(&self, p: PointF) -> Option<Location> {
+        let (index, line) = self
+            .runs
+            .lines
+            .iter()
+            .enumerate()
+            .find(|(_, line)| line.rect.contains(p))
+            .or_else(|| {
+                self.runs.lines.iter().enumerate().min_by(|(_, a), (_, b)| {
+                    let da = rect_distance(a.rect, p);
+                    let db = rect_distance(b.rect, p);
+                    da.total_cmp(&db)
+                })
+            })?;
+        let page = self.page_of_line(index as u32)?;
+        let byte = self.nearest_byte(line, p.x);
+        Some(Location {
+            page: page.index,
+            line: index as u32,
+            byte,
+        })
     }
 
     /// 原文锚点 → 页/行/字节位置。
@@ -558,6 +625,24 @@ impl LayoutResult {
             })
             .max_by_key(|block| block.depth)
     }
+}
+
+fn rect_distance(r: RectF, p: PointF) -> f32 {
+    let dx = if p.x < r.x {
+        r.x - p.x
+    } else if p.x > r.right() {
+        p.x - r.right()
+    } else {
+        0.0
+    };
+    let dy = if p.y < r.y {
+        r.y - p.y
+    } else if p.y > r.bottom() {
+        p.y - r.bottom()
+    } else {
+        0.0
+    };
+    dx * dx + dy * dy
 }
 
 /// op 内部的堆数据长度（`String` 的 text / href、嵌套 `Clip` 的子 op）。

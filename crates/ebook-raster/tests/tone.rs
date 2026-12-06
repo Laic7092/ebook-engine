@@ -18,10 +18,8 @@ fn rect_ir(rect: RectF, color: Rgba8) -> ebook_ir::LayoutResult {
     ir.display.glyphs.clear();
     ir.runs.lines.clear();
     ir.pages.truncate(1);
-    ir.pages[0].ops = Span::EMPTY;
     ir.pages[0].lines = Span::EMPTY;
     ir.display.ops.push(Op::Rect { rect, color });
-    ir.pages[0].ops = Span::new(0, 1);
     ir
 }
 

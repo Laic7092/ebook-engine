@@ -37,11 +37,11 @@ use protocol::{
 ///
 /// 只加新函数、新枚举变体不算破坏（句柄、缓冲区契约不变），但结构体加字段
 /// 一定算：C 是按偏移读的。
-pub const ABI_VERSION: u32 = 5;
+pub const ABI_VERSION: u32 = 6;
 
-/// 一块 flow 画到一半，宿主换了代（`eb_plain_flow_cancel`）：没人要它了，
+/// 一块 view 画到一半，宿主换了代（`eb_plain_view_cancel`）：没人要它了，
 /// 不落盘。宿主不必当成错误，也不要重试同一块。
-pub const EB_FLOW_CANCELLED: i32 = -3;
+pub const EB_VIEW_CANCELLED: i32 = -3;
 
 /// 不透明句柄。所有状态都挂在书上：书、返回字符串、封面缓存。
 ///
@@ -52,7 +52,7 @@ pub struct EbEngine {
     pub(crate) strings: Mutex<StringArena>,
     pub(crate) extras: Mutex<plain::Extras>,
     /// 画面换代：宿主开始画别的一块时加一，正在画的那一块在解下一张图之前
-    /// 退出（见 `eb_plain_flow_cancel`）。**不取引擎锁**：它的意义正是要能在
+    /// 退出（见 `eb_plain_view_cancel`）。**不取引擎锁**：它的意义正是要能在
     /// 锁被别人握着的时候把它松开。
     pub(crate) cancel: AtomicU64,
 }
@@ -200,14 +200,14 @@ pub extern "C" fn eb_struct_size(kind: u32) -> usize {
         plain::EB_STRUCT_LOC => std::mem::size_of::<plain::EbLoc>(),
         plain::EB_STRUCT_SELECTION_RECT => std::mem::size_of::<plain::EbSelectionRect>(),
         plain::EB_STRUCT_LINK => std::mem::size_of::<plain::EbLink>(),
-        plain::EB_STRUCT_FLOW_POS => std::mem::size_of::<plain::EbFlowPos>(),
-        plain::EB_STRUCT_FLOW_CHAPTER => std::mem::size_of::<plain::EbFlowChapter>(),
+        plain::EB_STRUCT_VIEW_POS => std::mem::size_of::<plain::EbViewPos>(),
+        plain::EB_STRUCT_VIEW_CHAPTER => std::mem::size_of::<plain::EbViewChapter>(),
         plain::EB_STRUCT_METADATA => std::mem::size_of::<plain::EbMetadata>(),
         plain::EB_STRUCT_IMAGE_INFO => std::mem::size_of::<plain::EbImageInfo>(),
         plain::EB_STRUCT_LAYOUT_OPTIONS => std::mem::size_of::<plain::EbLayoutOptions>(),
-        plain::EB_STRUCT_FLOW_TILE_OPTIONS => std::mem::size_of::<plain::EbFlowTileOptions>(),
+        plain::EB_STRUCT_VIEW_TILE_OPTIONS => std::mem::size_of::<plain::EbViewTileOptions>(),
         plain::EB_STRUCT_SELECTION => std::mem::size_of::<plain::EbSelection>(),
-        plain::EB_STRUCT_FLOW_HIT => std::mem::size_of::<plain::EbFlowHit>(),
+        plain::EB_STRUCT_VIEW_HIT => std::mem::size_of::<plain::EbViewHit>(),
         _ => 0,
     }
 }
@@ -430,67 +430,67 @@ fn dispatch(engine: &mut Engine, request: Request) -> Response {
                 external: link.external,
             }))
         }
-        Request::FlowBegin { viewport, style } => {
+        Request::ViewBegin { viewport, style } => {
             let viewport = viewport_core(viewport);
             let style = style_core(style);
-            match engine.flow_begin(viewport, style) {
+            match engine.view_begin(viewport, style) {
                 // 不在这里量全书：估计表立即可用，滚到哪章再实测哪章。
-                Ok(_) => match engine.flow_chapters_estimated() {
-                    Ok(chapters) => Response::FlowChapters(
-                        chapters.into_iter().map(flow_chapter_wire).collect(),
+                Ok(_) => match engine.view_chapters_estimated() {
+                    Ok(chapters) => Response::ViewChapters(
+                        chapters.into_iter().map(view_chapter_wire).collect(),
                     ),
                     Err(error) => Response::Error(error.to_string()),
                 },
                 Err(error) => Response::Error(error.to_string()),
             }
         }
-        Request::FlowChapters => match engine.flow_chapters() {
+        Request::ViewChapters => match engine.view_chapters() {
             Ok(chapters) => {
-                Response::FlowChapters(chapters.into_iter().map(flow_chapter_wire).collect())
+                Response::ViewChapters(chapters.into_iter().map(view_chapter_wire).collect())
             }
             Err(error) => Response::Error(error.to_string()),
         },
-        Request::FlowChaptersEstimated => match engine.flow_chapters_estimated() {
+        Request::ViewChaptersEstimated => match engine.view_chapters_estimated() {
             Ok(chapters) => {
-                Response::FlowChapters(chapters.into_iter().map(flow_chapter_wire).collect())
+                Response::ViewChapters(chapters.into_iter().map(view_chapter_wire).collect())
             }
             Err(error) => Response::Error(error.to_string()),
         },
-        Request::FlowMetrics => match engine.flow_metrics() {
-            Ok(metrics) => Response::FlowMetrics(protocol::FlowMetrics {
+        Request::ViewMetrics => match engine.view_metrics() {
+            Ok(metrics) => Response::ViewMetrics(protocol::ViewMetrics {
                 total_estimate: metrics.total_estimate,
                 measured: metrics.measured,
                 count: metrics.count,
             }),
             Err(error) => Response::Error(error.to_string()),
         },
-        Request::FlowIndexExport => match engine.flow_index_export() {
+        Request::ViewIndexExport => match engine.view_index_export() {
             Ok(bytes) => Response::Index(bytes),
             Err(error) => Response::Error(error.to_string()),
         },
-        Request::FlowIndexImport { bytes } => match engine.flow_index_import(&bytes) {
+        Request::ViewIndexImport { bytes } => match engine.view_index_import(&bytes) {
             Ok(imported) => Response::Flag(imported),
             Err(error) => Response::Error(error.to_string()),
         },
-        Request::FlowChapter { index } => match engine.flow_chapter(index as usize) {
-            Ok(chapter) => Response::FlowChapter(Some(flow_chapter_wire(chapter))),
-            Err(ebook_reader::EngineError::ChapterOutOfRange(_)) => Response::FlowChapter(None),
+        Request::ViewChapter { index } => match engine.view_chapter(index as usize) {
+            Ok(chapter) => Response::ViewChapter(Some(view_chapter_wire(chapter))),
+            Err(ebook_reader::EngineError::ChapterOutOfRange(_)) => Response::ViewChapter(None),
             Err(error) => Response::Error(error.to_string()),
         },
-        Request::FlowEstimate { index } => match engine.flow_estimate(index as usize) {
-            Ok(chapter) => Response::FlowChapter(Some(flow_chapter_wire(chapter))),
-            Err(ebook_reader::EngineError::ChapterOutOfRange(_)) => Response::FlowChapter(None),
+        Request::ViewEstimate { index } => match engine.view_estimate(index as usize) {
+            Ok(chapter) => Response::ViewChapter(Some(view_chapter_wire(chapter))),
+            Err(ebook_reader::EngineError::ChapterOutOfRange(_)) => Response::ViewChapter(None),
             Err(error) => Response::Error(error.to_string()),
         },
-        Request::FlowTotalEstimate => match engine.flow_total_estimate() {
+        Request::ViewTotalEstimate => match engine.view_total_estimate() {
             Ok(height) => Response::Number(height),
             Err(error) => Response::Error(error.to_string()),
         },
-        Request::FlowAdvance { pos, dy } => match engine.flow_advance(flow_pos_core(pos), dy) {
-            Ok(pos) => Response::FlowPosition(Some(flow_pos_wire(pos))),
+        Request::ViewAdvance { pos, dy } => match engine.view_advance(view_pos_core(pos), dy) {
+            Ok(pos) => Response::ViewPosition(Some(view_pos_wire(pos))),
             Err(error) => Response::Error(error.to_string()),
         },
-        Request::FlowTile {
+        Request::ViewTile {
             pos,
             height,
             scale,
@@ -498,8 +498,8 @@ fn dispatch(engine: &mut Engine, request: Request) -> Response {
             paper,
             bold,
             skip_images,
-        } => match engine.flow_tile_with(
-            flow_pos_core(pos),
+        } => match engine.view_tile_with(
+            view_pos_core(pos),
             height,
             scale,
             ink,
@@ -515,24 +515,24 @@ fn dispatch(engine: &mut Engine, request: Request) -> Response {
                 height: bitmap.height,
                 rgba: bitmap.rgba,
             },
-            Ok(None) => Response::Error(String::from("flow tile cancelled")),
+            Ok(None) => Response::Error(String::from("view tile cancelled")),
             Err(error) => Response::Error(error.to_string()),
         },
-        Request::FlowHit { pos, x, y } => match engine.flow_hit(flow_pos_core(pos), x, y) {
-            Ok(hit) => Response::FlowHit(hit.map(flow_hit_wire)),
+        Request::ViewHit { pos, x, y } => match engine.view_hit(view_pos_core(pos), x, y) {
+            Ok(hit) => Response::ViewHit(hit.map(view_hit_wire)),
             Err(error) => Response::Error(error.to_string()),
         },
-        Request::FlowLine { spine, line } => match engine.flow_line(spine as usize, line) {
-            Ok(pos) => Response::FlowPosition(pos.map(flow_pos_wire)),
+        Request::ViewLine { spine, line } => match engine.view_line(spine as usize, line) {
+            Ok(pos) => Response::ViewPosition(pos.map(view_pos_wire)),
             Err(error) => Response::Error(error.to_string()),
         },
-        Request::FlowAnchor { spine, fragment } => {
-            match engine.flow_anchor(spine as usize, &fragment) {
-                Ok(pos) => Response::FlowPosition(pos.map(flow_pos_wire)),
+        Request::ViewAnchor { spine, fragment } => {
+            match engine.view_anchor(spine as usize, &fragment) {
+                Ok(pos) => Response::ViewPosition(pos.map(view_pos_wire)),
                 Err(error) => Response::Error(error.to_string()),
             }
         }
-        Request::FlowProgress { pos } => match engine.flow_progress(flow_pos_core(pos)) {
+        Request::ViewProgress { pos } => match engine.view_progress(view_pos_core(pos)) {
             Ok(progress) => Response::Number(progress),
             Err(error) => Response::Error(error.to_string()),
         },
@@ -634,8 +634,8 @@ fn style_core(style: protocol::Style) -> Style {
     }
 }
 
-fn flow_chapter_wire(chapter: ebook_reader::FlowChapter) -> protocol::FlowChapter {
-    protocol::FlowChapter {
+fn view_chapter_wire(chapter: ebook_reader::ViewChapter) -> protocol::ViewChapter {
+    protocol::ViewChapter {
         spine: chapter.spine,
         height: chapter.height,
         ok: chapter.ok,
@@ -643,22 +643,22 @@ fn flow_chapter_wire(chapter: ebook_reader::FlowChapter) -> protocol::FlowChapte
     }
 }
 
-fn flow_pos_core(pos: protocol::FlowPos) -> ebook_reader::FlowPos {
-    ebook_reader::FlowPos {
+fn view_pos_core(pos: protocol::ViewPos) -> ebook_reader::ViewPos {
+    ebook_reader::ViewPos {
         spine: pos.spine,
         y: pos.y,
     }
 }
 
-fn flow_pos_wire(pos: ebook_reader::FlowPos) -> protocol::FlowPos {
-    protocol::FlowPos {
+fn view_pos_wire(pos: ebook_reader::ViewPos) -> protocol::ViewPos {
+    protocol::ViewPos {
         spine: pos.spine,
         y: pos.y,
     }
 }
 
-fn flow_hit_wire(hit: ebook_reader::FlowHit) -> protocol::FlowHit {
-    protocol::FlowHit {
+fn view_hit_wire(hit: ebook_reader::ViewHit) -> protocol::ViewHit {
+    protocol::ViewHit {
         spine: hit.spine,
         line: hit.line,
         byte: hit.byte,

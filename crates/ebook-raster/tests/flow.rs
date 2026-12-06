@@ -5,9 +5,7 @@ use ebook_format::xhtml::{build, NoAssets};
 use ebook_ir::{
     EdgesF, FontId, GlyphBitmap, ImageData, ImageId, LayoutResult, Resources, Rgba8, StyledDoc,
 };
-use ebook_layout::{
-    Layout, LayoutEnv, LayoutOptions, Mode, NoImageSizes, PageConstraint, StubMeasurer,
-};
+use ebook_layout::{Layout, LayoutEnv, LayoutOptions, NoImageSizes, PageConstraint, StubMeasurer};
 use ebook_raster::RgbaSurface;
 
 struct FixedResources;
@@ -56,10 +54,7 @@ fn flow_ir() -> LayoutResult {
         resources: &NoImageSizes,
     };
     let constraint = PageConstraint::new(200.0, 200.0).with_margin(EdgesF::all(0.0));
-    let options = LayoutOptions {
-        mode: Mode::Flow,
-        ..LayoutOptions::default()
-    };
+    let options = LayoutOptions::default();
     Layout::new().layout_with(&doc, &env, &constraint, &options)
 }
 
@@ -82,15 +77,17 @@ fn ink(surface: &RgbaSurface) -> usize {
 #[test]
 fn a_tile_starts_at_its_own_content_y() {
     let ir = flow_ir();
-    assert_eq!(ir.pages.len(), 1);
-    let page = &ir.pages[0];
-    assert!(page.size.h > 400.0, "content height {}", page.size.h);
+    assert!(
+        ir.content_height > 400.0,
+        "content height {}",
+        ir.content_height
+    );
 
     let top = window(&ir, 0.0, 200.0);
     // 同一份内容，窗口下移半行：像素必然跟着走，说明 `top` 真的在平移，
     // 而不是每次从页首重画。
     let shifted = window(&ir, 12.0, 200.0);
-    let bottom = window(&ir, page.size.h - 200.0, 200.0);
+    let bottom = window(&ir, ir.content_height - 200.0, 200.0);
     assert!(ink(&top) > 0);
     assert!(ink(&shifted) > 0);
     assert!(ink(&bottom) > 0);
@@ -100,8 +97,7 @@ fn a_tile_starts_at_its_own_content_y() {
 #[test]
 fn beyond_the_content_is_paper() {
     let ir = flow_ir();
-    let page = &ir.pages[0];
-    let empty = window(&ir, page.size.h + 10_000.0, 200.0);
+    let empty = window(&ir, ir.content_height + 10_000.0, 200.0);
     assert_eq!(ink(&empty), 0);
 }
 
@@ -157,13 +153,12 @@ fn counted(ir: &LayoutResult, top: f32, height: f32) -> usize {
 #[test]
 fn a_tile_only_touches_glyphs_inside_its_band() {
     let ir = flow_ir();
-    let page = &ir.pages[0];
     // 整页 = 全章：每行都查。
-    let whole = counted(&ir, 0.0, page.size.h);
+    let whole = counted(&ir, 0.0, ir.content_height);
     assert!(whole > 100, "整页字形数 {whole}");
 
     // 128pt 的一屏只该查那几行的字形，而不是整章。
-    let tile = counted(&ir, page.size.h / 2.0, 128.0);
+    let tile = counted(&ir, ir.content_height / 2.0, 128.0);
     assert!(tile > 0, "窗口里应该有字");
     assert!(
         tile * 4 < whole,
@@ -171,10 +166,10 @@ fn a_tile_only_touches_glyphs_inside_its_band() {
     );
 
     // 窗口下移仍然只查自己那一段（代价跟 y 无关，跟窗口高有关）。
-    let lower = counted(&ir, page.size.h - 128.0, 128.0);
+    let lower = counted(&ir, ir.content_height - 128.0, 128.0);
     assert!(lower > 0);
     assert!(lower * 4 < whole, "底部窗口查了 {lower} 个字形");
 
     // 内容之外的窗口一个字形都不查。
-    assert_eq!(counted(&ir, page.size.h + 500.0, 128.0), 0);
+    assert_eq!(counted(&ir, ir.content_height + 500.0, 128.0), 0);
 }

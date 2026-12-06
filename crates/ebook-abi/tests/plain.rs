@@ -109,7 +109,7 @@ fn layout(
     unsafe { eb_plain_layout(engine, &options) }
 }
 #[allow(clippy::too_many_arguments)]
-fn flow_begin(
+fn view_begin(
     engine: *mut EbEngine,
     width: f32,
     height: f32,
@@ -127,22 +127,22 @@ fn flow_begin(
         0, width, height, top, right, bottom, left, font_scale, line_scale, letter_px, word_px,
         align,
     );
-    unsafe { eb_plain_flow_begin(engine, &options) }
+    unsafe { eb_plain_view_begin(engine, &options) }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn flow_tile_options(
-    pos: EbFlowPos,
+fn view_tile_options(
+    pos: EbViewPos,
     height: f32,
     scale: f32,
     ink: u32,
     paper: u32,
     bold: bool,
     skip_images: bool,
-) -> EbFlowTileOptions {
-    EbFlowTileOptions {
-        size: std::mem::size_of::<EbFlowTileOptions>() as u32,
-        version: EB_FLOW_TILE_OPTIONS_VERSION,
+) -> EbViewTileOptions {
+    EbViewTileOptions {
+        size: std::mem::size_of::<EbViewTileOptions>() as u32,
+        version: EB_VIEW_TILE_OPTIONS_VERSION,
         pos,
         height,
         scale,
@@ -257,20 +257,20 @@ fn raw_writes_are_atomic_and_leave_no_parts() {
 }
 
 #[test]
-fn flow_writes_a_tile_and_is_deterministic() {
+fn view_writes_a_tile_and_is_deterministic() {
     let _guard = serial();
     let (engine, has_font) = open_book();
-    assert!(flow_begin(engine, 400.0, 700.0, 0.0, 24.0, 0.0, 24.0, 1.0, 1.0, 0.0, 0.0, 0) >= 1);
-    let chapter = eb_plain_flow_chapter(engine, 0);
+    assert!(view_begin(engine, 400.0, 700.0, 0.0, 24.0, 0.0, 24.0, 1.0, 1.0, 0.0, 0.0, 0) >= 1);
+    let chapter = eb_plain_view_chapter(engine, 0);
     assert_eq!(chapter.ok, 1);
     assert!(chapter.height > 0.0, "content height {}", chapter.height);
 
-    let pos = EbFlowPos { spine: 0, y: 0.0 };
-    let opts = flow_tile_options(pos, 300.0, 2.0, 0, 0, false, false);
-    let path = std::env::temp_dir().join("eb-plain-flow-slice.raw");
+    let pos = EbViewPos { spine: 0, y: 0.0 };
+    let opts = view_tile_options(pos, 300.0, 2.0, 0, 0, false, false);
+    let path = std::env::temp_dir().join("eb-plain-view-slice.raw");
     let c_path = CString::new(path.to_str().unwrap()).unwrap();
     assert_eq!(
-        unsafe { eb_plain_flow_tile(engine, &opts, c_path.as_ptr()) },
+        unsafe { eb_plain_view_tile(engine, &opts, c_path.as_ptr()) },
         0,
         "瓦片光栅化失败"
     );
@@ -283,19 +283,19 @@ fn flow_writes_a_tile_and_is_deterministic() {
     assert_eq!(bytes.len(), 12 + (width * slice_height * 4) as usize);
 
     // 同一位置再来一次逐字节相同。
-    let again = std::env::temp_dir().join("eb-plain-flow-slice-again.raw");
+    let again = std::env::temp_dir().join("eb-plain-view-slice-again.raw");
     let c_again = CString::new(again.to_str().unwrap()).unwrap();
     assert_eq!(
-        unsafe { eb_plain_flow_tile(engine, &opts, c_again.as_ptr()) },
+        unsafe { eb_plain_view_tile(engine, &opts, c_again.as_ptr()) },
         0
     );
     assert_eq!(std::fs::read(&again).unwrap(), bytes);
 
     // 不同 y 是不同的一片。
-    let lower = std::env::temp_dir().join("eb-plain-flow-lower.raw");
+    let lower = std::env::temp_dir().join("eb-plain-view-lower.raw");
     let c_lower = CString::new(lower.to_str().unwrap()).unwrap();
-    let lower_opts = flow_tile_options(
-        EbFlowPos {
+    let lower_opts = view_tile_options(
+        EbViewPos {
             spine: 0,
             y: chapter.height / 2.0,
         },
@@ -307,7 +307,7 @@ fn flow_writes_a_tile_and_is_deterministic() {
         false,
     );
     assert_eq!(
-        unsafe { eb_plain_flow_tile(engine, &lower_opts, c_lower.as_ptr()) },
+        unsafe { eb_plain_view_tile(engine, &lower_opts, c_lower.as_ptr()) },
         0
     );
     let lower_bytes = std::fs::read(&lower).unwrap();
@@ -317,7 +317,7 @@ fn flow_writes_a_tile_and_is_deterministic() {
         assert_eq!(lower_bytes.len(), bytes.len());
     }
 
-    let hit = eb_plain_flow_hit(engine, pos, 40.0, 40.0);
+    let hit = eb_plain_view_hit(engine, pos, 40.0, 40.0);
     assert_eq!(hit.ok, 1);
     assert_eq!(hit.spine, 0);
 
@@ -757,65 +757,65 @@ fn timings() {
 }
 
 #[test]
-fn flow_session_is_cross_chapter_and_tile_rendering_works() {
+fn view_session_is_cross_chapter_and_tile_rendering_works() {
     let _guard = serial();
     // 跨章需要真 EPUB（两章）；夹具不在就跳过。
     let Ok(bytes) = std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../fixtures/demo.epub"
     )) else {
-        eprintln!("fixtures/demo.epub 不在，跳过 flow 测试");
+        eprintln!("fixtures/demo.epub 不在，跳过 view 测试");
         return;
     };
     let engine = unsafe { eb_plain_open(bytes.as_ptr(), bytes.len(), c"demo.epub".as_ptr()) };
     assert!(!engine.is_null());
 
-    let origin = EbFlowPos { spine: 0, y: 0.0 };
-    // 没开始 flow：明确错误，而不是看起来像 0 的值。
-    assert_eq!(eb_plain_flow_total_estimate(engine), -1.0);
-    assert_eq!(eb_plain_flow_chapter(engine, 0).ok, 0);
-    assert_eq!(eb_plain_flow_hit(engine, origin, 0.0, 0.0).ok, 0);
+    let origin = EbViewPos { spine: 0, y: 0.0 };
+    // 没开始 view：明确错误，而不是看起来像 0 的值。
+    assert_eq!(eb_plain_view_total_estimate(engine), -1.0);
+    assert_eq!(eb_plain_view_chapter(engine, 0).ok, 0);
+    assert_eq!(eb_plain_view_hit(engine, origin, 0.0, 0.0).ok, 0);
 
     assert_eq!(
-        flow_begin(engine, 400.0, 700.0, 0.0, 24.0, 0.0, 24.0, 1.0, 1.0, 0.0, 0.0, 0),
+        view_begin(engine, 400.0, 700.0, 0.0, 24.0, 0.0, 24.0, 1.0, 1.0, 0.0, 0.0, 0),
         2,
         "demo.epub 应有两章"
     );
-    assert_eq!(eb_plain_flow_chapter_count(engine), 2);
+    assert_eq!(eb_plain_view_chapter_count(engine), 2);
 
-    let first = eb_plain_flow_chapter(engine, 0);
+    let first = eb_plain_view_chapter(engine, 0);
     assert_eq!(first.ok, 1);
     assert_eq!(first.spine, 0);
     assert_eq!(first.estimated, 0);
     assert!(first.height > 0.0, "第 0 章没有高度");
-    let second = eb_plain_flow_chapter(engine, 1);
+    let second = eb_plain_view_chapter(engine, 1);
     assert_eq!(second.ok, 1);
     assert_eq!(second.spine, 1);
     assert_eq!(second.estimated, 0);
     assert!(second.height > 0.0, "第 1 章没有高度");
 
     // 越界下标：ok == 0，不是崩溃。
-    let beyond = eb_plain_flow_chapter(engine, 7);
+    let beyond = eb_plain_view_chapter(engine, 7);
     assert_eq!(beyond.ok, 0);
 
     // 两章都实测过，估计总高就是两章真实高度之和；没有取整到视口倍数。
-    let total = eb_plain_flow_total_estimate(engine);
+    let total = eb_plain_view_total_estimate(engine);
     assert!(total > 0.0);
     assert!((total - (first.height + second.height)).abs() < 0.01);
 
     // 跨章的一屏：从第 0 章末尾开始，高度 120。
     let y = (first.height - 40.0).max(0.0);
-    let path = std::env::temp_dir().join("eb-plain-flow-tile.eqp");
+    let path = std::env::temp_dir().join("eb-plain-view-tile.eqp");
     let c_path = CString::new(path.to_str().unwrap()).unwrap();
-    let opts = flow_tile_options(EbFlowPos { spine: 0, y }, 120.0, 1.0, 0, 0, false, false);
+    let opts = view_tile_options(EbViewPos { spine: 0, y }, 120.0, 1.0, 0, 0, false, false);
     assert_eq!(
-        unsafe { eb_plain_flow_tile(engine, &opts, c_path.as_ptr()) },
+        unsafe { eb_plain_view_tile(engine, &opts, c_path.as_ptr()) },
         0,
         "跨章瓦片写文件失败"
     );
     let on_disk = std::fs::read(&path).unwrap();
     let mut len = 0usize;
-    let ptr = unsafe { eb_plain_flow_tile_bytes(engine, &opts, &mut len) };
+    let ptr = unsafe { eb_plain_view_tile_bytes(engine, &opts, &mut len) };
     assert!(!ptr.is_null(), "内存瓦片返回空指针");
     let in_memory = unsafe { std::slice::from_raw_parts(ptr, len).to_vec() };
     unsafe { ebook_abi::eb_free(ptr, len) };
@@ -825,30 +825,30 @@ fn flow_session_is_cross_chapter_and_tile_rendering_works() {
     assert_eq!(u32::from_le_bytes(on_disk[8..12].try_into().unwrap()), 120);
 
     // 命中：位置是 (spine, y)，不是全书 y。
-    let hit = eb_plain_flow_hit(engine, EbFlowPos { spine: 1, y: 0.0 }, 60.0, 30.0);
+    let hit = eb_plain_view_hit(engine, EbViewPos { spine: 1, y: 0.0 }, 60.0, 30.0);
     assert_eq!(hit.ok, 1);
     assert_eq!(hit.spine, 1);
-    let line = eb_plain_flow_line(engine, 1, hit.line);
+    let line = eb_plain_view_line(engine, 1, hit.line);
     assert_eq!(line.spine, 1);
     assert!((line.y - hit.y).abs() < 0.01, "{} vs {}", line.y, hit.y);
 
     // 目录/链接跳转：锚点 → 位置。
-    let anchor = unsafe { eb_plain_flow_anchor(engine, 0, c"note".as_ptr()) };
+    let anchor = unsafe { eb_plain_view_anchor(engine, 0, c"note".as_ptr()) };
     assert_eq!(anchor.spine, 0);
     assert!(
         anchor.y >= 0.0 && anchor.y < first.height,
         "anchor {anchor:?}"
     );
-    let missing = unsafe { eb_plain_flow_anchor(engine, 0, c"nope".as_ptr()) };
+    let missing = unsafe { eb_plain_view_anchor(engine, 0, c"nope".as_ptr()) };
     assert_eq!(missing.spine, u32::MAX);
-    let bad = unsafe { eb_plain_flow_anchor(engine, 99, c"note".as_ptr()) };
+    let bad = unsafe { eb_plain_view_anchor(engine, 99, c"note".as_ptr()) };
     assert_eq!(bad.spine, u32::MAX);
 
     // 进度：书首 0，书尾 1。
-    assert!(eb_plain_flow_progress(engine, origin).abs() < 1.0e-6);
-    let end = eb_plain_flow_progress(
+    assert!(eb_plain_view_progress(engine, origin).abs() < 1.0e-6);
+    let end = eb_plain_view_progress(
         engine,
-        EbFlowPos {
+        EbViewPos {
             spine: 1,
             y: second.height,
         },
@@ -856,35 +856,35 @@ fn flow_session_is_cross_chapter_and_tile_rendering_works() {
     assert!((end - 1.0).abs() < 1.0e-6, "end {end}");
 
     // 步进：跨过第 0 章正好到第 1 章首；再退回来。
-    let next = eb_plain_flow_advance(engine, origin, first.height);
+    let next = eb_plain_view_advance(engine, origin, first.height);
     assert_eq!(next.spine, 1);
     assert!(next.y.abs() < 0.01, "next {next:?}");
-    let back = eb_plain_flow_advance(engine, next, -first.height);
+    let back = eb_plain_view_advance(engine, next, -first.height);
     assert_eq!(back.spine, 0);
     assert!(back.y.abs() < 0.01, "back {back:?}");
 
     // 高度索引落盘/读回：键一致就成功，缺文件返回 0。
-    let index_path = std::env::temp_dir().join("eb-plain-flow-index.bin");
+    let index_path = std::env::temp_dir().join("eb-plain-view-index.bin");
     let c_index = CString::new(index_path.to_str().unwrap()).unwrap();
-    assert!(eb_plain_flow_index_write(engine, c_index.as_ptr()) > 0);
-    assert_eq!(eb_plain_flow_index_read(engine, c_index.as_ptr()), 1);
+    assert!(eb_plain_view_index_write(engine, c_index.as_ptr()) > 0);
+    assert_eq!(eb_plain_view_index_read(engine, c_index.as_ptr()), 1);
     let _ = std::fs::remove_file(&index_path);
-    assert_eq!(eb_plain_flow_index_read(engine, c_index.as_ptr()), 0);
+    assert_eq!(eb_plain_view_index_read(engine, c_index.as_ptr()), 0);
 
     let _ = std::fs::remove_file(&path);
     eb_plain_close(engine);
 }
 
 #[test]
-fn flow_requires_a_handle_and_a_book() {
+fn view_requires_a_handle_and_a_book() {
     let _guard = serial();
-    let pos = EbFlowPos { spine: 0, y: 0.0 };
-    let opts = flow_tile_options(pos, 10.0, 1.0, 0, 0, false, false);
-    let path = std::env::temp_dir().join("eb-plain-flow-none.eqp");
+    let pos = EbViewPos { spine: 0, y: 0.0 };
+    let opts = view_tile_options(pos, 10.0, 1.0, 0, 0, false, false);
+    let path = std::env::temp_dir().join("eb-plain-view-none.eqp");
     let c_path = CString::new(path.to_str().unwrap()).unwrap();
 
     assert_eq!(
-        flow_begin(
+        view_begin(
             std::ptr::null_mut(),
             400.0,
             700.0,
@@ -900,37 +900,37 @@ fn flow_requires_a_handle_and_a_book() {
         ),
         -1
     );
-    assert_eq!(eb_plain_flow_chapter_count(std::ptr::null_mut()), 0);
-    assert_eq!(eb_plain_flow_chapter(std::ptr::null_mut(), 0).ok, 0);
-    assert_eq!(eb_plain_flow_total_estimate(std::ptr::null_mut()), -1.0);
-    assert_eq!(eb_plain_flow_hit(std::ptr::null_mut(), pos, 0.0, 0.0).ok, 0);
+    assert_eq!(eb_plain_view_chapter_count(std::ptr::null_mut()), 0);
+    assert_eq!(eb_plain_view_chapter(std::ptr::null_mut(), 0).ok, 0);
+    assert_eq!(eb_plain_view_total_estimate(std::ptr::null_mut()), -1.0);
+    assert_eq!(eb_plain_view_hit(std::ptr::null_mut(), pos, 0.0, 0.0).ok, 0);
     assert_eq!(
-        eb_plain_flow_line(std::ptr::null_mut(), 0, 0).spine,
+        eb_plain_view_line(std::ptr::null_mut(), 0, 0).spine,
         u32::MAX
     );
     assert_eq!(
-        unsafe { eb_plain_flow_anchor(std::ptr::null_mut(), 0, c"x".as_ptr()) }.spine,
+        unsafe { eb_plain_view_anchor(std::ptr::null_mut(), 0, c"x".as_ptr()) }.spine,
         u32::MAX
     );
-    assert_eq!(eb_plain_flow_progress(std::ptr::null_mut(), pos), -1.0);
+    assert_eq!(eb_plain_view_progress(std::ptr::null_mut(), pos), -1.0);
     assert_eq!(
-        eb_plain_flow_advance(std::ptr::null_mut(), pos, 1.0).spine,
+        eb_plain_view_advance(std::ptr::null_mut(), pos, 1.0).spine,
         u32::MAX
     );
 
     let mut len = 123usize;
-    assert!(unsafe { eb_plain_flow_tile_bytes(std::ptr::null_mut(), &opts, &mut len) }.is_null());
+    assert!(unsafe { eb_plain_view_tile_bytes(std::ptr::null_mut(), &opts, &mut len) }.is_null());
     assert_eq!(len, 0, "失败时 out_len 要清 0");
     assert_eq!(
-        unsafe { eb_plain_flow_tile(std::ptr::null_mut(), &opts, c_path.as_ptr()) },
+        unsafe { eb_plain_view_tile(std::ptr::null_mut(), &opts, c_path.as_ptr()) },
         -1
     );
     assert_eq!(
-        unsafe { eb_plain_flow_tile(std::ptr::null_mut(), std::ptr::null(), c_path.as_ptr()) },
+        unsafe { eb_plain_view_tile(std::ptr::null_mut(), std::ptr::null(), c_path.as_ptr()) },
         -2
     );
     // 空句柄上换代不崩。
-    eb_plain_flow_cancel(std::ptr::null_mut());
+    eb_plain_view_cancel(std::ptr::null_mut());
 }
 
 #[test]
@@ -1020,12 +1020,12 @@ fn a_locator_survives_a_relayout() {
     assert_eq!(eb_plain_close(id), 0);
 }
 
-/// 一屏 flow 可以分两次落盘：先只有字（几毫秒），再把图画上。
+/// 一屏 view 可以分两次落盘：先只有字（几毫秒），再把图画上。
 ///
 /// 这是宿主「先字后图」用的入口，也是滚动的白块消失的地方：读者滑到一块新
 /// 瓦子的那一刻就有字可看，不必等一张图解完。
 #[test]
-fn a_flow_tile_can_be_written_text_first_and_cancelled() {
+fn a_view_tile_can_be_written_text_first_and_cancelled() {
     let _guard = serial();
     let Ok(bytes) = std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -1037,30 +1037,30 @@ fn a_flow_tile_can_be_written_text_first_and_cancelled() {
     let engine = unsafe { eb_plain_open(bytes.as_ptr(), bytes.len(), c"demo.epub".as_ptr()) };
     assert!(!engine.is_null());
     assert_eq!(
-        flow_begin(engine, 400.0, 700.0, 0.0, 24.0, 0.0, 24.0, 1.0, 1.0, 0.0, 0.0, 0),
+        view_begin(engine, 400.0, 700.0, 0.0, 24.0, 0.0, 24.0, 1.0, 1.0, 0.0, 0.0, 0),
         2
     );
-    let chapter = eb_plain_flow_chapter(engine, 0);
+    let chapter = eb_plain_view_chapter(engine, 0);
     assert_eq!(chapter.ok, 1);
 
     // 同一块位置，先只有字，再全是图。
-    let text_path = std::env::temp_dir().join("eb-plain-flow-text.eqp");
-    let full_path = std::env::temp_dir().join("eb-plain-flow-full.eqp");
+    let text_path = std::env::temp_dir().join("eb-plain-view-text.eqp");
+    let full_path = std::env::temp_dir().join("eb-plain-view-full.eqp");
     let _ = std::fs::remove_file(&text_path);
     let _ = std::fs::remove_file(&full_path);
     let text_c = CString::new(text_path.to_str().unwrap()).unwrap();
     let full_c = CString::new(full_path.to_str().unwrap()).unwrap();
-    let pos = EbFlowPos { spine: 0, y: 0.0 };
+    let pos = EbViewPos { spine: 0, y: 0.0 };
 
-    let text_opts = flow_tile_options(pos, chapter.height, 2.0, 0, 0, false, true);
-    let full_opts = flow_tile_options(pos, chapter.height, 2.0, 0, 0, false, false);
+    let text_opts = view_tile_options(pos, chapter.height, 2.0, 0, 0, false, true);
+    let full_opts = view_tile_options(pos, chapter.height, 2.0, 0, 0, false, false);
     assert_eq!(
-        unsafe { eb_plain_flow_tile(engine, &text_opts, text_c.as_ptr()) },
+        unsafe { eb_plain_view_tile(engine, &text_opts, text_c.as_ptr()) },
         0,
         "文字版落盘失败"
     );
     assert_eq!(
-        unsafe { eb_plain_flow_tile(engine, &full_opts, full_c.as_ptr()) },
+        unsafe { eb_plain_view_tile(engine, &full_opts, full_c.as_ptr()) },
         0,
         "完整版落盘失败"
     );
@@ -1077,28 +1077,28 @@ fn a_flow_tile_can_be_written_text_first_and_cancelled() {
 
     // 取消只是「下一次别再画了」，不是「以后都别画了」：换代之后开始的
     // 一次绘制照常完成（宿主的每次滑动都会先换代再画）。
-    eb_plain_flow_cancel(engine);
-    let again = std::env::temp_dir().join("eb-plain-flow-again.eqp");
+    eb_plain_view_cancel(engine);
+    let again = std::env::temp_dir().join("eb-plain-view-again.eqp");
     let _ = std::fs::remove_file(&again);
     let again_c = CString::new(again.to_str().unwrap()).unwrap();
     assert_eq!(
-        unsafe { eb_plain_flow_tile(engine, &text_opts, again_c.as_ptr()) },
+        unsafe { eb_plain_view_tile(engine, &text_opts, again_c.as_ptr()) },
         0,
         "换代之后新的一块应当照常画"
     );
 
     // 参数错照旧给错误码，不 panic。
-    let zero = flow_tile_options(pos, 0.0, 1.0, 0, 0, false, true);
+    let zero = view_tile_options(pos, 0.0, 1.0, 0, 0, false, true);
     assert_eq!(
-        unsafe { eb_plain_flow_tile(engine, &zero, text_c.as_ptr()) },
+        unsafe { eb_plain_view_tile(engine, &zero, text_c.as_ptr()) },
         -2
     );
     assert_eq!(
-        unsafe { eb_plain_flow_tile(engine, &text_opts, std::ptr::null()) },
+        unsafe { eb_plain_view_tile(engine, &text_opts, std::ptr::null()) },
         -1
     );
     // 空句柄上换代不崩。
-    eb_plain_flow_cancel(std::ptr::null_mut());
+    eb_plain_view_cancel(std::ptr::null_mut());
 
     let _ = std::fs::remove_file(&text_path);
     let _ = std::fs::remove_file(&full_path);

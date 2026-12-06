@@ -404,7 +404,7 @@ fn flow_ir() -> Vec<u8> {
         resources: &NoImageSizes,
     };
     let constraint = PageConstraint::new(600.0, 800.0).with_margin(EdgesF::all(24.0));
-    let ir = Layout::new().layout_with(&doc, &env, &constraint, &LayoutOptions::flow());
+    let ir = Layout::new().layout_with(&doc, &env, &constraint, &LayoutOptions::default());
     codec::to_bytes(&ir).expect("encode")
 }
 

@@ -201,7 +201,6 @@ fn check(doc: &StyledDoc, ir: &LayoutResult) -> Result<(), String> {
     if lines > 0 && ir.pages.is_empty() {
         return Err(String::from("lines without pages"));
     }
-    let mut op_cursor = 0;
     let mut line_cursor = 0;
     let mut prev_origin = f32::NEG_INFINITY;
     for page in &ir.pages {
@@ -209,13 +208,6 @@ fn check(doc: &StyledDoc, ir: &LayoutResult) -> Result<(), String> {
             return Err(format!("page {} origin went backwards", page.index));
         }
         prev_origin = page.origin.y;
-        if page.ops.start != op_cursor {
-            return Err(format!(
-                "page {} ops at {} not {}",
-                page.index, page.ops.start, op_cursor
-            ));
-        }
-        op_cursor += page.ops.len;
         if page.lines.start != line_cursor {
             return Err(format!(
                 "page {} lines at {} not {}",
@@ -250,13 +242,6 @@ fn check(doc: &StyledDoc, ir: &LayoutResult) -> Result<(), String> {
                 return Err(format!("page {} line x {}", page.index, line.rect.x));
             }
         }
-    }
-    if op_cursor != ir.display.ops.len() as u32 {
-        return Err(format!(
-            "pages cover {} of {} ops",
-            op_cursor,
-            ir.display.ops.len()
-        ));
     }
     if line_cursor != lines {
         return Err(format!("pages cover {} of {} lines", line_cursor, lines));

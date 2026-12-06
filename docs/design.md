@@ -255,9 +255,9 @@ golden test 失去意义，跨端一致性也无法证明。
   JS 不解析 CSS，也不重新断行。
 - `eb_layout*` 返回 IR 字节，供 `contract` 和调试使用；IR 仍是 native/wasm
   的字节契约（`EBIR` + postcard）。
-- `eb_flow_*` 把同一个 `Engine` 的连续流暴露给 wasm：位置是 `(spine, y)`，
-  `eb_flow_tile` 返回一屏 RGBA，`eb_flow_hit` / `eb_flow_line` /
-  `eb_flow_anchor` / `eb_flow_progress` 都走章内坐标。
+- `eb_view_*` 把同一个 `Engine` 的连续流暴露给 wasm：位置是 `(spine, y)`，
+  `eb_view_tile` 返回一屏 RGBA，`eb_view_hit` / `eb_view_line` /
+  `eb_view_anchor` / `eb_view_progress` 都走章内坐标。
 - `web/reader.js` 只把引擎位图 `putImageData` 到 canvas，并维护页号、
   连续流位置、工具栏、书架路由；它不画字形、不解码图片、不做主题调色。
   阅读设置里可以切换「分页 / 连续滚动」，两者共用同一个 `Engine`。
@@ -384,9 +384,11 @@ StyledDoc.meta.lang ──> typography::of_lang ──> &'static Typography
 
 ---
 
-## 13. IR 1.2–1.5 的字段为什么这么放
+## 13. IR 2.0 的字段为什么这么放
 
-IR 是位置编码，字段顺序就是字节布局。1.2–1.5 的新字段都遵守同一条规则：
+IR 是位置编码，字段顺序就是字节布局。2.0 把内容流与页切点分开：
+`content_height` / `display` / `runs` 是唯一一份章内流，`pages` / `shifts`
+只是高度维度的视图元数据；`Page` 不再拥有 ops 切片。
 **只在结构体末尾追加**，让旧快照只多出一个后缀，而不是整段错位。
 
 | 字段 | 放在哪 | 为什么不是别的放法 |
@@ -412,12 +414,12 @@ IR 是位置编码，字段顺序就是字节布局。1.2–1.5 的新字段都�
 - 只实现成对可判定的 UAX #14 规则；需要上下文的规则明确不装。
 - 不做 flex / grid、浏览器级 CSS 兼容、DOM 直渲。
 - 不做 PDF、DRM。
-- 连续流与分页共用同一份断行/块布局：`Mode::Flow` 把整章排成一页，
-  `paint_flow_part` 按章内 `y` 取一段（窗口外的 op 不画、不查字形）；
-  分页仍是默认模型。
-- 跨章连续流不是宿主的事：`flow_begin` 起的会话给出章高、跨章一屏与章内
+- 分页与滚动共用同一份断行/块布局：排版只产出章内连续流 + 页切点，
+  `paint_view_part` 按章内 `y` 取一段（窗口外的 op 不画、不查字形）；
+  分页视图把视口吸附到页切点，滚动视图用自由 `y`。
+- 跨章连续流不是宿主的事：`view_begin` 起的会话给出章高、跨章一屏与章内
   命中，宿主只管“滚动容器 + 把位图贴上去”。位置是 `(spine, y)`，不是全书 `y`。
-- 全书高度是**估计 + 实测**两层：`flow_begin` 不排任何章，实测按章懒发生，
+- 全书高度是**估计 + 实测**两层：`view_begin` 不排任何章，实测按章懒发生，
   Fenwick 前缀和 O(log n) 更新；总高只给滚动条，允许随实测收敛。测量后面的
   章不会移动当前屏，因为渲染只用章内坐标。
 - 章节流（在线书源）不要求整本字节：`append_chapter` / `replace_chapter` 只

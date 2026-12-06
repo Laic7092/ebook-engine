@@ -20,7 +20,7 @@ use ebook_ir::{
     Surface, IR_VERSION, NS_LAYOUT,
 };
 use ebook_layout::{
-    BlockWindow, FlowCache, Layout, LayoutEnv, LayoutOptions, Mode, NoImageSizes, PageConstraint,
+    BlockWindow, BreakCache, Layout, LayoutEnv, LayoutOptions, NoImageSizes, PageConstraint,
     Profile, Reader, StubMeasurer,
 };
 use ebook_raster::{RgbaSurface, Tone};
@@ -30,8 +30,9 @@ use ebook_search::{SearchCache, SearchOptions, SearchText};
 use crate::heights::{estimate_height, index_key, HeightIndex};
 use crate::tile_cache::{self, Key as TileKey, TileCache};
 use crate::types::{
-    Bitmap, EngineError, FlowChapter, FlowHit, FlowMetrics, FlowPos, Limits, Locator, LocatorRange,
-    MemoryUsage, PageBox, SearchHit, SearchResults, SelectionResult, Style, Tile, Viewport,
+    Bitmap, EngineError, Limits, Locator, LocatorRange, MemoryUsage, PageBox, SearchHit,
+    SearchResults, SelectionResult, Style, Tile, ViewChapter, ViewHit, ViewMetrics, ViewPos,
+    Viewport,
 };
 
 /// 像素的字节视图：`Rgba8` 是 `repr(C)` 的四个 `u8`。
@@ -43,7 +44,6 @@ fn pixels_as_bytes(pixels: &[ebook_ir::Rgba8]) -> &[u8] {
 /// 最近一次排版的产物。交互查询（命中/选区/进度/锚点）只认这一份。
 struct LastLayout {
     spine: usize,
-    mode: Mode,
     viewport: Viewport,
     style: Style,
     font_rev: u32,
@@ -221,7 +221,6 @@ impl LastLayout {
     fn matches(
         &self,
         spine: usize,
-        mode: Mode,
         viewport: Viewport,
         style: Style,
         font_rev: u32,
@@ -229,7 +228,6 @@ impl LastLayout {
         window: Option<BlockWindow>,
     ) -> bool {
         self.spine == spine
-            && self.mode == mode
             && self.viewport == viewport
             && self.style == style
             && self.font_rev == font_rev
@@ -261,7 +259,7 @@ const SEARCH_CACHE_BYTES: usize = 32 * 1024 * 1024;
 const TILE_SLACK: f32 = 96.0;
 /// 排版结果持久化的策略版本。改了排版语义/IR 的含义就加一，旧宿主的缓存
 /// 自然失效（键里也有 `IR_VERSION`）。
-const POLICY_REV: u32 = 1;
+const POLICY_REV: u32 = 2;
 
 /// 整章 IR 的持久化键：文档（含样式）+ 字体集合 + 页约束 + 模式 + 档案 + 版本。
 ///
@@ -271,7 +269,6 @@ fn layout_key(
     doc: &StyledDoc,
     fonts: Option<u64>,
     c: &PageConstraint,
-    mode: Mode,
     profile: Option<Profile>,
 ) -> u64 {
     // 档案会改变断行/均排，但不进文档指纹（它是 `LayoutOptions`）。
@@ -281,7 +278,6 @@ fn layout_key(
         Some(Profile::ZhHans) => 2,
     };
     let policy = POLICY_REV
-        ^ ((mode as u32) << 8)
         ^ ((IR_VERSION.major as u32) << 16)
         ^ ((IR_VERSION.minor as u32) << 24)
         ^ profile.wrapping_mul(0x9e37_79b1);
@@ -309,7 +305,7 @@ fn prefix_key(base: u64, need: f32) -> u64 {
 /// 一份 IR 覆盖到流坐标的哪里。整章是 `INFINITY`。
 fn covered_of(ir: &LayoutResult) -> f32 {
     if ir.truncated {
-        ir.pages.first().map_or(0.0, |page| page.size.h)
+        ir.content_height
     } else {
         f32::INFINITY
     }
@@ -317,16 +313,16 @@ fn covered_of(ir: &LayoutResult) -> f32 {
 
 /// 连续滚动的配置与高度缓存。
 ///
-/// 这里**没有位置**：位置是 `FlowPos`，由宿主保存。高度表只服务滚动条/进度
+/// 这里**没有位置**：位置是 `ViewPos`，由宿主保存。高度表只服务滚动条/进度
 /// 条，估计值不会被用来定位内容。
-struct FlowState {
+struct ViewState {
     viewport: Viewport,
     style: Style,
     font_rev: u32,
     heights: HeightIndex,
 }
 
-impl FlowState {
+impl ViewState {
     fn new(viewport: Viewport, style: Style, font_rev: u32, heights: HeightIndex) -> Self {
         Self {
             viewport,
@@ -347,8 +343,8 @@ impl FlowState {
             && self.heights.len() == count
     }
 
-    fn chapter(&self, index: usize) -> FlowChapter {
-        FlowChapter {
+    fn chapter(&self, index: usize) -> ViewChapter {
+        ViewChapter {
             spine: index as u32,
             height: self.heights.height(index),
             ok: self.heights.error(index).is_none(),
@@ -459,7 +455,7 @@ pub struct Engine {
     /// 已经排过、暂时不在 `last` 里的章（flow 会话跨章用，LRU）。
     chapters: Vec<LastLayout>,
     /// 连续滚动配置与高度缓存；`None` 表示还没开始 flow 会话。
-    flow: Option<FlowState>,
+    flow: Option<ViewState>,
     last_error: Option<String>,
     font_error: Option<String>,
     images: ImageCache,
@@ -468,14 +464,14 @@ pub struct Engine {
     font_rev: u32,
     /// 排版前段（盒树 + 断行 + 整形）的缓存。分页依赖页高，断行只依赖宽度，
     /// 所以地址栏收起、旋屏这类「同宽不同高」的重排只需重跑分页。
-    flow_cache: FlowCache,
+    break_cache: BreakCache,
     /// 传给 `layout_cached` 的版本号：`(spine, style, font_rev)` 变了就加一。
-    flow_rev: u64,
-    /// 上一次用过的版本号输入。用它判断要不要递增 `flow_rev`，比手写哈希稳。
-    flow_inputs: Option<(usize, Style, u32)>,
+    break_rev: u64,
+    /// 上一次用过的版本号输入。用它判断要不要递增 `break_rev`，比手写哈希稳。
+    break_inputs: Option<(usize, Style, u32)>,
     /// 按章缓存的纯文本索引；不参与排版，只给搜索用。
     search_cache: SearchCache,
-    /// 首屏前缀：只有 `flow_tile` 画带子时用。它不顶替 `last`，所以
+    /// 首屏前缀：只有 `view_tile` 画带子时用。它不顶替 `last`，所以
     /// `blocks()` / `hit()` / `selection()` 看到的永远不是半章。
     tile: Option<LastLayout>,
     /// 上一帧画出来的整块像素：滚动只挪整数像素时整行搬（见 `tile_cache`）。
@@ -531,9 +527,9 @@ impl Engine {
             images: ImageCache::default(),
             limits: Limits::default(),
             font_rev: 0,
-            flow_cache: FlowCache::new(),
-            flow_rev: 0,
-            flow_inputs: None,
+            break_cache: BreakCache::new(),
+            break_rev: 0,
+            break_inputs: None,
             search_cache: SearchCache::new(SEARCH_CACHE_BYTES),
             tile: None,
             tiles: TileCache::new(),
@@ -565,9 +561,9 @@ impl Engine {
             images: ImageCache::default(),
             limits: Limits::default(),
             font_rev: 0,
-            flow_cache: FlowCache::new(),
-            flow_rev: 0,
-            flow_inputs: None,
+            break_cache: BreakCache::new(),
+            break_rev: 0,
+            break_inputs: None,
             search_cache: SearchCache::new(SEARCH_CACHE_BYTES),
             tile: None,
             tiles: TileCache::new(),
@@ -706,8 +702,8 @@ impl Engine {
     }
 
     fn invalidate_stream_caches(&mut self, spine: Option<usize>) {
-        self.flow_cache.clear();
-        self.flow_inputs = None;
+        self.break_cache.clear();
+        self.break_inputs = None;
         match spine {
             Some(index) => self.search_cache.invalidate(index as u32),
             None => self.search_cache.clear(),
@@ -790,62 +786,36 @@ impl Engine {
         self.font_error.as_deref()
     }
 
-    /// 排版一章。幂等：同样的 `(spine, viewport, style)` 给出同样的页。
+    /// 排版一章。内容流、页切点、命中/选区/跳转都从这一份结果派生：
+    /// 同一个 `(spine, viewport, style)` 给出同样的结果，分页与滚动只是
+    /// 宿主如何消费 `pages` / `content_height`。
     pub fn layout(
         &mut self,
         spine: usize,
         viewport: Viewport,
         style: Style,
     ) -> Result<(), EngineError> {
-        self.layout_mode(spine, viewport, style, Mode::Paged)
-    }
-
-    /// 把一章排成**一整页连续流**：`Page.origin` 为 0，`Page.size.h` 是内容
-    /// 实际高度。`viewport.height` 不参与切页（它只决定视口宽高比，宿主用
-    /// `flow_tile` 取窗口）；上下留白应由调用方传 0，左右留白保留。
-    pub fn layout_flow(
-        &mut self,
-        spine: usize,
-        viewport: Viewport,
-        style: Style,
-    ) -> Result<(), EngineError> {
-        self.layout_mode(spine, viewport, style, Mode::Flow)
-    }
-
-    fn layout_mode(
-        &mut self,
-        spine: usize,
-        viewport: Viewport,
-        style: Style,
-        mode: Mode,
-    ) -> Result<(), EngineError> {
-        self.focus(spine, mode, viewport, style)
+        self.focus(spine, viewport, style)
     }
 
     /// 把 `spine` 章按这些输入排版的结果放进 `last`。
     ///
     /// 排版是纯函数：`last` 就是它、或者缓存里有同一份输入的结果时直接复用，
     /// 所以滚动一屏取多个瓦片、或来回滚到邻章，都只排一次。
-    fn focus(
-        &mut self,
-        spine: usize,
-        mode: Mode,
-        viewport: Viewport,
-        style: Style,
-    ) -> Result<(), EngineError> {
+    fn focus(&mut self, spine: usize, viewport: Viewport, style: Style) -> Result<(), EngineError> {
         let font_rev = self.font_rev;
         let limits = self.limits;
         if self
             .last
             .as_ref()
-            .is_some_and(|last| last.matches(spine, mode, viewport, style, font_rev, limits, None))
+            .is_some_and(|last| last.matches(spine, viewport, style, font_rev, limits, None))
         {
             return Ok(());
         }
         if let Some(index) = self
             .chapters
             .iter()
-            .position(|entry| entry.matches(spine, mode, viewport, style, font_rev, limits, None))
+            .position(|entry| entry.matches(spine, viewport, style, font_rev, limits, None))
         {
             let layout = self.chapters.remove(index);
             if let Some(previous) = self.last.replace(layout) {
@@ -853,7 +823,7 @@ impl Engine {
             }
             return Ok(());
         }
-        let layout = self.build_layout(spine, mode, viewport, style, None, None)?;
+        let layout = self.build_layout(spine, viewport, style, None, None)?;
         // 整章排完后首屏前缀就没有价值了，直接释放。
         self.tile = None;
         if let Some(previous) = self.last.replace(layout) {
@@ -880,9 +850,8 @@ impl Engine {
     ) -> Result<TileSlot, EngineError> {
         let font_rev = self.font_rev;
         let limits = self.limits;
-        let matches = |layout: &LastLayout| {
-            layout.matches(spine, Mode::Flow, viewport, style, font_rev, limits, None)
-        };
+        let matches =
+            |layout: &LastLayout| layout.matches(spine, viewport, style, font_rev, limits, None);
         if self.last.as_ref().is_some_and(&matches) {
             return Ok(TileSlot::Full);
         }
@@ -909,14 +878,7 @@ impl Engine {
         // 都从头再排一遍，累起来是 O(n²)。
         let bounded =
             !stale_tile && budget.is_finite() && estimated.is_finite() && budget * 4.0 < estimated;
-        let layout = self.build_layout(
-            spine,
-            Mode::Flow,
-            viewport,
-            style,
-            None,
-            bounded.then_some(budget),
-        )?;
+        let layout = self.build_layout(spine, viewport, style, None, bounded.then_some(budget))?;
         if layout.full() {
             self.tile = None;
             if let Some(previous) = self.last.replace(layout) {
@@ -947,7 +909,6 @@ impl Engine {
     fn build_layout(
         &mut self,
         spine: usize,
-        mode: Mode,
         viewport: Viewport,
         style: Style,
         window: Option<BlockWindow>,
@@ -971,15 +932,14 @@ impl Engine {
         // `font_rev` 一变，文档字节就变，所以它们是这里唯一的版本号来源；
         // **页高与 `mode` 故意不在里面**：它们只影响分页。
         let inputs = (spine, style, self.font_rev);
-        if self.flow_inputs != Some(inputs) {
-            self.flow_inputs = Some(inputs);
-            self.flow_rev = self.flow_rev.wrapping_add(1);
+        if self.break_inputs != Some(inputs) {
+            self.break_inputs = Some(inputs);
+            self.break_rev = self.break_rev.wrapping_add(1);
         }
-        let flow_rev = self.flow_rev;
+        let break_rev = self.break_rev;
         let constraint =
             PageConstraint::new(viewport.width, viewport.height).with_margin(viewport.insets);
         let options = LayoutOptions {
-            mode,
             window,
             profile: style.profile(),
             ..LayoutOptions::default()
@@ -995,7 +955,7 @@ impl Engine {
         let store_key = match (self.store.as_ref(), window) {
             (Some(_), None) => {
                 let fonts = self.font.as_ref().map(FontBook::fingerprint);
-                let base = layout_key(&doc, fonts, &constraint, mode, style.profile());
+                let base = layout_key(&doc, fonts, &constraint, style.profile());
                 Some(match budget {
                     None => (base, None),
                     Some(budget) => {
@@ -1040,7 +1000,7 @@ impl Engine {
             None => {
                 // 拆借用：`env.measurer` 借的是 `self.font`，缓存借的是另一个字段。
                 let Engine {
-                    font, flow_cache, ..
+                    font, break_cache, ..
                 } = self;
                 let env = match font.as_ref() {
                     Some(font) => LayoutEnv {
@@ -1053,17 +1013,17 @@ impl Engine {
                     },
                 };
                 match budget {
-                    // 首屏前缀不问 FlowCache：缓存键不含预算，前缀不能当整章。
+                    // 首屏前缀不问 BreakCache：缓存键不含预算，前缀不能当整章。
                     Some(budget) => {
-                        Layout::new().layout_flow_bounded(&doc, &env, &constraint, &options, budget)
+                        Layout::new().layout_bounded(&doc, &env, &constraint, &options, budget)
                     }
                     None => Layout::new().layout_cached(
                         &doc,
                         &env,
                         &constraint,
                         &options,
-                        flow_cache,
-                        flow_rev,
+                        break_cache,
+                        break_rev,
                     ),
                 }
             }
@@ -1091,7 +1051,6 @@ impl Engine {
 
         Ok(LastLayout {
             spine,
-            mode,
             viewport,
             style,
             font_rev: self.font_rev,
@@ -1122,7 +1081,7 @@ impl Engine {
         style: Style,
     ) -> Result<(), EngineError> {
         let window = BlockWindow { from, to };
-        let layout = self.build_layout(spine, Mode::Flow, viewport, style, Some(window), None)?;
+        let layout = self.build_layout(spine, viewport, style, Some(window), None)?;
         if let Some(previous) = self.last.replace(layout) {
             self.remember(previous);
         }
@@ -1226,8 +1185,8 @@ impl Engine {
     }
 
     /// 前段缓存的命中/未命中次数。宿主可以据此观察「换页高」有没有真的省下断行。
-    pub fn flow_cache_stats(&self) -> (u64, u64) {
-        (self.flow_cache.hits(), self.flow_cache.misses())
+    pub fn layout_cache_stats(&self) -> (u64, u64) {
+        (self.break_cache.hits(), self.break_cache.misses())
     }
 
     /// 接上宿主的持久化存储（整章 IR + 字形位图）。`None` 关闭。
@@ -1268,16 +1227,14 @@ impl Engine {
 
     /// 当前 `last` 里的 flow IR 是整章吗（`false` = 还没排过整章）。
     ///
-    /// `flow_tile` 的首屏可能只排了前缀，但前缀放在独立的 `tile` 槽里，
+    /// `view_tile` 的首屏可能只排了前缀，但前缀放在独立的 `tile` 槽里，
     /// 不会顶替 `last`：`blocks()`、命中、选区看到的永远是整章或上一章。
-    pub fn flow_complete(&self) -> bool {
+    pub fn view_complete(&self) -> bool {
         // 有前缀在用，就说明当前屏不是整章（`tile` 只服务正在画的这一章）。
         if self.tile.as_ref().is_some_and(|tile| !tile.full()) {
             return false;
         }
-        self.last
-            .as_ref()
-            .is_some_and(|last| last.mode == Mode::Flow && last.full())
+        self.last.as_ref().is_some_and(|last| last.full())
     }
 
     /// 当前缓存的近似内存占用。用于宿主内存警告时的决策，不要求逐字节精确。
@@ -1286,7 +1243,7 @@ impl Engine {
         let layout_bytes = self.last.as_ref().map_or(0, LastLayout::approx_bytes)
             + self.tile.as_ref().map_or(0, LastLayout::approx_bytes);
         let chapters_bytes = self.chapters.iter().map(LastLayout::approx_bytes).sum();
-        let flow_bytes = self.flow_cache.bytes();
+        let flow_bytes = self.break_cache.bytes();
         let image_bytes = self.images.bytes();
         let search_bytes = self.search_cache.bytes();
         let font_bytes = self.font.as_ref().map_or(0, FontBook::cache_bytes);
@@ -1318,7 +1275,7 @@ impl Engine {
         self.tile = None;
         self.tiles.clear();
         self.chapters.clear();
-        self.flow_cache.clear();
+        self.break_cache.clear();
         self.search_cache.clear();
         self.images.clear();
         if let Some(font) = self.font.as_ref() {
@@ -1367,6 +1324,14 @@ impl Engine {
         self.last.as_ref().map(|last| last.spine)
     }
 
+    /// 最近一次排版结果的章内内容总高。统一视口用它，不必再调 `view_chapter`
+    /// 重排一遍。
+    pub fn content_height(&self) -> f32 {
+        self.last
+            .as_ref()
+            .map_or(0.0, |last| last.ir.content_height)
+    }
+
     pub fn page_count(&self) -> u32 {
         self.last
             .as_ref()
@@ -1385,6 +1350,7 @@ impl Engine {
         }
         Some(PageBox {
             index: page.index,
+            start: page.origin.y,
             width: page.size.w,
             height: page.size.h,
             inset: page.inset,
@@ -1409,6 +1375,7 @@ impl Engine {
             .iter()
             .map(|page| PageBox {
                 index: page.index,
+                start: page.origin.y,
                 width: page.size.w,
                 height: page.size.h,
                 inset: page.inset,
@@ -1427,23 +1394,17 @@ impl Engine {
 
     /// 设置 flow 的视口/样式并建立高度估计。**不排版任何章，也不保存位置**。
     ///
-    /// 位置由宿主保存为 [`FlowPos`]。这里只做两件事：记住 viewport/style，
+    /// 位置由宿主保存为 [`ViewPos`]。这里只做两件事：记住 viewport/style，
     /// 为每章算一个估计高度（只给滚动条）。上下 inset 置 0：滚动容器的上下
     /// 留白由宿主负责，左右留白仍留在章里。
     ///
     /// 同样的视口/样式/字体再调一次不会丢失已实测的高度；字体换了会把实测值
     /// 退回估计值（旧高度属于旧字体），但保留配置。
-    pub fn flow_begin(
-        &mut self,
-        mut viewport: Viewport,
-        style: Style,
-    ) -> Result<usize, EngineError> {
+    pub fn view_begin(&mut self, viewport: Viewport, style: Style) -> Result<usize, EngineError> {
         let count = self.chapter_count();
         if count == 0 {
             return Err(EngineError::NoBook);
         }
-        viewport.insets.top = 0.0;
-        viewport.insets.bottom = 0.0;
         let keep = self
             .flow
             .as_ref()
@@ -1461,7 +1422,7 @@ impl Engine {
                 flow.font_rev = self.font_rev;
                 flow.heights = HeightIndex::with_estimates(estimates, key);
             } else {
-                self.flow = Some(FlowState::new(
+                self.flow = Some(ViewState::new(
                     viewport,
                     style,
                     self.font_rev,
@@ -1471,22 +1432,19 @@ impl Engine {
         }
         // 章节缓存可以跨会话复用；参数变了的条目留着只占内存。
         self.chapters.retain(|entry| {
-            entry.mode == Mode::Flow
-                && entry.viewport == viewport
-                && entry.style == style
-                && entry.font_rev == self.font_rev
+            entry.viewport == viewport && entry.style == style && entry.font_rev == self.font_rev
         });
         Ok(count)
     }
 
     /// 实测一章的内容高度。只排这一章；失败按 0 高记录，`ok` 会说明。
-    pub fn flow_chapter(&mut self, index: usize) -> Result<FlowChapter, EngineError> {
-        self.flow_check()?;
+    pub fn view_chapter(&mut self, index: usize) -> Result<ViewChapter, EngineError> {
+        self.view_check()?;
         let count = self.chapter_count();
         if index >= count {
             return Err(EngineError::ChapterOutOfRange(index as u32));
         }
-        self.flow_measure(index)?;
+        self.view_measure(index)?;
         self.flow
             .as_ref()
             .map(|flow| flow.chapter(index))
@@ -1494,8 +1452,8 @@ impl Engine {
     }
 
     /// 一章的估计高度，不排版。
-    pub fn flow_estimate(&mut self, index: usize) -> Result<FlowChapter, EngineError> {
-        self.flow_check()?;
+    pub fn view_estimate(&mut self, index: usize) -> Result<ViewChapter, EngineError> {
+        self.view_check()?;
         let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
         if index >= flow.count() {
             return Err(EngineError::ChapterOutOfRange(index as u32));
@@ -1504,12 +1462,12 @@ impl Engine {
     }
 
     /// 全书章节表，会实测每一章。
-    pub fn flow_chapters(&mut self) -> Result<Vec<FlowChapter>, EngineError> {
-        self.flow_check()?;
+    pub fn view_chapters(&mut self) -> Result<Vec<ViewChapter>, EngineError> {
+        self.view_check()?;
         let count = self.chapter_count();
         let mut out = Vec::with_capacity(count);
         for index in 0..count {
-            self.flow_measure(index)?;
+            self.view_measure(index)?;
             let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
             out.push(flow.chapter(index));
         }
@@ -1517,17 +1475,17 @@ impl Engine {
     }
 
     /// 全书章节表，但不排版：未实测的章用估计高度。
-    pub fn flow_chapters_estimated(&mut self) -> Result<Vec<FlowChapter>, EngineError> {
-        self.flow_check()?;
+    pub fn view_chapters_estimated(&mut self) -> Result<Vec<ViewChapter>, EngineError> {
+        self.view_check()?;
         let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
         Ok((0..flow.count()).map(|index| flow.chapter(index)).collect())
     }
 
     /// 高度索引的当前状态：估计总高、已实测章数、总章数。
-    pub fn flow_metrics(&mut self) -> Result<FlowMetrics, EngineError> {
-        self.flow_check()?;
+    pub fn view_metrics(&mut self) -> Result<ViewMetrics, EngineError> {
+        self.view_check()?;
         let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
-        Ok(FlowMetrics {
+        Ok(ViewMetrics {
             total_estimate: flow.heights.total(),
             measured: flow.heights.measured_count() as u32,
             count: flow.count() as u32,
@@ -1535,29 +1493,29 @@ impl Engine {
     }
 
     /// 全书估计总高（滚动条 contentSize）。**不排整本书**。
-    pub fn flow_total_estimate(&mut self) -> Result<f32, EngineError> {
-        self.flow_check()?;
+    pub fn view_total_estimate(&mut self) -> Result<f32, EngineError> {
+        self.view_check()?;
         let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
         Ok(flow.heights.total())
     }
 
     /// 导出已实测的高度表。键含书指纹/视口/样式/字体版本。
-    pub fn flow_index_export(&mut self) -> Result<Vec<u8>, EngineError> {
-        self.flow_check()?;
+    pub fn view_index_export(&mut self) -> Result<Vec<u8>, EngineError> {
+        self.view_check()?;
         let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
         Ok(flow.heights.export())
     }
 
     /// 导入高度表。键或章数不匹配时返回 `false`，不部分应用。
-    pub fn flow_index_import(&mut self, bytes: &[u8]) -> Result<bool, EngineError> {
-        self.flow_check()?;
+    pub fn view_index_import(&mut self, bytes: &[u8]) -> Result<bool, EngineError> {
+        self.view_check()?;
         let flow = self.flow.as_mut().ok_or(EngineError::NoFlow)?;
         Ok(flow.heights.import(bytes))
     }
 
     /// 位置规范化：把 `y` 折回 `[0, height)`。只测相邻章。
-    pub fn flow_normalize(&mut self, pos: FlowPos) -> Result<FlowPos, EngineError> {
-        self.flow_check()?;
+    pub fn view_normalize(&mut self, pos: ViewPos) -> Result<ViewPos, EngineError> {
+        self.view_check()?;
         let count = self.chapter_count();
         if count == 0 {
             return Err(EngineError::NoBook);
@@ -1572,7 +1530,7 @@ impl Engine {
         let mut steps = 0usize;
         while y < 0.0 && spine > 0 {
             spine -= 1;
-            let h = self.flow_exact_height(spine)?;
+            let h = self.view_exact_height(spine)?;
             y += h;
             steps += 1;
             if steps > count {
@@ -1588,7 +1546,7 @@ impl Engine {
         loop {
             // 只要 `y` 还没超过当前估计高度，就不必实测：首屏不该为滚动条
             // 的精确高度付一次整章排版。越过了才量。
-            let h = self.flow_span_height(spine, y + 1.0)?;
+            let h = self.view_span_height(spine, y + 1.0)?;
             if h <= 0.0 {
                 if spine + 1 < count {
                     spine += 1;
@@ -1615,20 +1573,20 @@ impl Engine {
             }
         }
 
-        Ok(FlowPos {
+        Ok(ViewPos {
             spine: spine as u32,
             y,
         })
     }
 
     /// 从 `pos` 步进 `dy` 点。宿主自己做手势/跟手滑动时用它；跨章会测相邻章。
-    pub fn flow_advance(&mut self, pos: FlowPos, dy: f32) -> Result<FlowPos, EngineError> {
-        let pos = self.flow_normalize(pos)?;
+    pub fn view_advance(&mut self, pos: ViewPos, dy: f32) -> Result<ViewPos, EngineError> {
+        let pos = self.view_normalize(pos)?;
         let count = self.chapter_count();
         let mut spine = pos.spine as usize;
         let mut y = pos.y;
         if !dy.is_finite() || dy == 0.0 {
-            return Ok(FlowPos {
+            return Ok(ViewPos {
                 spine: spine as u32,
                 y,
             });
@@ -1637,7 +1595,7 @@ impl Engine {
             y += dy;
             let mut steps = 0usize;
             loop {
-                let h = self.flow_span_height(spine, y + 1.0)?;
+                let h = self.view_span_height(spine, y + 1.0)?;
                 if y < h || spine + 1 >= count {
                     break;
                 }
@@ -1648,7 +1606,7 @@ impl Engine {
                     break;
                 }
             }
-            let h = self.flow_span_height(spine, y + 1.0)?;
+            let h = self.view_span_height(spine, y + 1.0)?;
             if y > h {
                 y = h;
             }
@@ -1656,29 +1614,29 @@ impl Engine {
             y += dy;
             while y < 0.0 && spine > 0 {
                 spine -= 1;
-                y += self.flow_exact_height(spine)?;
+                y += self.view_exact_height(spine)?;
             }
             if y < 0.0 {
                 y = 0.0;
             }
         }
-        Ok(FlowPos {
+        Ok(ViewPos {
             spine: spine as u32,
             y,
         })
     }
 
     /// 位置 → 估计全书偏移。只给滚动条/进度条，不参与内容定位。
-    pub fn flow_offset(&mut self, pos: FlowPos) -> Result<f32, EngineError> {
-        let pos = self.flow_normalize(pos)?;
-        self.flow_check()?;
+    pub fn view_offset(&mut self, pos: ViewPos) -> Result<f32, EngineError> {
+        let pos = self.view_normalize(pos)?;
+        self.view_check()?;
         let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
         Ok(flow.heights.top(pos.spine as usize) + pos.y)
     }
 
     /// 估计全书偏移 → 位置。只给滚动条拖拽；未实测的章用估计值。
-    pub fn flow_pos_at_offset(&mut self, offset: f32) -> Result<FlowPos, EngineError> {
-        self.flow_check()?;
+    pub fn view_pos_at_offset(&mut self, offset: f32) -> Result<ViewPos, EngineError> {
+        self.view_check()?;
         let count = self.chapter_count();
         if count == 0 {
             return Err(EngineError::NoBook);
@@ -1692,26 +1650,26 @@ impl Engine {
         };
         let Some(spine) = flow.heights.locate(offset) else {
             let last = count - 1;
-            return Ok(FlowPos {
+            return Ok(ViewPos {
                 spine: last as u32,
                 y: flow.heights.height(last),
             });
         };
         let top = flow.heights.top(spine);
-        Ok(FlowPos {
+        Ok(ViewPos {
             spine: spine as u32,
             y: (offset - top).max(0.0),
         })
     }
 
     /// 一屏由哪几段组成。段按 `dst_y` 连续；只向后走。
-    fn flow_window(&mut self, pos: FlowPos, height: f32) -> Result<Vec<FlowSegment>, EngineError> {
+    fn view_window(&mut self, pos: ViewPos, height: f32) -> Result<Vec<FlowSegment>, EngineError> {
         if !height.is_finite() || height <= 0.0 {
             return Err(EngineError::Render(format!(
                 "flow window height is not a box: {height}"
             )));
         }
-        let pos = self.flow_normalize(pos)?;
+        let pos = self.view_normalize(pos)?;
         let count = self.chapter_count();
         let mut segments = Vec::new();
         let mut spine = pos.spine as usize;
@@ -1721,7 +1679,7 @@ impl Engine {
         while remaining > 0.0 && spine < count {
             // 请求的带子落在估计高度以内时用估计值：段的 `src_y`/`height`
             // 与章高无关，只有“是否跨到下一章”需要知道章高。
-            let h = self.flow_span_height(spine, src_y + remaining)?;
+            let h = self.view_span_height(spine, src_y + remaining)?;
             let take = (h - src_y).max(0.0).min(remaining);
             if take > 0.0 {
                 segments.push(FlowSegment {
@@ -1740,15 +1698,15 @@ impl Engine {
     }
 
     /// 位置 + 视口内点 → 原文位置。`viewport_y` 以视口顶边为 0。
-    pub fn flow_hit(
+    pub fn view_hit(
         &mut self,
-        pos: FlowPos,
+        pos: ViewPos,
         x: f32,
         viewport_y: f32,
-    ) -> Result<Option<FlowHit>, EngineError> {
-        let (viewport, style) = self.flow_config()?;
+    ) -> Result<Option<ViewHit>, EngineError> {
+        let (viewport, style) = self.view_config()?;
         let height = viewport.height;
-        let segments = self.flow_window(pos, height)?;
+        let segments = self.view_window(pos, height)?;
         let viewport_y = if viewport_y.is_finite() {
             viewport_y.max(0.0)
         } else {
@@ -1768,7 +1726,7 @@ impl Engine {
             TileSlot::Tile => self.tile.take(),
         }
         .ok_or(EngineError::NoLayout)?;
-        let hit = Reader::new(&layout.ir).hit(0, PointF::new(x, local_y));
+        let hit = Reader::new(&layout.ir).hit_flow(PointF::new(x, local_y));
         let line_y = hit
             .as_ref()
             .and_then(|hit| line_y_of(&layout.ir, 0, hit.line))
@@ -1780,7 +1738,7 @@ impl Engine {
         let Some(hit) = hit else {
             return Ok(None);
         };
-        Ok(Some(FlowHit {
+        Ok(Some(ViewHit {
             spine: segment.spine as u32,
             line: hit.line,
             byte: hit.byte,
@@ -1788,47 +1746,116 @@ impl Engine {
         }))
     }
 
-    /// 行号 → 位置（行盒顶边）。目录/链接跳转用它。
-    pub fn flow_line(&mut self, spine: usize, line: u32) -> Result<Option<FlowPos>, EngineError> {
-        let (viewport, style) = self.flow_config()?;
+    /// 位置 + 视口内点 → 链接地址。分页/滚动共用。
+    pub fn view_link_at(
+        &mut self,
+        pos: ViewPos,
+        x: f32,
+        viewport_y: f32,
+    ) -> Result<Option<String>, EngineError> {
+        let (viewport, style) = self.view_config()?;
+        let segments = self.view_window(pos, viewport.height)?;
+        let viewport_y = if viewport_y.is_finite() {
+            viewport_y.max(0.0)
+        } else {
+            0.0
+        };
+        let Some(segment) = segments.iter().find(|segment| {
+            viewport_y >= segment.dst_y && viewport_y < segment.dst_y + segment.height
+        }) else {
+            return Ok(None);
+        };
+        let local_y = segment.src_y + (viewport_y - segment.dst_y);
+        let slot = self.focus_tile(segment.spine, viewport, style, local_y + 1.0)?;
+        let layout = match slot {
+            TileSlot::Full => self.last.take(),
+            TileSlot::Tile => self.tile.take(),
+        }
+        .ok_or(EngineError::NoLayout)?;
+        let href = Reader::new(&layout.ir)
+            .link_at_flow(PointF::new(x, local_y))
+            .map(str::to_string);
+        match slot {
+            TileSlot::Full => self.last = Some(layout),
+            TileSlot::Tile => self.tile = Some(layout),
+        }
+        Ok(href)
+    }
+
+    /// 两个原文位置 → 选区（矩形在章内流坐标，不再按页）。
+    pub fn view_selection(
+        &mut self,
+        spine: usize,
+        a: Location,
+        b: Location,
+    ) -> Result<Option<SelectionResult>, EngineError> {
+        self.view_check()?;
         let count = self.chapter_count();
         if spine >= count {
             return Err(EngineError::ChapterOutOfRange(spine as u32));
         }
-        self.flow_measure(spine)?;
-        self.focus(spine, Mode::Flow, viewport, style)?;
-        Ok(self.flow_line_y(0, line).map(|y| FlowPos {
+        self.view_measure(spine)?;
+        let (viewport, style) = self.view_config()?;
+        self.focus(spine, viewport, style)?;
+        let Some(last) = self.last.as_ref() else {
+            return Ok(None);
+        };
+        let reader = last.reader();
+        let selection = reader.selection(a, b);
+        let (start, end) = selection.normalize();
+        Ok(Some(SelectionResult {
+            start,
+            end,
+            rects: reader
+                .selection_flow_rects(&selection)
+                .into_iter()
+                .map(|rect| ebook_layout::SelectionRect { page: 0, rect })
+                .collect(),
+            text: reader.selection_text(&last.doc, &selection),
+        }))
+    }
+
+    /// 行号 → 位置（行盒顶边）。目录/链接跳转用它。
+    pub fn view_line(&mut self, spine: usize, line: u32) -> Result<Option<ViewPos>, EngineError> {
+        let (viewport, style) = self.view_config()?;
+        let count = self.chapter_count();
+        if spine >= count {
+            return Err(EngineError::ChapterOutOfRange(spine as u32));
+        }
+        self.view_measure(spine)?;
+        self.focus(spine, viewport, style)?;
+        Ok(self.view_line_y(0, line).map(|y| ViewPos {
             spine: spine as u32,
             y,
         }))
     }
 
     /// `#fragment` 锚点 → 位置（行盒顶边）。这一章没有这个锚点时返回 `None`。
-    pub fn flow_anchor(
+    pub fn view_anchor(
         &mut self,
         spine: usize,
         fragment: &str,
-    ) -> Result<Option<FlowPos>, EngineError> {
-        let (viewport, style) = self.flow_config()?;
+    ) -> Result<Option<ViewPos>, EngineError> {
+        let (viewport, style) = self.view_config()?;
         let count = self.chapter_count();
         if spine >= count {
             return Err(EngineError::ChapterOutOfRange(spine as u32));
         }
-        self.flow_measure(spine)?;
-        self.focus(spine, Mode::Flow, viewport, style)?;
+        self.view_measure(spine)?;
+        self.focus(spine, viewport, style)?;
         let Some(line) = self.fragment_line(fragment) else {
             return Ok(None);
         };
-        Ok(self.flow_line_y(0, line).map(|y| FlowPos {
+        Ok(self.view_line_y(0, line).map(|y| ViewPos {
             spine: spine as u32,
             y,
         }))
     }
 
     /// 位置 → 全书进度 0..=1。用当前高度索引，不触发全书排版；只用于进度条。
-    pub fn flow_progress(&mut self, pos: FlowPos) -> Result<f32, EngineError> {
-        let pos = self.flow_normalize(pos)?;
-        self.flow_check()?;
+    pub fn view_progress(&mut self, pos: ViewPos) -> Result<f32, EngineError> {
+        let pos = self.view_normalize(pos)?;
+        self.view_check()?;
         let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
         let total = flow.heights.total();
         if total <= 0.0 {
@@ -1847,11 +1874,11 @@ impl Engine {
     ///
     /// 像素是复制出来的一份。滚动时每一帧都调它，等于每帧多拷一遍整屏
     /// （1.5 MB 起步）；宿主能直接用引擎持有的那块缓冲就改用
-    /// [`Engine::flow_tile_view`]，要自己给画布就改用 [`Engine::flow_tile_into`]。
+    /// [`Engine::view_tile_view`]，要自己给画布就改用 [`Engine::view_tile_into`]。
     #[allow(clippy::too_many_arguments)]
-    pub fn flow_tile(
+    pub fn view_tile(
         &mut self,
-        pos: FlowPos,
+        pos: ViewPos,
         height: f32,
         scale: f32,
         ink: u32,
@@ -1859,7 +1886,7 @@ impl Engine {
         bold: bool,
     ) -> Result<Bitmap, EngineError> {
         Ok(self
-            .flow_tile_with(
+            .view_tile_with(
                 pos,
                 height,
                 scale,
@@ -1871,11 +1898,11 @@ impl Engine {
             .expect("an uncancelled window draws"))
     }
 
-    /// 同 [`Engine::flow_tile`]，但可以“只画字”或者中途收工。
+    /// 同 [`Engine::view_tile`]，但可以“只画字”或者中途收工。
     #[allow(clippy::too_many_arguments)]
-    pub fn flow_tile_with(
+    pub fn view_tile_with(
         &mut self,
-        pos: FlowPos,
+        pos: ViewPos,
         height: f32,
         scale: f32,
         ink: u32,
@@ -1884,7 +1911,7 @@ impl Engine {
         opts: WindowOptions<'_>,
     ) -> Result<Option<Bitmap>, EngineError> {
         Ok(self
-            .flow_tile_view(pos, height, scale, ink, paper, bold, opts)?
+            .view_tile_view(pos, height, scale, ink, paper, bold, opts)?
             .map(|tile| Bitmap {
                 width: tile.width,
                 height: tile.height,
@@ -1892,10 +1919,10 @@ impl Engine {
             }))
     }
 
-    /// 一屏在 `scale` 下占多少设备像素：`flow_tile_into` 要的缓冲是
+    /// 一屏在 `scale` 下占多少设备像素：`view_tile_into` 要的缓冲是
     /// `width * height * 4` 字节。
-    pub fn flow_tile_size(&self, height: f32, scale: f32) -> (u32, u32) {
-        let (viewport, _) = match self.flow_config() {
+    pub fn view_tile_size(&self, height: f32, scale: f32) -> (u32, u32) {
+        let (viewport, _) = match self.view_config() {
             Ok(config) => config,
             Err(_) => (Viewport::new(0.0, height), Style::default()),
         };
@@ -1909,15 +1936,15 @@ impl Engine {
         (width, rows)
     }
 
-    /// 画一屏到宿主的画布（`flow_tile_size` 给的尺寸，`width * height * 4` 字节）。
+    /// 画一屏到宿主的画布（`view_tile_size` 给的尺寸，`width * height * 4` 字节）。
     ///
-    /// 省掉的是每帧一次整屏分配和一次整屏拷贝；像素与 [`Engine::flow_tile`]
+    /// 省掉的是每帧一次整屏分配和一次整屏拷贝；像素与 [`Engine::view_tile`]
     /// 逐字节相同。返回 `false` 表示这一帧被取消了（`opts.cancel`），画布内容
     /// 未定义。
     #[allow(clippy::too_many_arguments)]
-    pub fn flow_tile_into(
+    pub fn view_tile_into(
         &mut self,
-        pos: FlowPos,
+        pos: ViewPos,
         height: f32,
         scale: f32,
         ink: u32,
@@ -1926,7 +1953,7 @@ impl Engine {
         opts: WindowOptions<'_>,
         canvas: &mut [u8],
     ) -> Result<bool, EngineError> {
-        let Some(tile) = self.flow_tile_view(pos, height, scale, ink, paper, bold, opts)? else {
+        let Some(tile) = self.view_tile_view(pos, height, scale, ink, paper, bold, opts)? else {
             return Ok(false);
         };
         if canvas.len() < tile.rgba.len() {
@@ -1945,9 +1972,9 @@ impl Engine {
     ///
     /// 借出的切片只在下一次调用 `Engine` 的绘制/排版方法之前有效。
     #[allow(clippy::too_many_arguments)]
-    pub fn flow_tile_view(
+    pub fn view_tile_view(
         &mut self,
-        pos: FlowPos,
+        pos: ViewPos,
         height: f32,
         scale: f32,
         ink: u32,
@@ -1960,22 +1987,22 @@ impl Engine {
                 "flow window height is not a box: {height}"
             )));
         }
-        let (viewport, style) = self.flow_config()?;
+        let (viewport, style) = self.view_config()?;
         let scale = if scale.is_finite() && scale > 0.0 {
             scale.clamp(0.25, 4.0)
         } else {
             1.0
         };
         // 视口顶边对齐到设备像素：相邻瓦片的字形亚像素相位相同。
-        let pos = self.flow_normalize(pos)?;
-        let pos = FlowPos {
+        let pos = self.view_normalize(pos)?;
+        let pos = ViewPos {
             spine: pos.spine,
             y: (pos.y * scale).round() / scale,
         };
-        let mut segments = self.flow_window(pos, height)?;
+        let mut segments = self.view_window(pos, height)?;
         // 段高用的是估计高度时，可能高估本章：带子里本该接着画下一章。
         // 画之前先确认每一段都被真的排到了；不够就实测这一章再重算段。
-        // 估计偏低的情况在 `flow_span_height` 里已经处理（会实测）。
+        // 估计偏低的情况在 `view_span_height` 里已经处理（会实测）。
         let mut retried = 0;
         loop {
             let mut short = None;
@@ -2001,8 +2028,8 @@ impl Engine {
             let Some(spine) = short else {
                 break;
             };
-            self.flow_measure(spine)?;
-            segments = self.flow_window(pos, height)?;
+            self.view_measure(spine)?;
+            segments = self.view_window(pos, height)?;
             retried += 1;
             if retried > 4 {
                 break;
@@ -2206,27 +2233,27 @@ impl Engine {
     }
 
     /// 预热一屏里的图片：解码进缓存，不画。返回这次真解了几张。
-    pub fn flow_prefetch(
+    pub fn view_prefetch(
         &mut self,
-        pos: FlowPos,
+        pos: ViewPos,
         height: f32,
         scale: f32,
     ) -> Result<usize, EngineError> {
-        let (viewport, style) = self.flow_config()?;
+        let (viewport, style) = self.view_config()?;
         let scale = if scale.is_finite() && scale > 0.0 {
             scale.clamp(0.25, 4.0)
         } else {
             1.0
         };
-        let pos = self.flow_normalize(pos)?;
-        let pos = FlowPos {
+        let pos = self.view_normalize(pos)?;
+        let pos = ViewPos {
             spine: pos.spine,
             y: (pos.y * scale).round() / scale,
         };
-        let segments = self.flow_window(pos, height)?;
+        let segments = self.view_window(pos, height)?;
         let mut warmed = 0;
         for segment in segments {
-            self.focus(segment.spine, Mode::Flow, viewport, style)?;
+            self.focus(segment.spine, viewport, style)?;
             let layout = self.last.take().ok_or(EngineError::NoLayout)?;
             let part = prefetch_bitmap(
                 &layout,
@@ -2249,12 +2276,12 @@ impl Engine {
         self.flow.is_some()
     }
 
-    fn flow_config(&self) -> Result<(Viewport, Style), EngineError> {
+    fn view_config(&self) -> Result<(Viewport, Style), EngineError> {
         let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
         Ok((flow.viewport, flow.style))
     }
 
-    fn flow_check(&mut self) -> Result<(), EngineError> {
+    fn view_check(&mut self) -> Result<(), EngineError> {
         let Some(flow) = self.flow.as_ref() else {
             return Err(EngineError::NoFlow);
         };
@@ -2275,8 +2302,8 @@ impl Engine {
     }
 
     /// 实测一章。只排这一章；失败按 0 高记录，不向调用方传播（`ok` 会说明）。
-    fn flow_measure(&mut self, index: usize) -> Result<(), EngineError> {
-        self.flow_check()?;
+    fn view_measure(&mut self, index: usize) -> Result<(), EngineError> {
+        self.view_check()?;
         let count = self.chapter_count();
         if index >= count {
             return Err(EngineError::ChapterOutOfRange(index as u32));
@@ -2288,12 +2315,11 @@ impl Engine {
         if measured {
             return Ok(());
         }
-        let height = match self.focus(index, Mode::Flow, viewport, style) {
+        let height = match self.focus(index, viewport, style) {
             Ok(()) => self
                 .last
                 .as_ref()
-                .and_then(|last| last.ir.pages.first())
-                .map_or(0.0, |page| page.size.h),
+                .map_or(0.0, |last| last.ir.content_height),
             Err(error) => {
                 if let Some(flow) = self.flow.as_mut() {
                     flow.heights.set_error(index, error.to_string());
@@ -2312,8 +2338,8 @@ impl Engine {
     /// 估计值只在“带子会不会越出本章”这件事上参与判断；越出了就必须
     /// 实测，因为下一章的起点只能由真实章高决定。首屏/带内滚动因此不必
     /// 为整章排版付钱。
-    fn flow_span_height(&mut self, index: usize, need: f32) -> Result<f32, EngineError> {
-        self.flow_check()?;
+    fn view_span_height(&mut self, index: usize, need: f32) -> Result<f32, EngineError> {
+        self.view_check()?;
         let (height, measured) = {
             let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
             (flow.heights.height(index), flow.heights.is_measured(index))
@@ -2321,13 +2347,13 @@ impl Engine {
         if measured || (need.is_finite() && need <= height) {
             return Ok(height);
         }
-        self.flow_measure(index)?;
+        self.view_measure(index)?;
         let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
         Ok(flow.heights.height(index))
     }
 
-    fn flow_exact_height(&mut self, index: usize) -> Result<f32, EngineError> {
-        self.flow_measure(index)?;
+    fn view_exact_height(&mut self, index: usize) -> Result<f32, EngineError> {
+        self.view_measure(index)?;
         let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
         Ok(flow.heights.height(index))
     }
@@ -2351,7 +2377,7 @@ impl Engine {
     }
 
     /// 行盒在**页内流坐标**里的顶边（不含章起点）。
-    fn flow_line_y(&self, page: u32, line: u32) -> Option<f32> {
+    fn view_line_y(&self, page: u32, line: u32) -> Option<f32> {
         line_y_of(&self.last.as_ref()?.ir, page, line)
     }
 
@@ -2562,8 +2588,8 @@ impl Engine {
         self.last = None;
         self.tile = None;
         self.chapters.clear();
-        self.flow_cache.clear();
-        self.flow_inputs = None;
+        self.break_cache.clear();
+        self.break_inputs = None;
     }
 
     /// 把书里第 `index` 个内嵌字体按 `@font-face` 的 family/weight/style 装进来。
@@ -2757,13 +2783,7 @@ fn render_bitmap(
 }
 
 /// 页内行号 → 流坐标（行盒顶边）。首屏前缀和整章共用这一份换算。
-fn line_y_of(ir: &LayoutResult, page: u32, line: u32) -> Option<f32> {
-    let page_ref = ir.page(page)?;
-    let start = page_ref.lines.start;
-    let end = start.checked_add(page_ref.lines.len)?;
-    if line < start || line >= end {
-        return None;
-    }
+fn line_y_of(ir: &LayoutResult, _page: u32, line: u32) -> Option<f32> {
     ir.line(line).map(|line| line.rect.y)
 }
 

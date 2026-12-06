@@ -95,11 +95,11 @@ op 坐标是**排版流坐标**，不是页面内坐标。`Page.origin` 表示�
 | 领域 | 现状 |
 |---|---|
 | 格式 | TXT / EPUB（ZIP stored+deflate、container/OPF/spine、XHTML、CSS 级联、命名实体、锚点）；TOC（EPUB3 nav / EPUB2 NCX）、链接、资源清单、字体声明、书目元数据、格式层诊断（`EpubIssueCode`） |
-| 排版 | 盒树、margin collapsing、UAX #14 断行、两端对齐、孤行寡行、强制分页；`layout` 是全函数。前段（盒树/断行/整形）可经 `Layout::layout_cached` + `FlowCache` 跨调用复用：同宽换页高、切分页/连续流模式不再重跑断行（`en.epub` 一章 0.855 → 0.132 ms），带缓存的 IR 与不带缓存逐字节相同 |
-| 连续流 | `Mode::Flow`：整章排成一页，`Page.size.h` 是真实内容高度；位置是 `FlowPos { spine, y }` 的章内坐标，`flow_tile` 按一屏跨章取瓦片（窗口外的 op 直接跳过，代价只跟瓦片高走）；章高懒实测，全书总高只给滚动条；命中/行/锚点都用章内坐标；与分页共用同一份断行，`Page.origin` 契约不变 |
+| 排版 | 盒树、margin collapsing、UAX #14 断行、两端对齐、孤行寡行、强制分页；`layout` 是全函数。断行/整形可经 `Layout::layout_cached` + `BreakCache` 跨调用复用：同宽换页高不再重跑断行（`en.epub` 一章 0.855 → 0.132 ms），带缓存的 IR 与不带缓存逐字节相同 |
+| 统一视口 | 排版只产出一份章内连续流（`LayoutResult.content_height` + 全局 ops/lines）和一组页切点（`Page`, `PageShift`）。位置统一为 `ViewPos { spine, y }`；分页只是把视口吸附到页切点，滚动是自由视口。`view_tile` / `view_hit` / `view_link_at` / `view_selection` / `view_line` / `view_anchor` / `view_progress` 在两种阅读方式下是同一套 API |
 | 文本 | `TextMeasurer::shape`（默认逐字，`FontBook` 用 harfrust）、按簇双向重排（UAX #9）、字距/词距、可选断字词典、`TextRules` 三个中文政策开关 |
 | 替换元素 | 块级/行内图片（固有尺寸未知时占位）、ruby 注音 |
-| 契约 | IR 1.5：`Glyph.ch`、`Op::Link`、`GlyphRun.weight/style/underline`、`Issue`/`IssueCode`、`LayoutResult.truncated`、`LayoutStats`、`LayoutResult.blocks` |
+| 契约 | IR 2.0：章内连续流 + 页切点（`content_height` / `PageShift` / `pages_truncated`）、`Glyph.ch`、`Op::Link`、`GlyphRun.weight/style/underline`、`Issue`/`IssueCode`、`LayoutResult.truncated`、`LayoutStats`、`LayoutResult.blocks` |
 | 限额 | `Limits` 六个字段（节点/深度/文本字节/页数/行数/图片像素），超限返回合法截断 IR |
 | 交互 | `Reader`（命中、锚点、进度、链接、夹取）、`Selection`/`SelectionRect`（分页矩形与原文）、wasm 侧 JSON 查询 |
 | 搜索 | `ebook-search`：文本节点拼接、块边界、空白折叠、Unicode 小写、英文/数字词边界；按章 `(spine, rev)` 缓存。`Engine::search` 扫全书，返回与排版无关的 `LocatorRange`，排版后用 `locate_locator` 换页/行；Web 搜索面板、C ABI `Request::Search` |
@@ -165,10 +165,10 @@ eb_plain_close(book);
 两个面共用同一个不透明句柄 `EbEngine *`：`eb_open` / `eb_request`（postcard
 请求响应，适合 cgo / Swift）与 `eb_plain_*`（标量 + 字符串 + 结构体，适合只能
 拿 `Pointer` 的宿主）。像素是 `EQP1` 文件（`"EQP1" | u32 w | u32 h | RGBA8`），
-也可以走 `_bytes` 直接拿内存；连续流用 `eb_plain_flow_begin`，位置是
-`EbFlowPos { spine, y }`，一屏用 `eb_plain_flow_tile`（或 `_tile_bytes`）取。
+也可以走 `_bytes` 直接拿内存；连续流用 `eb_plain_view_begin`，位置是
+`EbViewPos { spine, y }`，一屏用 `eb_plain_view_tile`（或 `_tile_bytes`）取。
 流瓦片可以分两次画：`skip_images = 1` 先只画字（几毫秒上屏），图在后台解好后
-`skip_images = 0` 重画同一块；每开始画一块先 `eb_plain_flow_cancel`，让已经
+`skip_images = 0` 重画同一块；每开始画一块先 `eb_plain_view_cancel`，让已经
 滑过去的那一块在解下一张图之前收工。
 契约与所有权见 [docs/api.md 第 9 节](docs/api.md)，头文件是
 `crates/ebook-abi/include/ebook_abi.h`，打 tag 时每个 target 一个
@@ -210,9 +210,10 @@ IR 是 wasm 与 JS 之间唯一的接口，而 JS 侧的解码器是手写的，
 PDF；DRM；flex / grid；浏览器级 CSS 兼容；把 HTML 直接塞进 DOM 当渲染方案。
 
 DOM 方案尤其不能做：排版由浏览器决定，跨端一致、分页控制、增量重排全部不受控，也拿不到可测试的中间表示。
-连续流不是第二套排版：`Mode::Flow` 仍然走同一份断行与块布局，只是整章排成
-一页；跨章由 `flow_begin` 起的会话统一给章高、跨章瓦片与章内命中，位置是
-`(spine, y)`，全书总高只给滚动条。`Page.origin` 与分页页切片契约因此不失效。
+分页与滚动不是第二套排版：同一份章内连续流 + 页切点，分页只是把视口吸附到
+页切点，滚动是自由视口。跨章由 `view_begin` 起的会话统一给章高、跨章瓦片与
+章内命中，位置是 `(spine, y)`，全书总高只给滚动条。高亮、链接、跳转、进度
+都走同一套 `view_*`，不再区分“分页版本”和“滚动版本”。
 
 ---
 

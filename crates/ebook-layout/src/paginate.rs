@@ -4,7 +4,7 @@
 //! 修复手段、按什么顺序试，全部来自 [`PageRules`](crate::typography::PageRules)。
 
 use alloc::vec::Vec;
-use ebook_ir::{EdgesF, Op, Page, PointF, SizeF};
+use ebook_ir::Op;
 
 use crate::typography::{PageCost, PageFix, PageRules, PlanKind};
 
@@ -303,22 +303,6 @@ fn page_cost(
     total
 }
 
-/// 连续流的计划：整章只有一页，从 unit 0、y 0 开始。
-///
-/// 断行结果和分页模式完全一样，这里只是不切页；`Page.size.h` 由调用方
-/// 换成内容实际高度。
-pub(crate) fn plan_flow() -> Plan {
-    Plan {
-        starts: alloc::vec![PageStart {
-            unit: 0,
-            y: 0.0,
-            extra: 0.0
-        }],
-        truncated: false,
-        cut: None,
-    }
-}
-
 /// 先按 `break-before/after`（必须遵守）把断点往回退，再按档案给的**优先级**
 /// 依次尝试孤行/寡行的修复手段。
 fn resolve(
@@ -567,81 +551,6 @@ pub(crate) fn body_line(units: &[Unit]) -> Option<f32> {
         }
     }
     best.map(|(line_h, _)| line_h)
-}
-
-pub(crate) struct OpenPage {
-    pub(crate) index: u32,
-    pub(crate) top: f32,
-    pub(crate) extra: f32,
-    pub(crate) op_start: u32,
-    pub(crate) line_start: u32,
-    pub(crate) anchor: Option<ebook_ir::Anchor>,
-}
-
-pub(crate) struct PageBuilder {
-    pub(crate) pages: Vec<Page>,
-    pub(crate) page_size: SizeF,
-    inset: EdgesF,
-    open: Option<OpenPage>,
-}
-
-impl PageBuilder {
-    pub(crate) fn new(page_size: SizeF, inset: EdgesF) -> Self {
-        Self {
-            pages: Vec::new(),
-            page_size,
-            inset,
-            open: None,
-        }
-    }
-
-    pub(crate) fn sync(&mut self, page: u32, top: f32, extra: f32, ops_len: u32, lines_len: u32) {
-        let same = self.open.as_ref().is_some_and(|o| o.index == page);
-        if same {
-            return;
-        }
-        self.close(ops_len, lines_len);
-        self.open = Some(OpenPage {
-            index: page,
-            top,
-            extra,
-            op_start: ops_len,
-            line_start: lines_len,
-            anchor: None,
-        });
-    }
-
-    pub(crate) fn set_anchor(&mut self, anchor: Option<&ebook_ir::Anchor>) {
-        if let Some(o) = self.open.as_mut() {
-            if o.anchor.is_none() {
-                o.anchor = anchor.cloned();
-            }
-        }
-    }
-
-    pub(crate) fn close(&mut self, ops_len: u32, lines_len: u32) {
-        let Some(o) = self.open.take() else { return };
-        let op_len = ops_len.saturating_sub(o.op_start);
-        let line_len = lines_len.saturating_sub(o.line_start);
-        if op_len == 0 && line_len == 0 {
-            return;
-        }
-        let mut size = self.page_size;
-        // 突出版心的页：页盒本身长高一点，这样“每一行都在页盒内”这条不变量
-        // 仍然成立，宿主不用为个别页面写特例。
-        if o.extra > 0.0 {
-            size.h += o.extra;
-        }
-        self.pages.push(Page {
-            index: o.index,
-            origin: PointF::new(0.0, o.top),
-            size,
-            inset: self.inset,
-            ops: ebook_ir::Span::new(o.op_start, op_len),
-            lines: ebook_ir::Span::new(o.line_start, line_len),
-            anchor: o.anchor,
-        });
-    }
 }
 
 pub(crate) fn op_bounds(op: &Op) -> (f32, f32) {

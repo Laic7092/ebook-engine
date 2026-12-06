@@ -53,15 +53,18 @@ fn ir() -> ebook_ir::LayoutResult {
     ebook_ir::LayoutResult {
         version: IR_VERSION,
         spine: 1,
+        content_height: 100.0,
         pages: vec![Page {
             index: 0,
             origin: PointF::new(0.0, 100.0),
             size: SizeF::new(80.0, 100.0),
             inset: EdgesF::all(8.0),
-            ops: Span::new(0, 3),
             lines: Span::new(0, 1),
+            shifts: Span::new(0, 0),
             anchor: None,
         }],
+        shifts: vec![],
+        pages_truncated: false,
         display: DisplayList { ops, glyphs },
         runs: RunMap { lines },
         blocks: vec![],
@@ -80,7 +83,7 @@ fn new_fields_survive_the_byte_contract() {
     let ir = ir();
     let bytes = codec::to_bytes(&ir).expect("encode");
     assert_eq!(&bytes[..4], &codec::MAGIC);
-    assert_eq!(&bytes[4..8], &[1, 0, 5, 0], "1.5 header");
+    assert_eq!(&bytes[4..8], &[2, 0, 0, 0], "2.0 header");
     let back: ebook_ir::LayoutResult = codec::decode(&bytes).expect("decode");
     assert_eq!(back, ir);
     assert_eq!(back.version, IR_VERSION);
@@ -121,7 +124,6 @@ fn limits_zero_fields_fall_back_to_default() {
 #[test]
 fn corrupt_spans_degrade_to_empty_instead_of_panicking() {
     let mut ir = ir();
-    ir.pages[0].ops = Span::new(u32::MAX, 2);
     ir.pages[0].lines = Span::new(u32::MAX, 1);
     ir.runs.lines[0].glyphs = Span::new(u32::MAX, 1);
     ir.display.ops[0] = Op::GlyphRun(GlyphRun {
@@ -143,7 +145,7 @@ fn corrupt_spans_degrade_to_empty_instead_of_panicking() {
     let back: ebook_ir::LayoutResult = codec::decode(&bytes).expect("decode");
 
     assert_eq!(Span::new(u32::MAX, 2).end(), u32::MAX, "end 必须饱和");
-    assert!(back.display.op_slice(back.pages[0].ops).is_empty());
+    assert!(back.display.op_slice(Span::new(u32::MAX, 2)).is_empty());
     assert!(back.display.glyph_slice(Span::new(u32::MAX, 1)).is_empty());
     // 查询路径（页/行/命中）也不能因为坏 span panic。
     assert!(back.page_lines(0).is_empty());

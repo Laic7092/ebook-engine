@@ -55,15 +55,27 @@ pub fn paint(
         page.origin.x - page.inset.left,
         page.origin.y - page.inset.top,
     );
+    surface.push_clip(ebook_ir::RectF::new(
+        0.0,
+        0.0,
+        page.size.w + page.inset.horizontal(),
+        page.size.h + page.inset.vertical(),
+    ));
     paint_ops(
         ir,
-        ir.display.op_slice(page.ops),
+        &ir.display.ops,
         surface,
         res,
         origin,
-        None,
+        Some(Band {
+            top: page.origin.y,
+            bottom: page.origin.y + page.size.h,
+        }),
         WindowOptions::default(),
+        Some(page.index),
+        None,
     );
+    surface.pop_clip();
     // 后端可能在 `glyph_run*` 里只累积覆盖率（同色字形批一次合成），
     // 这一步把它落进像素。返回之后读像素的宿主不必自己收尾。
     surface.finish();
@@ -81,7 +93,7 @@ pub fn paint(
 /// 瓦片高有关，不跟章高有关。窗口高由 `surface.size().h / surface.scale()`
 /// 得出（见 [`Surface::scale`]）。
 ///
-/// surface 不会被清空：调用方先清成纸色（`Engine::flow_tile_with` 已经做了）。
+/// surface 不会被清空：调用方先清成纸色（`Engine::view_tile_with` 已经做了）。
 ///
 /// `top` 是流坐标。分页模式下要原样画一页，传 `page.origin.y - page.inset.top`；
 /// 连续流下 `page.origin.y` 就是 0，传瓦片的内容 y 即可。
@@ -126,12 +138,14 @@ pub fn paint_window_with(
     };
     paint_ops(
         ir,
-        ir.display.op_slice(page.ops),
+        &ir.display.ops,
         surface,
         res,
         origin,
         band,
         opts,
+        None,
+        None,
     );
     surface.finish();
     Ok(())
@@ -197,12 +211,14 @@ pub fn paint_flow_band(
     };
     paint_ops(
         ir,
-        ir.display.op_slice(page.ops),
+        &ir.display.ops,
         surface,
         res,
         origin,
         Some(band),
         opts,
+        None,
+        None,
     );
     Ok(())
 }
@@ -224,7 +240,7 @@ pub fn prefetch_window(
     scale: f32,
     res: &mut dyn Resources,
 ) -> Result<usize, RenderError> {
-    let page = ir.page(page).ok_or(RenderError::NoSuchPage(page))?;
+    ir.page(page).ok_or(RenderError::NoSuchPage(page))?;
     if !top.is_finite() || !height.is_finite() || height <= 0.0 {
         return Ok(0);
     }
@@ -238,7 +254,7 @@ pub fn prefetch_window(
         bottom: top + height,
     };
     let mut warmed = 0;
-    prefetch_ops(ir.display.op_slice(page.ops), band, scale, res, &mut warmed);
+    prefetch_ops(&ir.display.ops, band, scale, res, &mut warmed);
     Ok(warmed)
 }
 
@@ -280,6 +296,17 @@ impl Band {
     }
 }
 
+/// 分页视图按「这条内容属于哪一页」筛 op，而不是像流视图那样按几何相交。
+/// 字形/行内内容用起点（glyph run 用基线）判断；背景/边框是跨页装饰，
+/// 仍然用相交，让每一页都画出自己那一段。
+fn visible(band: Band, top: f32, bottom: f32, paged: bool) -> bool {
+    if paged {
+        top >= band.top - 0.5 && top < band.bottom
+    } else {
+        band.intersects(top, bottom)
+    }
+}
+
 /// 一个 run 在流坐标里的纵向范围。`±2em` 足够覆盖升部、降部、下划线与
 /// 合成斜体的切变，宁可比实际大一点：漏画是不可逆的，多画一个 run 只是
 /// 让后端按 surface 边界裁像素（老行为）。
@@ -288,6 +315,19 @@ fn run_band(run: &ebook_ir::GlyphRun) -> (f32, f32) {
     (run.origin.y - reach, run.origin.y + reach)
 }
 
+fn op_top(op: &Op) -> f32 {
+    match op {
+        Op::GlyphRun(run) => run.origin.y,
+        Op::Rect { rect, .. } => rect.y,
+        Op::Border(border) => border.rect.y,
+        Op::Image { rect, .. } => rect.y,
+        Op::Unresolved(u) => u.rect.y,
+        Op::Clip { rect, .. } => rect.y,
+        Op::Link { rect, .. } => rect.y,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_ops(
     ir: &LayoutResult,
     ops: &[Op],
@@ -296,45 +336,62 @@ fn paint_ops(
     origin: PointF,
     band: Option<Band>,
     opts: WindowOptions<'_>,
+    page: Option<u32>,
+    fixed_shift: Option<f32>,
 ) {
     for op in ops {
+        let shift =
+            fixed_shift.unwrap_or_else(|| page.map_or(0.0, |page| ir.page_shift(page, op_top(op))));
+        let draw_origin = PointF::new(origin.x, origin.y - shift);
         match op {
             Op::GlyphRun(run) => {
                 if let Some(band) = band {
-                    let (top, bottom) = run_band(run);
-                    if !band.intersects(top, bottom) {
+                    let (band_top, band_bottom) = run_band(run);
+                    // 分页视图按“这一行属于哪一页”判断（用基线）；流视图按几何
+                    // 相交判断（用 run 的上下界），窗口底边上露出的半行也要画。
+                    let top = if page.is_some() {
+                        run.origin.y
+                    } else {
+                        band_top
+                    };
+                    if !visible(band, top + shift, band_bottom + shift, page.is_some()) {
                         continue;
                     }
                 }
                 let glyphs = ir.display.glyph_slice(run.glyphs);
                 // 平移交给后端，不再 clone 整个 `GlyphRun`（里面有一份 `text`）。
                 let _glyph = ebook_ir::perf::scope(ebook_ir::perf::Phase::Glyph);
-                surface.glyph_run_shifted(run, glyphs, PointF::new(-origin.x, -origin.y), res);
+                surface.glyph_run_shifted(
+                    run,
+                    glyphs,
+                    PointF::new(-draw_origin.x, -draw_origin.y),
+                    res,
+                );
             }
             Op::Rect { rect, color } => {
                 if let Some(band) = band {
-                    if !band.intersects(rect.y, rect.bottom()) {
+                    if !band.intersects(rect.y + shift, rect.bottom() + shift) {
                         continue;
                     }
                 }
                 let _rect = ebook_ir::perf::scope(ebook_ir::perf::Phase::Rect);
-                surface.rect(rect.shifted(-origin.x, -origin.y), *color);
+                surface.rect(rect.shifted(-draw_origin.x, -draw_origin.y), *color);
             }
             Op::Border(border) => {
                 if let Some(band) = band {
                     let rect = border.rect;
-                    if !band.intersects(rect.y, rect.bottom()) {
+                    if !band.intersects(rect.y + shift, rect.bottom() + shift) {
                         continue;
                     }
                 }
                 let _rect = ebook_ir::perf::scope(ebook_ir::perf::Phase::Rect);
                 let mut moved = border.clone();
-                moved.rect = border.rect.shifted(-origin.x, -origin.y);
+                moved.rect = border.rect.shifted(-draw_origin.x, -draw_origin.y);
                 surface.border(&moved);
             }
             Op::Image { id, rect, fit } => {
                 if let Some(band) = band {
-                    if !band.intersects(rect.y, rect.bottom()) {
+                    if !visible(band, rect.y + shift, rect.bottom() + shift, page.is_some()) {
                         continue;
                     }
                 }
@@ -344,38 +401,63 @@ fn paint_ops(
                     continue;
                 }
                 let _image = ebook_ir::perf::scope(ebook_ir::perf::Phase::Image);
-                surface.image(*id, rect.shifted(-origin.x, -origin.y), *fit, res)
+                surface.image(*id, rect.shifted(-draw_origin.x, -draw_origin.y), *fit, res)
             }
             Op::Unresolved(u) => {
                 if let Some(band) = band {
-                    if !band.intersects(u.rect.y, u.rect.bottom()) {
+                    if !visible(
+                        band,
+                        u.rect.y + shift,
+                        u.rect.bottom() + shift,
+                        page.is_some(),
+                    ) {
                         continue;
                     }
                 }
                 let mut moved = u.clone();
-                moved.rect = u.rect.shifted(-origin.x, -origin.y);
+                moved.rect = u.rect.shifted(-draw_origin.x, -draw_origin.y);
                 surface.unresolved(&moved);
             }
             Op::Clip { rect, ops } => {
+                let shifted = rect.shifted(0.0, shift);
                 let inner = match band {
-                    Some(band) => match band.intersect(*rect) {
-                        Some(narrowed) => Some(narrowed),
-                        // 整个裁剪块都在窗口外：连 push/pop 都不必做。
-                        None => continue,
-                    },
+                    Some(band) => {
+                        if page.is_some() {
+                            if !visible(band, shifted.y, shifted.bottom(), true) {
+                                continue;
+                            }
+                            Some(band)
+                        } else {
+                            match band.intersect(shifted) {
+                                Some(narrowed) => Some(narrowed),
+                                // 整个裁剪块都在窗口外：连 push/pop 都不必做。
+                                None => continue,
+                            }
+                        }
+                    }
                     None => None,
                 };
-                surface.push_clip(rect.shifted(-origin.x, -origin.y));
-                paint_ops(ir, ops, surface, res, origin, inner, opts);
+                surface.push_clip(rect.shifted(-draw_origin.x, -draw_origin.y));
+                paint_ops(
+                    ir,
+                    ops,
+                    surface,
+                    res,
+                    origin,
+                    inner,
+                    opts,
+                    page,
+                    Some(shift),
+                );
                 surface.pop_clip();
             }
             Op::Link { rect, href } => {
                 if let Some(band) = band {
-                    if !band.intersects(rect.y, rect.bottom()) {
+                    if !visible(band, rect.y + shift, rect.bottom() + shift, page.is_some()) {
                         continue;
                     }
                 }
-                surface.link(rect.shifted(-origin.x, -origin.y), href);
+                surface.link(rect.shifted(-draw_origin.x, -draw_origin.y), href);
             }
         }
     }

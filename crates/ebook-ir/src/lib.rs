@@ -24,8 +24,8 @@ pub use font::{FontData, FontDesc, FontFamilies, FontFamily, FontId, FontSet, Fo
 pub use geom::{EdgesF, PointF, RectF, Rgba8, Sided, Sides, SidesF, SizeF};
 pub use layout::{
     AnchorRange, BlockBox, BorderBox, DirtyBlock, DisplayList, Fit, Glyph, GlyphRun, IrVersion,
-    Issue, IssueCode, LayoutResult, LayoutStats, Limits, LineBox, Location, Op, Page, Rotate,
-    RunMap, Unresolved, UnresolvedReason, IR_VERSION,
+    Issue, IssueCode, LayoutResult, LayoutStats, Limits, LineBox, Location, Op, Page, PageShift,
+    Rotate, RunMap, Unresolved, UnresolvedReason, IR_VERSION,
 };
 pub use render::{GlyphBitmap, ImageData, NoResources, RenderError, Renderer, Resources, Surface};
 pub use store::{namespace, NoStore, Store, NS_GLYPH, NS_LAYOUT};

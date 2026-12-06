@@ -6,7 +6,7 @@
 use ebook_format::xhtml::{build, NoAssets};
 use ebook_ir::{EdgesF, LayoutResult, StyledDoc};
 use ebook_layout::{
-    Layout, LayoutEnv, LayoutOptions, Mode, NoImageSizes, PageConstraint, Profile, StubMeasurer,
+    Layout, LayoutEnv, LayoutOptions, NoImageSizes, PageConstraint, Profile, StubMeasurer,
 };
 
 const BODY: &str = "他说：“这本书不好读。”她笑了一下，没有接话。窗外下着雨，\
@@ -26,7 +26,6 @@ fn layout(lang: Option<&str>, profile: Option<Profile>) -> LayoutResult {
     };
     let constraint = PageConstraint::new(320.0, 480.0).with_margin(EdgesF::all(20.0));
     let options = LayoutOptions {
-        mode: Mode::Paged,
         profile,
         ..LayoutOptions::default()
     };

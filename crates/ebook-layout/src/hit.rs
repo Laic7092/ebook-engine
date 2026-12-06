@@ -13,7 +13,9 @@ use alloc::vec::Vec;
 
 use ebook_ir::{Anchor, LayoutResult, LineBox, Location, Op, PointF, RectF, StyledDoc};
 
-use crate::select::{selection_rects, selection_text, Selection, SelectionRect};
+use crate::select::{
+    selection_flow_rects, selection_rects, selection_text, Selection, SelectionRect,
+};
 
 pub struct Reader<'a> {
     ir: &'a LayoutResult,
@@ -28,15 +30,6 @@ impl<'a> Reader<'a> {
         self.ir
     }
 
-    /// 页内坐标 → 排版流坐标。与 `paint` 的平移互逆。
-    fn to_flow(&self, page: u32, p: PointF) -> Option<PointF> {
-        let page = self.ir.page(page)?;
-        Some(PointF::new(
-            p.x + page.origin.x - page.inset.left,
-            p.y + page.origin.y - page.inset.top,
-        ))
-    }
-
     /// 命中行内最近的原文位置。
     ///
     /// 先走 `LayoutResult::hit_test`（严格落在行盒内才命中）；落空时退回本页最近的
@@ -47,19 +40,19 @@ impl<'a> Reader<'a> {
             return Some(loc);
         }
         let page_ref = self.ir.page(page)?;
-        let flow = self.to_flow(page, p)?;
-        let line = nearest_line(self.ir.page_lines(page), flow)?;
-        // 夹点留 0.01 的余量并取行中线：页内坐标与流坐标来回换算有一次浮点
-        // 加减，正好落在矩形边界上会被舍入到边界外。
-        let low = line.rect.x + 0.01;
-        let high = (line.rect.right() - 0.01).max(low);
-        let x = flow.x.clamp(low, high);
-        let y = line.rect.y + line.rect.h * 0.5;
-        let point = PointF::new(
-            x - page_ref.origin.x + page_ref.inset.left,
-            y - page_ref.origin.y + page_ref.inset.top,
-        );
+        let line = nearest_displayed_line(self.ir, page_ref, p)?;
+        let top = line.rect.y + self.ir.page_shift(page_ref.index, line.rect.y) - page_ref.origin.y
+            + page_ref.inset.top;
+        let left = line.rect.x - page_ref.origin.x + page_ref.inset.left;
+        let low = left + 0.01;
+        let high = (left + line.rect.w - 0.01).max(low);
+        let point = PointF::new(p.x.clamp(low, high), top + line.rect.h * 0.5);
         self.ir.hit_test(page, point)
+    }
+
+    /// 流坐标 → 原文位置。连续滚动/统一视口用它。
+    pub fn hit_flow(&self, p: PointF) -> Option<Location> {
+        self.ir.hit_flow(p)
     }
 
     /// 全局行号 → 行盒。`Location.page` 与行号不一致时以行号为准。
@@ -116,16 +109,23 @@ impl<'a> Reader<'a> {
         self.ir.location_of(anchor)
     }
 
+    /// 流坐标 → 链接。连续滚动/统一视口用它。
+    pub fn link_at_flow(&self, p: PointF) -> Option<&'a str> {
+        self.ir.link_at_flow(p)
+    }
+
     /// 命中 `Op::Link` 时返回 href，否则 `None`。
     ///
     /// 返回的 `&str` 属于 IR（`'a`），不绑定 `Reader` 本身——宿主可以把
     /// href 直接交出去，不必先拷成 `String`。
     pub fn link_at(&self, page: u32, p: PointF) -> Option<&'a str> {
         let page_ref = self.ir.page(page)?;
-        let flow = self.to_flow(page, p)?;
-        for op in self.ir.display.op_slice(page_ref.ops) {
+        for op in &self.ir.display.ops {
             if let Op::Link { rect, href } = op {
-                if rect.contains(flow) {
+                let top = rect.y + self.ir.page_shift(page_ref.index, rect.y) - page_ref.origin.y
+                    + page_ref.inset.top;
+                let left = rect.x - page_ref.origin.x + page_ref.inset.left;
+                if p.x >= left && p.x <= left + rect.w && p.y >= top && p.y <= top + rect.h {
                     return Some(href.as_str());
                 }
             }
@@ -163,16 +163,34 @@ impl<'a> Reader<'a> {
         selection_rects(self, sel)
     }
 
+    /// 选区矩形，章内流坐标。
+    pub fn selection_flow_rects(&self, sel: &Selection) -> Vec<RectF> {
+        selection_flow_rects(self, sel)
+    }
+
     /// 选区原文。需要原文时由宿主传入 `StyledDoc`；空选区返回空串。
     pub fn selection_text(&self, doc: &StyledDoc, sel: &Selection) -> String {
         selection_text(self, doc, sel)
     }
 }
 
-fn nearest_line(lines: &[LineBox], p: PointF) -> Option<&LineBox> {
-    lines
-        .iter()
-        .min_by(|a, b| distance(a.rect, p).total_cmp(&distance(b.rect, p)))
+fn nearest_displayed_line<'a>(
+    ir: &'a LayoutResult,
+    page: &ebook_ir::Page,
+    p: PointF,
+) -> Option<&'a LineBox> {
+    ir.page_lines(page.index).iter().min_by(|a, b| {
+        let da = displayed_distance(ir, page, a.rect, p);
+        let db = displayed_distance(ir, page, b.rect, p);
+        da.total_cmp(&db)
+    })
+}
+
+fn displayed_distance(ir: &LayoutResult, page: &ebook_ir::Page, r: RectF, p: PointF) -> f32 {
+    let top = r.y + ir.page_shift(page.index, r.y) - page.origin.y + page.inset.top;
+    let left = r.x - page.origin.x + page.inset.left;
+    let rect = RectF::new(left, top, r.w, r.h);
+    distance(rect, p)
 }
 
 fn distance(r: RectF, p: PointF) -> f32 {

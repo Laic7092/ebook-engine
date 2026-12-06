@@ -28,8 +28,17 @@ function compare(name, bytes) {
 // 所以这里对新增字段的语义做最小断言，防止 decode/encode 一起跑偏。
 function checkFields(name, layout) {
   const { major, minor } = layout.version;
-  if (major !== 1 || minor !== 5) {
-    throw new Error(`${name}: IR version ${major}.${minor}, want 1.5`);
+  if (major !== 2 || minor !== 0) {
+    throw new Error(`${name}: IR version ${major}.${minor}, want 2.0`);
+  }
+  if (typeof layout.content_height !== "number" || !Number.isFinite(layout.content_height)) {
+    throw new Error(`${name}: content_height is not a finite number`);
+  }
+  if (typeof layout.pages_truncated !== "boolean") {
+    throw new Error(`${name}: pages_truncated is not a boolean`);
+  }
+  if (!Array.isArray(layout.shifts)) {
+    throw new Error(`${name}: shifts is not an array`);
   }
 
   const glyphs = layout.display.glyphs;
@@ -90,30 +99,19 @@ function checkFields(name, layout) {
 }
 
 function checkSpans(name, layout) {
-  const ops = layout.display.ops.length;
   const lines = layout.runs.lines.length;
-  let cursor = 0;
-  for (const page of layout.pages) {
-    if (page.ops.start !== cursor && page.ops.len > 0) {
-      throw new Error(`${name}: page ${page.index} ops start ${page.ops.start} != ${cursor}`);
-    }
-    cursor += page.ops.len;
-    if (page.lines.start + page.lines.len > lines) {
-      throw new Error(`${name}: page ${page.index} lines overflow`);
-    }
-    if (page.lines.len === 0) {
-      throw new Error(`${name}: page ${page.index} has no lines`);
-    }
-  }
-  if (cursor !== ops) {
-    throw new Error(`${name}: pages cover ${cursor} ops of ${ops}`);
-  }
   let end = 0;
   for (const page of layout.pages) {
     if (page.lines.start < end) {
       throw new Error(`${name}: page ${page.index} lines overlap`);
     }
     end = page.lines.start + page.lines.len;
+    if (end > lines) {
+      throw new Error(`${name}: page ${page.index} lines overflow`);
+    }
+    if (page.shifts.start + page.shifts.len > layout.shifts.length) {
+      throw new Error(`${name}: page ${page.index} shifts overflow`);
+    }
   }
   if (end !== lines) {
     throw new Error(`${name}: pages cover ${end} lines of ${lines}`);
@@ -124,18 +122,21 @@ function checkSpans(name, layout) {
 // golden 里暂时没有 link（格式层还没填 `Node.link`），所以这一段是 link 解码的唯一覆盖。
 function selfCheck() {
   const layout = {
-    header: { major: 1, minor: 5 },
-    version: { major: 1, minor: 5 },
+    header: { major: 2, minor: 0 },
+    version: { major: 2, minor: 0 },
     spine: 0,
+    content_height: 200,
     pages: [{
       index: 0,
       origin: { x: 0, y: 100 },
       size: { w: 80, h: 100 },
       inset: { top: 8, right: 8, bottom: 8, left: 8 },
-      ops: { start: 0, len: 2 },
       lines: { start: 0, len: 1 },
+      shifts: { start: 0, len: 0 },
       anchor: null,
     }],
+    shifts: [],
+    pages_truncated: false,
     display: {
       ops: [
         {
@@ -332,23 +333,16 @@ async function selectionModuleSelfCheck() {
   };
   let linked = null;
   let swiped = null;
-  const page = () => ({
-    index: 0,
-    info: {
-      size: { w: 100, h: 100 },
-      inset: { top: 0, right: 0, bottom: 0, left: 0 },
-    },
-    layout: {},
-  });
-  const location = (x) => ({ page: 0, line: 0, byte: Math.max(0, Math.min(9, Math.floor(x / 10))) });
+  const geometry = () => ({ width: 100, height: 100 });
+  const location = (x) => ({ spine: 0, line: 0, byte: Math.max(0, Math.min(9, Math.floor(x / 10))) });
   const selection = createSelection({
     canvas,
-    page,
-    hit: (_index, x) => location(x),
+    geometry,
+    hit: (x) => location(x),
     select: (a, b) => {
       const lo = Math.min(a.byte, b.byte);
       const hi = Math.max(a.byte, b.byte);
-      return { rects: [{ page: 0, x: lo * 10, y: 0, w: (hi - lo) * 10, h: 10 }], text: "x".repeat(hi - lo) };
+      return { rects: [{ x: lo * 10, y: 0, w: (hi - lo) * 10, h: 10 }], text: "x".repeat(hi - lo) };
     },
     linkAt: () => "ch2.xhtml#n",
     onLink: (href) => {
@@ -386,13 +380,9 @@ async function selectionModuleSelfCheck() {
       }
     },
   };
-  selection.draw(ctx, 0);
+  selection.draw(ctx);
   if (painted !== 1) {
     throw new Error(`selection module: painted ${painted} rects`);
-  }
-  selection.draw(ctx, 1);
-  if (painted !== 1) {
-    throw new Error("selection module: rect leaked onto another page");
   }
 
   // 不动鼠标地按下/抬起 = 点击链接。

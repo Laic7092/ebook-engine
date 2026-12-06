@@ -84,7 +84,7 @@ fn block_background_and_border_are_emitted_around_the_content() {
 }
 
 #[test]
-fn a_border_spanning_pages_is_split_and_keeps_only_the_right_ends() {
+fn a_border_spanning_pages_is_one_op_clipped_by_each_page() {
     let text = "word ".repeat(120);
     let ir = layout_html(
         "div{background:#eeeeee;border:2px solid #333333;padding:3px}",
@@ -94,69 +94,39 @@ fn a_border_spanning_pages_is_split_and_keeps_only_the_right_ends() {
     );
     assert!(ir.pages.len() > 2, "test page must span several pages");
 
-    let mut pages_with_border = 0;
-    let mut pages_with_background = 0;
-    for (index, page) in ir.pages.iter().enumerate() {
-        let ops = ir.display.op_slice(page.ops);
-        let borders: Vec<_> = ops
-            .iter()
-            .filter_map(|op| match op {
-                Op::Border(border) => Some(border),
-                _ => None,
-            })
-            .collect();
-        let backgrounds: Vec<_> = ops
-            .iter()
-            .filter_map(|op| match op {
-                Op::Rect { rect, .. } => Some(rect),
-                _ => None,
-            })
-            .collect();
-        if !borders.is_empty() {
-            pages_with_border += 1;
-        }
-        if !backgrounds.is_empty() {
-            pages_with_background += 1;
-        }
-        assert_eq!(
-            borders.len(),
-            backgrounds.len(),
-            "page {index}: 背景与边框必须成对出现"
-        );
-        for (border, background) in borders.iter().zip(&backgrounds) {
-            assert_eq!(
-                &border.rect, *background,
-                "page {index}: 背景盒与边框盒错位"
-            );
-            assert!(border.rect.h > 0.0, "page {index}: 空段不应产出 op");
-            assert!(
-                border.rect.y >= page.origin.y - 0.01,
-                "page {index}: 段起点越出页顶"
-            );
-            assert!(
-                border.rect.bottom() <= page.origin.y + page.size.h + 0.01,
-                "page {index}: 段终点越出页底"
-            );
-            let first = index == 0;
-            let last = index + 1 == ir.pages.len();
-            assert_eq!(
-                border.width.top,
-                if first { 2.0 } else { 0.0 },
-                "page {index}: 只有首段有上边框"
-            );
-            assert_eq!(
-                border.width.bottom,
-                if last { 2.0 } else { 0.0 },
-                "page {index}: 只有末段有下边框"
-            );
-            assert_eq!(border.width.left, 2.0, "page {index}: 左边框不能断");
-            assert_eq!(border.width.right, 2.0, "page {index}: 右边框不能断");
+    let borders: Vec<_> = ir
+        .display
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Border(border) => Some(border),
+            _ => None,
+        })
+        .collect();
+    let backgrounds: Vec<_> = ir
+        .display
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Rect { rect, .. } => Some(rect),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(borders.len(), 1, "跨页边框只保留一个连续 op");
+    assert_eq!(backgrounds.len(), 1, "跨页背景只保留一个连续 op");
+    assert_eq!(borders[0].rect, *backgrounds[0], "背景与边框必须同盒");
+
+    let mut seen = 0;
+    for page in &ir.pages {
+        let top = page.origin.y;
+        let bottom = top + page.size.h;
+        let rect = borders[0].rect;
+        if rect.y < bottom && rect.bottom() > top {
+            seen += 1;
         }
     }
-    assert!(pages_with_border > 1, "边框没有跨页切段");
-    assert_eq!(pages_with_background, pages_with_border);
+    assert!(seen > 1, "每一页都应当看到同一段边框");
 }
-
 #[test]
 fn background_starts_after_the_collapsed_top_margin() {
     let ir = layout_html(

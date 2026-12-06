@@ -16,14 +16,14 @@ use crate::flow::Flow;
 /// 之间不会插进别的章。留一格不需要淘汰策略，代价是常驻一份 `Flow`
 /// （一章几十到几百 KB）——比保留几份完整 `LayoutResult` 便宜，也比重跑断行便宜。
 #[derive(Default)]
-pub struct FlowCache {
+pub struct BreakCache {
     key: Option<u64>,
     flow: Option<Flow>,
     hits: u64,
     misses: u64,
 }
 
-impl FlowCache {
+impl BreakCache {
     pub fn new() -> Self {
         Self::default()
     }
@@ -71,7 +71,7 @@ impl FlowCache {
 ///
 /// **刻意不含页高、不含 `Mode`。** 它们只影响分页与页尺寸，不参与断行；把它们
 /// 放进键里就等于把「换个页高」变成整章重排，这个缓存也就没有意义了。
-pub(crate) fn flow_key(rev: u64, content_w: f32, max_lines: u32) -> u64 {
+pub(crate) fn break_key(rev: u64, content_w: f32, max_lines: u32) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut eat = |bytes: &[u8]| {
         for &byte in bytes {
@@ -89,17 +89,17 @@ pub(crate) fn flow_key(rev: u64, content_w: f32, max_lines: u32) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::flow_key;
+    use super::break_key;
 
     #[test]
     fn key_separates_every_input() {
-        let base = flow_key(1, 300.0, 0);
-        assert_ne!(base, flow_key(2, 300.0, 0));
-        assert_ne!(base, flow_key(1, 301.0, 0));
-        assert_ne!(base, flow_key(1, 300.0, 1));
+        let base = break_key(1, 300.0, 0);
+        assert_ne!(base, break_key(2, 300.0, 0));
+        assert_ne!(base, break_key(1, 301.0, 0));
+        assert_ne!(base, break_key(1, 300.0, 1));
         // -0.0 与 0.0 参与排版的宽度相同，但这里仍然分开算：缓存键宁可多失效，
         // 也不能把两份不同输入当成同一份。
-        assert_ne!(flow_key(1, 0.0, 0), flow_key(1, -0.0, 0));
-        assert_eq!(base, flow_key(1, 300.0, 0));
+        assert_ne!(break_key(1, 0.0, 0), break_key(1, -0.0, 0));
+        assert_eq!(base, break_key(1, 300.0, 0));
     }
 }

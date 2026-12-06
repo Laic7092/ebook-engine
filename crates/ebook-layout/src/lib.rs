@@ -34,12 +34,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use ebook_ir::{
-    BorderBox, DisplayList, EdgesF, FontId, FontSpec, GlyphRun, ImageId, Issue, IssueCode,
-    LayoutResult, Limits, LineBox, NodeId, NodeKind, Op, RectF, RunMap, SidesF, SizeF, StyledDoc,
-    Unresolved, UnresolvedReason, WritingMode, IR_VERSION,
+    DisplayList, EdgesF, FontId, FontSpec, GlyphRun, ImageId, Issue, IssueCode, LayoutResult,
+    Limits, LineBox, NodeId, NodeKind, Op, RectF, RunMap, SizeF, StyledDoc, Unresolved,
+    UnresolvedReason, WritingMode, IR_VERSION,
 };
 
-pub use cache::FlowCache;
+pub use cache::BreakCache;
 pub use hit::Reader;
 #[cfg(feature = "hyphen-en")]
 pub use hyphen::English;
@@ -112,16 +112,6 @@ impl Default for PageConstraint {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Mode {
-    /// 分页：`pages` 覆盖整章，宿主一页一页地翻。
-    #[default]
-    Paged,
-    /// 连续流：整章排成**一页**，`Page.origin` 为 0，`Page.size.h` 是内容高度。
-    /// 宿主按 `(spine, y)` 取窗口（`ebook_render::paint_flow_part`）画成瓦片。
-    Flow,
-}
-
 /// 一次排版的选项。零值表示“全部走默认”：`Limits` 里为 0 的字段由
 /// [`Limits::resolved`] 换成默认上限。
 /// 块级窗口：只排 `from..=to` 的文档节点子树，窗口外的块直接跳过。
@@ -150,8 +140,7 @@ pub enum Profile {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LayoutOptions {
     pub limits: Limits,
-    pub mode: Mode,
-    /// `Some` 时只排这个块窗口；`FlowCache` 不会被使用（窗口是独立结果）。
+    /// `Some` 时只排这个块窗口；`BreakCache` 不会被使用（窗口是独立结果）。
     pub window: Option<BlockWindow>,
     /// `Some` 时用这张表，而不是按 `meta.lang` 选。
     pub profile: Option<Profile>,
@@ -161,25 +150,12 @@ impl LayoutOptions {
     pub fn with_limits(limits: Limits) -> Self {
         Self {
             limits,
-            mode: Mode::Paged,
             window: None,
             profile: None,
         }
     }
 
-    /// 连续流：整章一页，页高是实际内容高度。上下留白应由调用方传 0，
-    /// 左右留白仍留在页里；宿主在容器上自己加顶部/底部留白，瓦片之间
-    /// 才不会出现空白带。
-    pub fn flow() -> Self {
-        Self {
-            limits: Limits::default(),
-            mode: Mode::Flow,
-            window: None,
-            profile: None,
-        }
-    }
-
-    /// 只排一个块窗口；通常和 `Mode::Flow` 一起用。
+    /// 只排一个块窗口；窗口坐标会归一化到 0 附近。
     pub fn window(mut self, from: NodeId, to: NodeId) -> Self {
         self.window = Some(BlockWindow { from, to });
         self
@@ -241,7 +217,7 @@ impl Layout {
     ///
     /// `rev` 是调用方的版本号，必须覆盖所有参与排版的**文档与字体字节**：
     /// 同一个 `rev` 下 `doc` 与 `env` 必须逐字节等价。改字、改样式、换字体、
-    /// 换书都要换一个值（或者直接 [`FlowCache::clear`]）。给错了不会 panic，
+    /// 换书都要换一个值（或者直接 [`BreakCache::clear`]）。给错了不会 panic，
     /// 只会拿到上一份 `flow`——这也是它只能由调用方显式传进来的原因。
     pub fn layout_cached(
         &mut self,
@@ -249,7 +225,7 @@ impl Layout {
         env: &LayoutEnv<'_>,
         c: &PageConstraint,
         opts: &LayoutOptions,
-        cache: &mut FlowCache,
+        cache: &mut BreakCache,
         rev: u64,
     ) -> LayoutResult {
         self.run(doc, env, c, opts, None, Some((cache, rev)), None)
@@ -257,14 +233,13 @@ impl Layout {
 
     /// 只排到「流坐标盖住 `budget`」为止，用于长章的首屏。
     ///
-    /// `opts.mode` 必须是 [`Mode::Flow`]；返回的是整章结果的**逐字节前缀**：
-    /// 行、字形、块、锚点都和整章排版一致，只是到了预算就停。`truncated`
-    /// 为真，`pages[0].size.h` 是真正覆盖到的高度；调用方据此判断还要不要
-    /// 往下排。预算不是“最多这么多”，而是“够到这么多就收手”，所以画
-    /// `[0, budget]` 的带子一定不缺内容。
+    /// 返回的是整章结果的**逐字节前缀**：行、字形、块、锚点都和整章排版
+    /// 一致，只是到了预算就停。`truncated` 为真，`content_height` 是真正
+    /// 覆盖到的高度；调用方据此判断还要不要往下排。预算不是“最多这么多”，
+    /// 而是“够到这么多就收手”，所以画 `[0, budget]` 的带子一定不缺内容。
     ///
-    /// 这份结果不会进 `FlowCache`：缓存键里没有预算，前缀不能被当成整章。
-    pub fn layout_flow_bounded(
+    /// 这份结果不会进 `BreakCache`：缓存键里没有预算，前缀不能被当成整章。
+    pub fn layout_bounded(
         &mut self,
         doc: &StyledDoc,
         env: &LayoutEnv<'_>,
@@ -272,7 +247,6 @@ impl Layout {
         opts: &LayoutOptions,
         budget: f32,
     ) -> LayoutResult {
-        debug_assert_eq!(opts.mode, Mode::Flow, "bounded layout is flow-only");
         self.run(doc, env, c, opts, None, None, Some(budget))
     }
 
@@ -283,7 +257,7 @@ impl Layout {
         c: &PageConstraint,
         opts: &LayoutOptions,
         workers: Option<usize>,
-        cache: Option<(&mut FlowCache, u64)>,
+        cache: Option<(&mut BreakCache, u64)>,
         budget: Option<f32>,
     ) -> LayoutResult {
         let limits = opts.limits.resolved();
@@ -309,7 +283,7 @@ impl Layout {
         };
         // 键只含「断行真正依赖的东西」：调用方版本号、可用宽度、行数预算。
         // 页高与 `Mode` 刻意不进键——它们只影响分页。
-        // 窗口结果是独立坐标（已归一化到 0 附近），不能写进整章 FlowCache。
+        // 窗口结果是独立坐标（已归一化到 0 附近），不能写进整章 BreakCache。
         let mut built = {
             let _flow = ebook_ir::perf::scope(ebook_ir::perf::Phase::Flow);
             if let Some(window) = opts.window {
@@ -349,7 +323,7 @@ impl Layout {
             } else {
                 match cache {
                     Some((cache, rev)) => {
-                        let key = cache::flow_key(rev, content.w, limits.max_lines);
+                        let key = cache::break_key(rev, content.w, limits.max_lines);
                         match cache.get(key) {
                             Some(flow) => flow,
                             None => {
@@ -386,59 +360,47 @@ impl Layout {
                 None => units_of(&built.items),
             }
         };
-        // 连续流的页高：整章内容实际占的高度（最后一行/图片/块边框的底边），
-        // 不是视口高度。块级 padding/border 不在行单元里，所以这里把装饰也
-        // 算进去，否则滚动到底部时容器的下边框会被裁掉。
-        let mut flow_height = units.iter().map(|unit| unit.y + unit.h).fold(0.0, f32::max);
-        for op in &built.decorations {
-            let (y, h) = paginate::op_bounds(op);
-            flow_height = flow_height.max(y + h);
-        }
-        // 版心高度：分页模式下若档案要求纵横对齐，就取正文行高的整数倍，
-        // 余数沉到页脚。`Page.size.h` 仍然是宿主给的版心高度，只是最后那点
-        // 不足一行的空间不再放行——页盒、位图、坐标都不变。
+
+        // 一页的内容区高；页盒高由 `Page.size` 记录，突出版心的页再单独加高。
         let (line_h, fit_h, plan) = {
             let _paginate = ebook_ir::perf::scope(ebook_ir::perf::Phase::Paginate);
             let line_h = paginate::body_line(&units).unwrap_or(content.h);
-            let fit_h = match opts.mode {
-                Mode::Paged if typo.page.align_lines => {
-                    paginate::grid_height(&units, content.h).unwrap_or(content.h)
-                }
-                _ => content.h,
+            let fit_h = if typo.page.align_lines {
+                paginate::grid_height(&units, content.h).unwrap_or(content.h)
+            } else {
+                content.h
             };
-            let plan = match opts.mode {
-                Mode::Paged => paginate::plan(
-                    &units,
-                    fit_h,
-                    content.h,
-                    line_h,
-                    limits.max_pages as usize,
-                    &typo.page,
-                ),
-                Mode::Flow => paginate::plan_flow(),
-            };
+            let plan = paginate::plan(
+                &units,
+                fit_h,
+                content.h,
+                line_h,
+                limits.max_pages as usize,
+                &typo.page,
+            );
             (line_h, fit_h, plan)
         };
+        let pages_truncated = plan.truncated;
 
-        let page_size = match opts.mode {
-            Mode::Paged => content,
-            Mode::Flow => SizeF::new(content.w, flow_height),
-        };
-        let _assemble = ebook_ir::perf::scope(ebook_ir::perf::Phase::Assemble);
-        let mut builder = paginate::PageBuilder::new(page_size, c.margin);
-        let mut ops: Vec<Op> = Vec::new();
+        let max_lines = limits.max_lines as usize;
+        let max_image_pixels = limits.max_image_pixels as u64;
+        let mut image_pixels = 0u64;
+        let mut image_nodes: Option<Vec<NodeId>> = None;
+
+        // 背景/边框不再按页切片：内容只有一份，分页视图靠窗口裁剪画同一份
+        // op。跨页边框在每一页各画一次，被页盒裁剪，像素结果与逐页切段相同。
+        let decoration_bounds: Vec<(f32, f32)> =
+            built.decorations.iter().map(paginate::op_bounds).collect();
+        // 章高沿用旧的「分页单元 + 装饰」口径：它和行盒高一致，不会因为
+        // 字形降部/升部的光栅余量把章缝推歪。截断时下面再按真实产出收敛。
+        let mut flow_height = units.iter().map(|unit| unit.y + unit.h).fold(0.0, f32::max);
+        for (y, h) in &decoration_bounds {
+            flow_height = flow_height.max(y + h);
+        }
+        let mut ops: Vec<Op> = built.decorations;
         let mut lines: Vec<LineBox> = Vec::new();
         let mut issues: Vec<Issue> = Vec::new();
-        // `partial` 也算截断：IR 只覆盖到预算高度，宿主必须知道。但它不产生
-        // `LimitExceeded` 诊断——那是主动要的前缀，不是内容放不下。
-        let mut truncated = plan.truncated || flow_truncated || flow_partial;
-        if plan.truncated {
-            issues.push(Issue {
-                node: doc.root,
-                code: IssueCode::LimitExceeded,
-                detail: Some(String::from("max_pages")),
-            });
-        }
+        let mut truncated = flow_truncated || flow_partial;
         if flow_truncated {
             issues.push(Issue {
                 node: doc.root,
@@ -446,45 +408,48 @@ impl Layout {
                 detail: Some(String::from("max_lines")),
             });
         }
-
-        let max_lines = limits.max_lines as usize;
-        let max_image_pixels = limits.max_image_pixels as u64;
-        let mut image_pixels = 0u64;
-        let mut image_nodes: Option<Vec<NodeId>> = None;
-
-        // 背景/边框按页切段。`plan.starts` 已经定好页边界，装饰 op 又不参与
-        // 分页，所以这里可以纯函数地算出每一页该画哪一段；等该页的第一条
-        // 内容打开页时，再把段塞到内容之前。
-        let mut decorations: Vec<Vec<Op>> = (0..plan.starts.len()).map(|_| Vec::new()).collect();
-        for op in &built.decorations {
-            split_decoration(op, &plan.starts, content.h, opts.mode, &mut decorations);
+        if plan.truncated {
+            issues.push(Issue {
+                node: doc.root,
+                code: IssueCode::LimitExceeded,
+                detail: Some(String::from("max_pages")),
+            });
         }
 
-        // 页底齐平：每页的拉伸比例，组装时按「空隙 × 比例」把后面的内容往下推。
-        // 档案没开时是空表，走原来的路径，一个字节都不变。
-        let mut flush = if opts.mode == Mode::Paged && typo.page.flush_bottom {
+        // 页底齐平：每页的拉伸比例。它是**页视图变换**，不写回内容坐标。
+        // 有背景/边框的页不拉伸：装饰 op 跟不上逐行位移，宁可这一页不齐。
+        let mut flush = if typo.page.flush_bottom {
             paginate::flush_scale(&units, &plan.starts, fit_h, line_h)
         } else {
             Vec::new()
         };
-        // 有背景/边框的页不拉伸：装饰 op 是按块算的，跟着字一起挪就得知道
-        // 它挂在哪一段上；不挪则边框和里面的字错位。宁可这一页不齐。
-        for (page, list) in decorations.iter().enumerate() {
-            if !list.is_empty() && page < flush.len() {
+        for (page, start) in plan.starts.iter().enumerate() {
+            if page >= flush.len() {
+                break;
+            }
+            let top = start.y;
+            let bottom = top + content.h + start.extra;
+            if decoration_bounds
+                .iter()
+                .any(|(y, h)| *y < bottom && y + h > top)
+            {
                 flush[page] = 0.0;
             }
         }
+
+        let page_count = plan.starts.len();
+        let mut page_line_from = alloc::vec![u32::MAX; page_count];
+        let mut page_line_len = alloc::vec![0u32; page_count];
+        let mut page_anchor: Vec<Option<ebook_ir::Anchor>> = alloc::vec![None; page_count];
+        let mut page_has = alloc::vec![false; page_count];
+        let mut page_shift_start = alloc::vec![0usize; page_count];
+        let mut page_shift_len = alloc::vec![0u32; page_count];
+        let mut shifts: Vec<ebook_ir::PageShift> = Vec::new();
+
         let mut shift = 0.0f32;
         let mut shift_page = u32::MAX;
-
-        let mut open_page: Option<u32> = None;
         for (index, item) in built.items.drain(..).enumerate() {
-            if plan.cut.is_some_and(|cut| index >= cut) {
-                truncated = true;
-                break;
-            }
             // 断行在 flow 里已经发生；这里在组装侧“停止再产”，已产出的行保留。
-            // `flow_truncated` 已经在上面记过诊断，这里不重复报同一个超限。
             if lines.len() >= max_lines {
                 truncated = true;
                 if !flow_truncated {
@@ -496,42 +461,54 @@ impl Layout {
                 }
                 break;
             }
-            let page = paginate::page_of(&plan.starts, index);
+            let page = match plan.cut {
+                Some(cut) if index >= cut => u32::MAX,
+                _ => paginate::page_of(&plan.starts, index),
+            };
             if page != shift_page {
                 shift_page = page;
                 shift = 0.0;
-            } else if let Some(scale) = flush.get(page as usize).copied() {
-                if scale > 0.0 {
-                    let gap = units[index].y - (units[index - 1].y + units[index - 1].h);
-                    if gap > 0.5 {
-                        shift += gap * scale;
+                if (page as usize) < page_count {
+                    page_shift_start[page as usize] = shifts.len();
+                }
+            } else if (page as usize) < page_count {
+                if let Some(scale) = flush.get(page as usize).copied() {
+                    if scale > 0.0 && index > 0 {
+                        let gap = units[index].y - (units[index - 1].y + units[index - 1].h);
+                        if gap > 0.5 {
+                            shift += gap * scale;
+                        }
                     }
                 }
             }
-            if open_page != Some(page) {
-                let top = plan.starts[page as usize].y;
-                let extra = plan.starts[page as usize].extra;
-                builder.sync(page, top, extra, ops.len() as u32, lines.len() as u32);
-                if let Some(list) = decorations.get_mut(page as usize) {
-                    ops.append(list);
+            if (page as usize) < page_count {
+                let page_index = page as usize;
+                page_has[page_index] = true;
+                if page_line_from[page_index] == u32::MAX {
+                    page_line_from[page_index] = lines.len() as u32;
                 }
-                open_page = Some(page);
+                if shift != 0.0 {
+                    let start = page_shift_start[page_index];
+                    let record =
+                        shifts.last().map(|shift| shift.dy) != Some(shift) || shifts.len() == start;
+                    if record {
+                        shifts.push(ebook_ir::PageShift {
+                            y: units[index].y,
+                            dy: shift,
+                        });
+                    }
+                    page_shift_len[page_index] = (shifts.len() - start) as u32;
+                }
             }
             match item {
-                flow::Item::Line(mut line) => {
-                    if shift != 0.0 {
-                        line.y += shift;
-                        line.baseline += shift;
-                        for run in &mut line.runs {
-                            run.origin.y += shift;
-                        }
-                        for op in &mut line.unresolved {
-                            shift_op(op, shift);
+                flow::Item::Line(line) => {
+                    if (page as usize) < page_count {
+                        let page_index = page as usize;
+                        page_line_len[page_index] += 1;
+                        if page_anchor[page_index].is_none() {
+                            page_anchor[page_index] = line.anchor.clone();
                         }
                     }
-                    builder.set_anchor(line.anchor.as_ref());
-                    // `item` 已经是 owned（`drain` 出来的），run 文本直接 move，
-                    // 不再 `clone` 一份；大章节上少一半字符串分配。
                     for run in line.runs {
                         ops.push(Op::GlyphRun(GlyphRun {
                             font: run.font,
@@ -570,7 +547,6 @@ impl Layout {
                     });
                 }
                 flow::Item::Op(Op::Image { id, rect, fit }) => {
-                    let rect = RectF::new(rect.x, rect.y + shift, rect.w, rect.h);
                     // 图片像素预算：按资源给出的固有尺寸累加，超限的图降级成
                     // `SizeFromContent`，交给宿主决定怎么办，而不是让排版去猜。
                     let size = env
@@ -599,10 +575,7 @@ impl Layout {
                         });
                     }
                 }
-                flow::Item::Op(mut op) => {
-                    if shift != 0.0 {
-                        shift_op(&mut op, shift);
-                    }
+                flow::Item::Op(op) => {
                     if let Op::Unresolved(unresolved) = &op {
                         issues.push(issue_of(unresolved));
                     }
@@ -610,24 +583,40 @@ impl Layout {
                 }
             }
         }
-        builder.close(ops.len() as u32, lines.len() as u32);
 
-        // 连续流被 `max_lines` 截断时，页高只算真正产出的行，不把没排的
-        // 内容也算进去：宿主拿到的是一个可滚动的真实高度。
-        if opts.mode == Mode::Flow && truncated {
-            if let Some(page) = builder.pages.first_mut() {
-                page.size.h = lines
-                    .iter()
-                    .map(|line| line.rect.bottom())
-                    .fold(0.0, f32::max);
+        // 连续流的高度只由真正产出的 op/行决定：前缀、`max_lines` 截断都在
+        // 这里自然收敛，宿主拿到的是一个可以滚到底的真实高度。
+        let content_height = if truncated {
+            // 前缀/截断只按真正排出的行算覆盖高度：装饰 op 可能伸到行下面，
+            // 拿它算“已经盖住”会让一份其实没排到下一行的前缀被当成够用。
+            lines
+                .iter()
+                .map(|line| line.rect.bottom())
+                .fold(0.0f32, f32::max)
+        } else {
+            flow_height
+        };
+
+        let mut pages = Vec::new();
+        for (index, start) in plan.starts.iter().enumerate() {
+            if !page_has[index] {
+                continue;
             }
+            let from = page_line_from[index];
+            let len = page_line_len[index];
+            pages.push(ebook_ir::Page {
+                index: pages.len() as u32,
+                origin: ebook_ir::PointF::new(0.0, start.y),
+                size: SizeF::new(content.w, content.h + start.extra),
+                inset: c.margin,
+                lines: ebook_ir::Span::new(from, len),
+                shifts: ebook_ir::Span::new(page_shift_start[index] as u32, page_shift_len[index]),
+                anchor: page_anchor[index].take(),
+            });
         }
 
-        // 截断后丢弃尾部不再被行引用的字形，保证 IR 里没有悬空的字形区间。
+        // 截断后丢弃尾部不再被行/op 引用的字形，保证 IR 里没有悬空区间。
         if truncated {
-            // 行区间之外还可能有字形（列表 marker 自成一个 run、不并进
-            // `LineBox.glyphs`），截断的上界要把 run 的区间也算上，否则会留下
-            // 指向已删字形的 run。
             let run_end = ops
                 .iter()
                 .filter_map(|op| match op {
@@ -648,7 +637,10 @@ impl Layout {
         LayoutResult {
             version: IR_VERSION,
             spine: doc.meta.spine,
-            pages: builder.pages,
+            content_height,
+            pages,
+            shifts,
+            pages_truncated,
             display: DisplayList {
                 ops,
                 glyphs: built.glyphs,
@@ -689,7 +681,10 @@ fn limited_result(doc: &StyledDoc, detail: &str) -> LayoutResult {
     LayoutResult {
         version: IR_VERSION,
         spine: doc.meta.spine,
+        content_height: 0.0,
         pages: Vec::new(),
+        shifts: Vec::new(),
+        pages_truncated: false,
         display: DisplayList::default(),
         runs: RunMap::default(),
         blocks: Vec::new(),
@@ -771,80 +766,6 @@ fn image_node(doc: &StyledDoc, cache: &mut Option<Vec<NodeId>>, id: ImageId) -> 
         owners
     });
     map.get(id as usize).copied().unwrap_or(doc.root)
-}
-
-/// 把块级背景/边框切成每页一段。
-///
-/// 分页单元只看真实内容，所以一个跨页的边框盒不会自己撑开一页；它只是
-/// 在每一页出现自己落在该页内的那一段。首/尾段保留上下边框，中间段只留
-/// 左右边框，这样跨页时不会在页顶/页底多出横线。
-fn split_decoration(
-    op: &Op,
-    starts: &[paginate::PageStart],
-    page_h: f32,
-    mode: Mode,
-    out: &mut [Vec<Op>],
-) {
-    let rect = match op {
-        Op::Rect { rect, .. } => *rect,
-        Op::Border(border) => border.rect,
-        _ => return,
-    };
-    if mode == Mode::Flow || starts.len() <= 1 {
-        if let Some(first) = out.first_mut() {
-            first.push(op.clone());
-        }
-        return;
-    }
-    if rect.w <= 0.0 || rect.h < 0.0 {
-        return;
-    }
-
-    let mut page = starts
-        .iter()
-        .rposition(|start| start.y <= rect.y + 0.001)
-        .unwrap_or(0);
-    while page < starts.len() {
-        let top = starts[page].y;
-        // 突出版心的页（`PageStart::extra`）比版心高一点，切段要跟着长高，
-        // 否则页底那一条边框会被切掉。
-        let page_bottom = top + page_h + starts[page].extra;
-        let bottom = starts
-            .get(page + 1)
-            .map_or(page_bottom, |next| next.y.min(page_bottom).max(top));
-        let seg_top = rect.y.max(top);
-        let seg_bottom = rect.bottom().min(bottom);
-        if seg_bottom > seg_top {
-            let segment = RectF::new(rect.x, seg_top, rect.w, seg_bottom - seg_top);
-            let piece = match op {
-                Op::Rect { color, .. } => Op::Rect {
-                    rect: segment,
-                    color: *color,
-                },
-                Op::Border(border) => {
-                    // 第一段才有上边框，最后一段才有下边框。
-                    let first = segment.y <= border.rect.y + 0.001;
-                    let last = segment.bottom() >= border.rect.bottom() - 0.001;
-                    Op::Border(BorderBox {
-                        rect: segment,
-                        width: SidesF {
-                            top: if first { border.width.top } else { 0.0 },
-                            bottom: if last { border.width.bottom } else { 0.0 },
-                            left: border.width.left,
-                            right: border.width.right,
-                        },
-                        color: border.color,
-                    })
-                }
-                _ => return,
-            };
-            out[page].push(piece);
-        }
-        if rect.bottom() <= bottom + 0.001 {
-            break;
-        }
-        page += 1;
-    }
 }
 
 fn unit_of(item: &flow::Item) -> paginate::Unit {
@@ -934,22 +855,4 @@ fn units_of_parallel(items: &[flow::Item], _workers: usize) -> Vec<paginate::Uni
 
 pub fn layout(doc: &StyledDoc, env: &LayoutEnv<'_>, c: &PageConstraint) -> LayoutResult {
     Layout::new().layout(doc, env, c)
-}
-
-/// 把一个 op 整体下移 `dy`（页底齐平把行往下推时，图和它的热区要一起走）。
-fn shift_op(op: &mut Op, dy: f32) {
-    match op {
-        Op::GlyphRun(run) => run.origin.y += dy,
-        Op::Rect { rect, .. } => rect.y += dy,
-        Op::Border(border) => border.rect.y += dy,
-        Op::Image { rect, .. } => rect.y += dy,
-        Op::Unresolved(unresolved) => unresolved.rect.y += dy,
-        Op::Clip { rect, ops } => {
-            rect.y += dy;
-            for inner in ops.iter_mut() {
-                shift_op(inner, dy);
-            }
-        }
-        Op::Link { rect, .. } => rect.y += dy,
-    }
 }

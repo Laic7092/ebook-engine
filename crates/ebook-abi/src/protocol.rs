@@ -40,14 +40,14 @@ pub struct Loc {
 
 /// 连续滚动的位置：章 + 章内流坐标。
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct FlowPos {
+pub struct ViewPos {
     pub spine: u32,
     pub y: f32,
 }
 
 /// 连续滚动的一章。
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct FlowChapter {
+pub struct ViewChapter {
     pub spine: u32,
     pub height: f32,
     pub ok: bool,
@@ -57,7 +57,7 @@ pub struct FlowChapter {
 
 /// 高度索引状态：估计总高、已实测章数、总章数。
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct FlowMetrics {
+pub struct ViewMetrics {
     pub total_estimate: f32,
     pub measured: u32,
     pub count: u32,
@@ -65,7 +65,7 @@ pub struct FlowMetrics {
 
 /// 连续滚动的命中：章 + 章内位置 + 该行在章内流坐标里的 y。
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct FlowHit {
+pub struct ViewHit {
     pub spine: u32,
     pub line: u32,
     pub byte: u32,
@@ -259,21 +259,21 @@ pub enum Request {
     },
     /// 连不通时的探活（也让 ABI 的编码/释放路径有个便宜的测试）。
     Ping,
-    /// 开始/重设 flow。上下留白由引擎置 0。
-    FlowBegin {
+    /// 开始/重设 view。上下留白由引擎置 0。
+    ViewBegin {
         viewport: Viewport,
         style: Style,
     },
-    /// 全书章节表（会量完全书；想分摊开销就用 `FlowChapter` 逐章取）。
-    FlowChapters,
+    /// 全书章节表（会量完全书；想分摊开销就用 `ViewChapter` 逐章取）。
+    ViewChapters,
     /// 全书章节表，但不排版：未实测的章用估计高度。
-    FlowChaptersEstimated,
+    ViewChaptersEstimated,
     /// 高度索引状态；不触发排版。
-    FlowMetrics,
+    ViewMetrics,
     /// 导出高度索引（实测值 + 键）。
-    FlowIndexExport,
+    ViewIndexExport,
     /// 导入高度索引；`false` = 键/章数不匹配。
-    FlowIndexImport {
+    ViewIndexImport {
         bytes: Vec<u8>,
     },
     /// 流式书：尾部追加一章。
@@ -293,23 +293,23 @@ pub enum Request {
     ChapterRev {
         spine: u32,
     },
-    FlowChapter {
+    ViewChapter {
         index: u32,
     },
     /// 一章的估计高度。
-    FlowEstimate {
+    ViewEstimate {
         index: u32,
     },
     /// 全书估计总高。
-    FlowTotalEstimate,
+    ViewTotalEstimate,
     /// 位置 + 步进。
-    FlowAdvance {
-        pos: FlowPos,
+    ViewAdvance {
+        pos: ViewPos,
         dy: f32,
     },
-    /// 画一屏 flow。
-    FlowTile {
-        pos: FlowPos,
+    /// 画一屏 view。
+    ViewTile {
+        pos: ViewPos,
         height: f32,
         scale: f32,
         ink: u32,
@@ -318,24 +318,24 @@ pub enum Request {
         skip_images: bool,
     },
     /// 位置 → 原文位置（视口内点）。
-    FlowHit {
-        pos: FlowPos,
+    ViewHit {
+        pos: ViewPos,
         x: f32,
         y: f32,
     },
     /// 行号 → 位置。
-    FlowLine {
+    ViewLine {
         spine: u32,
         line: u32,
     },
     /// `#fragment` → 位置。
-    FlowAnchor {
+    ViewAnchor {
         spine: u32,
         fragment: String,
     },
     /// 位置 → 进度 0..=1。
-    FlowProgress {
-        pos: FlowPos,
+    ViewProgress {
+        pos: ViewPos,
     },
     /// 阅读顺序（manifest 过滤后的线性项）。
     Spine,
@@ -374,20 +374,20 @@ pub enum Response {
     Font(u32),
     Number(f32),
     Error(String),
-    /// 章节表（`FlowBegin` / `FlowChapters`）。
-    FlowChapters(Vec<FlowChapter>),
+    /// 章节表（`ViewBegin` / `ViewChapters`）。
+    ViewChapters(Vec<ViewChapter>),
     /// 一章；`None` = 下标越界。
-    FlowChapter(Option<FlowChapter>),
+    ViewChapter(Option<ViewChapter>),
     /// 位置（行/锚点/步进）。
-    FlowPosition(Option<FlowPos>),
+    ViewPosition(Option<ViewPos>),
     /// 连续滚动的命中。
-    FlowHit(Option<FlowHit>),
+    ViewHit(Option<ViewHit>),
     /// 章数（append 之后）。
     Count(u32),
     /// 章节内容版本。
     Rev(u64),
     /// 高度索引状态。
-    FlowMetrics(FlowMetrics),
+    ViewMetrics(ViewMetrics),
     /// 高度索引字节。
     Index(Vec<u8>),
     /// 布尔结果（例如 import 是否匹配）。

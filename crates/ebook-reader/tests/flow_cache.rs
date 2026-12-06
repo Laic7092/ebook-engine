@@ -26,12 +26,12 @@ fn bytes(engine: &Engine) -> Vec<u8> {
 fn height_only_change_hits_the_flow_cache() {
     let mut engine = Engine::open(demo(), "demo.txt").unwrap();
     engine.layout(0, viewport(700.0), Style::default()).unwrap();
-    let (hits, misses) = engine.flow_cache_stats();
+    let (hits, misses) = engine.layout_cache_stats();
     assert_eq!((hits, misses), (0, 1), "第一次必然重排前段");
 
     // 同宽、只换页高：断行结果完全一样，只有分页要重算。
     engine.layout(0, viewport(500.0), Style::default()).unwrap();
-    let (hits, misses) = engine.flow_cache_stats();
+    let (hits, misses) = engine.layout_cache_stats();
     assert_eq!((hits, misses), (1, 1), "换页高必须命中前段缓存");
 
     // 与「新建一个引擎直接排同样的输入」逐字节对比。
@@ -55,7 +55,7 @@ fn width_change_misses() {
             Style::default(),
         )
         .unwrap();
-    let (hits, misses) = engine.flow_cache_stats();
+    let (hits, misses) = engine.layout_cache_stats();
     assert_eq!((hits, misses), (0, 2), "换宽度必须重排前段");
 }
 
@@ -68,28 +68,22 @@ fn style_change_misses() {
         ..Style::default()
     };
     engine.layout(0, viewport(700.0), bigger).unwrap();
-    let (hits, misses) = engine.flow_cache_stats();
+    let (hits, misses) = engine.layout_cache_stats();
     assert_eq!((hits, misses), (0, 2), "换字号必须重排前段");
 
     // 同样字号再换页高：仍然只重跑分页。
     engine.layout(0, viewport(500.0), bigger).unwrap();
-    let (hits, misses) = engine.flow_cache_stats();
+    let (hits, misses) = engine.layout_cache_stats();
     assert_eq!((hits, misses), (1, 2));
 }
 
 #[test]
-fn page_and_flow_modes_share_the_flow() {
+fn same_inputs_reuse_the_finished_layout() {
     let mut engine = Engine::open(demo(), "demo.txt").unwrap();
     engine.layout(0, viewport(700.0), Style::default()).unwrap();
-    engine
-        .layout_flow(0, viewport(700.0), Style::default())
-        .unwrap();
-    let (hits, misses) = engine.flow_cache_stats();
-    assert_eq!((hits, misses), (1, 1), "分页与滚动共用同一份断行");
-
-    let mut fresh = Engine::open(demo(), "demo.txt").unwrap();
-    fresh
-        .layout_flow(0, viewport(700.0), Style::default())
-        .unwrap();
-    assert_eq!(bytes(&engine), bytes(&fresh), "连续流的 IR 仍逐字节相同");
+    let first = bytes(&engine);
+    engine.layout(0, viewport(700.0), Style::default()).unwrap();
+    let (hits, misses) = engine.layout_cache_stats();
+    assert_eq!((hits, misses), (0, 1), "整份结果命中后不必再碰前段缓存");
+    assert_eq!(bytes(&engine), first, "重复排版必须逐字节相同");
 }

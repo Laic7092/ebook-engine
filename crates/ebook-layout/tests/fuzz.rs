@@ -350,7 +350,6 @@ fn check(doc: &StyledDoc, ir: &LayoutResult) -> Result<(), String> {
     if lines > 0 && ir.pages.is_empty() {
         return Err(String::from("有行却没有页"));
     }
-    let mut op_cursor = 0u32;
     let mut line_cursor = 0u32;
     let mut prev_origin = f32::NEG_INFINITY;
     for page in &ir.pages {
@@ -367,31 +366,18 @@ fn check(doc: &StyledDoc, ir: &LayoutResult) -> Result<(), String> {
             ));
         }
         prev_origin = page.origin.y;
-        if page.ops.start != op_cursor {
-            return Err(format!(
-                "page {} ops.start {} != {}",
-                page.index, page.ops.start, op_cursor
-            ));
-        }
         if page.lines.start != line_cursor {
             return Err(format!(
                 "page {} lines.start {} != {}",
                 page.index, page.lines.start, line_cursor
             ));
         }
-        op_cursor += page.ops.len;
         line_cursor += page.lines.len;
-        if page.ops.len == 0 {
-            return Err(format!("page {} 没有 op", page.index));
-        }
         if page.lines.len == 0 {
             return Err(format!("page {} 没有行", page.index));
         }
         if page.lines.as_range().end > ir.runs.lines.len() {
             return Err(format!("page {} 行切片越界", page.index));
-        }
-        if page.ops.as_range().end > ir.display.ops.len() {
-            return Err(format!("page {} op 切片越界", page.index));
         }
         let top = page.origin.y;
         let bottom = page.origin.y + page.size.h + EPS;
@@ -430,13 +416,6 @@ fn check(doc: &StyledDoc, ir: &LayoutResult) -> Result<(), String> {
                 return Err(format!("page {} 行 x {}", page.index, line.rect.x));
             }
         }
-    }
-    if op_cursor != ir.display.ops.len() as u32 {
-        return Err(format!(
-            "页只覆盖 {} / {} 个 op",
-            op_cursor,
-            ir.display.ops.len()
-        ));
     }
     if line_cursor != lines {
         return Err(format!("页只覆盖 {} / {} 行", line_cursor, lines));

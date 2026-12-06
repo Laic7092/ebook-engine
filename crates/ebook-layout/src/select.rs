@@ -48,6 +48,29 @@ pub struct SelectionRect {
 
 pub(crate) fn selection_rects(reader: &Reader<'_>, sel: &Selection) -> Vec<SelectionRect> {
     let ir = reader.ir();
+    selected_flow_rects(reader, sel)
+        .into_iter()
+        .filter_map(|(page, rect)| {
+            let page = ir.page(page)?;
+            let y = rect.y + ir.page_shift(page.index, rect.y) - page.origin.y + page.inset.top;
+            Some(SelectionRect {
+                page: page.index,
+                rect: RectF::new(rect.x - page.origin.x + page.inset.left, y, rect.w, rect.h),
+            })
+        })
+        .collect()
+}
+
+/// 选区在章内流坐标里的矩形。统一视口（分页/滚动共用）直接减 `pos.y` 画。
+pub(crate) fn selection_flow_rects(reader: &Reader<'_>, sel: &Selection) -> Vec<RectF> {
+    selected_flow_rects(reader, sel)
+        .into_iter()
+        .map(|(_, rect)| rect)
+        .collect()
+}
+
+fn selected_flow_rects(reader: &Reader<'_>, sel: &Selection) -> Vec<(u32, RectF)> {
+    let ir = reader.ir();
     let mut out = Vec::new();
     if sel.is_empty() {
         return out;
@@ -67,7 +90,7 @@ pub(crate) fn selection_rects(reader: &Reader<'_>, sel: &Selection) -> Vec<Selec
             continue;
         };
         if cached_page != Some(page.index) {
-            cached_runs = glyph_runs(ir, page.index);
+            cached_runs = glyph_runs(ir, page);
             cached_page = Some(page.index);
         }
         let lo = if index == a.line { a.byte } else { 0 }.min(line.src.len);
@@ -91,14 +114,9 @@ pub(crate) fn selection_rects(reader: &Reader<'_>, sel: &Selection) -> Vec<Selec
             segments.sort_by(|p, q| q.0.total_cmp(&p.0));
         }
         for (x0, x1) in segments {
-            let x = x0.min(x1) - page.origin.x + page.inset.left;
-            let y = line.rect.y - page.origin.y + page.inset.top;
-            let rect = RectF::new(x, y, (x1 - x0).abs(), line.rect.h);
+            let rect = RectF::new(x0.min(x1), line.rect.y, (x1 - x0).abs(), line.rect.h);
             if rect.w > 0.0 {
-                out.push(SelectionRect {
-                    page: page.index,
-                    rect,
-                });
+                out.push((page.index, rect));
             }
         }
     }
@@ -154,14 +172,16 @@ pub(crate) fn selection_text(reader: &Reader<'_>, doc: &StyledDoc, sel: &Selecti
 }
 
 /// 页内所有字形运行（按 op 顺序）。
-fn glyph_runs(ir: &LayoutResult, page: u32) -> Vec<&GlyphRun> {
-    let Some(page_ref) = ir.page(page) else {
-        return Vec::new();
-    };
+fn glyph_runs<'a>(ir: &'a LayoutResult, page: &ebook_ir::Page) -> Vec<&'a GlyphRun> {
+    let top = page.origin.y;
+    let bottom = top + page.size.h;
     let mut runs = Vec::new();
-    for op in ir.display.op_slice(page_ref.ops) {
+    for op in &ir.display.ops {
         if let ebook_ir::Op::GlyphRun(run) = op {
-            runs.push(run);
+            let y = run.origin.y + ir.page_shift(page.index, run.origin.y);
+            if y >= top - run.size * 2.0 && y <= bottom + run.size * 2.0 {
+                runs.push(run);
+            }
         }
     }
     runs

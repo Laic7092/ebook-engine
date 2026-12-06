@@ -1,6 +1,6 @@
 //! 流式入口：高度索引、惰性实测、章节 append/replace、索引导出/导入。
 
-use ebook_reader::{Engine, FlowPos, Style, Viewport};
+use ebook_reader::{Engine, Style, ViewPos, Viewport};
 
 fn viewport() -> Viewport {
     Viewport::new(400.0, 700.0).with_margin(24.0)
@@ -26,13 +26,13 @@ fn stream_book(chapters: usize) -> Engine {
 #[test]
 fn begin_builds_estimates_without_laying_out_any_chapter() {
     let mut engine = stream_book(40);
-    engine.flow_begin(viewport(), Style::default()).unwrap();
-    let metrics = engine.flow_metrics().unwrap();
+    engine.view_begin(viewport(), Style::default()).unwrap();
+    let metrics = engine.view_metrics().unwrap();
     assert_eq!(metrics.count, 40);
-    assert_eq!(metrics.measured, 0, "flow_begin 不应该排版任何章");
+    assert_eq!(metrics.measured, 0, "view_begin 不应该排版任何章");
     assert!(metrics.total_estimate > 0.0);
 
-    let table = engine.flow_chapters_estimated().unwrap();
+    let table = engine.view_chapters_estimated().unwrap();
     assert_eq!(table.len(), 40);
     assert!(table.iter().all(|chapter| chapter.estimated && chapter.ok));
     assert!(table[1].height > 0.0);
@@ -41,35 +41,35 @@ fn begin_builds_estimates_without_laying_out_any_chapter() {
 #[test]
 fn reading_one_chapter_only_measures_that_chapter() {
     let mut engine = stream_book(40);
-    engine.flow_begin(viewport(), Style::default()).unwrap();
-    let total_before = engine.flow_total_estimate().unwrap();
+    engine.view_begin(viewport(), Style::default()).unwrap();
+    let total_before = engine.view_total_estimate().unwrap();
 
-    let chapter = engine.flow_chapter(20).unwrap();
+    let chapter = engine.view_chapter(20).unwrap();
     assert!(!chapter.estimated);
     assert!(chapter.height > 0.0);
-    let metrics = engine.flow_metrics().unwrap();
+    let metrics = engine.view_metrics().unwrap();
     assert_eq!(metrics.measured, 1, "只应该实测第 20 章");
 
     // 前面的章仍是估计值，但起点表已经变了。
-    let table = engine.flow_chapters_estimated().unwrap();
+    let table = engine.view_chapters_estimated().unwrap();
     assert!(table[0].estimated);
     assert!(!table[20].estimated);
-    assert!(engine.flow_total_estimate().unwrap() > 0.0);
+    assert!(engine.view_total_estimate().unwrap() > 0.0);
     let _ = total_before;
 }
 
 #[test]
 fn a_band_only_touches_the_chapters_it_covers() {
     let mut engine = stream_book(60);
-    engine.flow_begin(viewport(), Style::default()).unwrap();
+    engine.view_begin(viewport(), Style::default()).unwrap();
     // 先实测第 0 章，让绝对坐标至少在这一章里是真值。
-    engine.flow_chapter(0).unwrap();
+    engine.view_chapter(0).unwrap();
     let band = engine
-        .flow_tile(FlowPos { spine: 0, y: 10.0 }, 300.0, 1.0, 0, 0, false)
+        .view_tile(ViewPos { spine: 0, y: 10.0 }, 300.0, 1.0, 0, 0, false)
         .unwrap();
     assert_eq!(band.width, 400);
     assert_eq!(band.height, 300);
-    let metrics = engine.flow_metrics().unwrap();
+    let metrics = engine.view_metrics().unwrap();
     assert!(
         metrics.measured <= 3,
         "一枚瓦片不该量到 {} 章",
@@ -103,40 +103,40 @@ fn append_and_replace_change_only_the_chapter_rev() {
 #[test]
 fn height_index_round_trips_through_a_new_session() {
     let mut engine = stream_book(12);
-    engine.flow_begin(viewport(), Style::default()).unwrap();
-    let measured = engine.flow_chapter(4).unwrap();
-    let bytes = engine.flow_index_export().unwrap();
+    engine.view_begin(viewport(), Style::default()).unwrap();
+    let measured = engine.view_chapter(4).unwrap();
+    let bytes = engine.view_index_export().unwrap();
 
     // 同一本书重新打开：指纹、视口、样式一致，导入后精度回来。
     let mut again = stream_book(12);
-    again.flow_begin(viewport(), Style::default()).unwrap();
-    assert!(again.flow_index_import(&bytes).unwrap());
-    let restored = again.flow_chapter(4).unwrap();
+    again.view_begin(viewport(), Style::default()).unwrap();
+    assert!(again.view_index_import(&bytes).unwrap());
+    let restored = again.view_chapter(4).unwrap();
     assert_eq!(restored.height, measured.height);
-    assert_eq!(again.flow_metrics().unwrap().measured, 1);
+    assert_eq!(again.view_metrics().unwrap().measured, 1);
 
     // 视口不同 => 键不同 => 拒绝导入，不串高度。
     let mut other = stream_book(12);
     other
-        .flow_begin(
+        .view_begin(
             Viewport::new(500.0, 700.0).with_margin(24.0),
             Style::default(),
         )
         .unwrap();
-    assert!(!other.flow_index_import(&bytes).unwrap());
+    assert!(!other.view_index_import(&bytes).unwrap());
 }
 
 #[test]
 fn replace_invalidates_the_measured_height_but_keeps_the_session() {
     let mut engine = stream_book(6);
-    engine.flow_begin(viewport(), Style::default()).unwrap();
-    engine.flow_chapter(2).unwrap();
-    assert_eq!(engine.flow_metrics().unwrap().measured, 1);
+    engine.view_begin(viewport(), Style::default()).unwrap();
+    engine.view_chapter(2).unwrap();
+    assert_eq!(engine.view_metrics().unwrap().measured, 1);
 
     engine.replace_chapter(2, "改过", "短").unwrap();
-    let metrics = engine.flow_metrics().unwrap();
+    let metrics = engine.view_metrics().unwrap();
     assert_eq!(metrics.measured, 0, "替换后该章高度退回估计");
-    let chapter = engine.flow_chapters_estimated().unwrap()[2];
+    let chapter = engine.view_chapters_estimated().unwrap()[2];
     assert!(chapter.estimated);
 }
 
@@ -145,6 +145,6 @@ fn a_cleared_stream_book_still_answers_without_panicking() {
     let mut engine = stream_book(2);
     engine.clear_chapters().unwrap();
     assert_eq!(engine.chapter_count(), 0);
-    assert!(engine.flow_begin(viewport(), Style::default()).is_err());
+    assert!(engine.view_begin(viewport(), Style::default()).is_err());
     assert!(engine.chapter_rev(0).is_none());
 }

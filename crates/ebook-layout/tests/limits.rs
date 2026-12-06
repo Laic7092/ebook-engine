@@ -134,13 +134,10 @@ fn default_result(doc: &StyledDoc, c: &PageConstraint) -> LayoutResult {
 }
 
 fn assert_legal(ir: &LayoutResult) {
-    let mut ops = 0u32;
     let mut lines = 0u32;
     let mut prev = f32::NEG_INFINITY;
     for page in &ir.pages {
-        assert_eq!(page.ops.start, ops, "page ops are not contiguous");
         assert_eq!(page.lines.start, lines, "page lines are not contiguous");
-        ops += page.ops.len;
         lines += page.lines.len;
         assert!(page.origin.y >= prev - 1e-3, "page origin went backwards");
         prev = page.origin.y;
@@ -153,7 +150,6 @@ fn assert_legal(ir: &LayoutResult) {
             assert!(line.glyphs.end() as usize <= ir.display.glyphs.len());
         }
     }
-    assert_eq!(ops as usize, ir.display.ops.len(), "pages do not cover ops");
     assert_eq!(
         lines as usize,
         ir.runs.lines.len(),
@@ -317,6 +313,7 @@ fn max_lines_keeps_the_prefix_it_produced() {
         &NoImageSizes,
     );
     assert!(!exact.truncated);
+    assert!(!exact.pages_truncated);
     assert_same_bytes(&exact, &full);
 
     let cut = 5u32;
@@ -368,6 +365,7 @@ fn max_pages_hard_cuts_whole_pages() {
         &NoImageSizes,
     );
     assert!(!exact.truncated);
+    assert!(!exact.pages_truncated);
     assert_same_bytes(&exact, &full);
 
     let cut = 3u32;
@@ -380,15 +378,17 @@ fn max_pages_hard_cuts_whole_pages() {
         },
         &NoImageSizes,
     );
-    assert!(over.truncated);
+    assert!(!over.truncated, "max_pages 只截页切点，不丢内容流");
+    assert!(over.pages_truncated);
     assert_eq!(over.pages.len(), cut as usize);
     assert!(limit_issue(&over));
     for (page, expected) in over.pages.iter().zip(&full.pages) {
         assert_eq!(page.origin.y, expected.origin.y);
         assert_eq!(page.index, expected.index);
     }
-    assert!(over.runs.lines.len() < full.runs.lines.len());
-    assert_legal(&over);
+    // 连续流仍拿到完整内容：分页只是视图，不能把书切掉。
+    assert_eq!(over.runs.lines.len(), full.runs.lines.len());
+    assert_eq!(over.content_height, full.content_height);
 
     let again = run(
         &doc,

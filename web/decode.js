@@ -101,14 +101,18 @@ function readEdges(r) {
   return { top: r.f32(), right: r.f32(), bottom: r.f32(), left: r.f32() };
 }
 
+function readPageShift(r) {
+  return { y: r.f32(), dy: r.f32() };
+}
+
 function readPage(r) {
   return {
     index: r.varint(),
     origin: readPoint(r),
     size: readSize(r),
     inset: readEdges(r),
-    ops: readSpan(r),
     lines: readSpan(r),
+    shifts: readSpan(r),
     anchor: r.option(readAnchor),
   };
 }
@@ -201,7 +205,10 @@ function readLayout(r) {
   return {
     version: { major: r.varint(), minor: r.varint() },
     spine: r.varint(),
+    content_height: r.f32(),
     pages: readVec(r, readPage),
+    shifts: readVec(r, readPageShift),
+    pages_truncated: r.u8() !== 0,
     display: {
       ops: readVec(r, readOp),
       glyphs: readVec(r, readGlyph),

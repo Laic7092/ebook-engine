@@ -6,7 +6,7 @@
 //! 这里不测时间——CI 上不可靠；测的是「复用有没有偷偷改变像素」。速度那笔账
 //! 在 `macro/*/scroll` 里量。
 
-use ebook_reader::{Bitmap, EdgesF, Engine, FlowPos, Style, Viewport};
+use ebook_reader::{Bitmap, EdgesF, Engine, Style, ViewPos, Viewport};
 
 fn font() -> Vec<u8> {
     std::fs::read(concat!(
@@ -55,11 +55,11 @@ fn engine(font: &[u8], chapters: usize, reuse: bool) -> Engine {
             .expect("append");
     }
     engine
-        .flow_begin(viewport(), Style::default())
-        .expect("flow_begin");
+        .view_begin(viewport(), Style::default())
+        .expect("view_begin");
     // 先实测每一章：章高从估计变实测会改 `cuts`，那一帧本来就不该复用。
     for index in 0..chapters {
-        let _ = engine.flow_chapter(index);
+        let _ = engine.view_chapter(index);
     }
     engine.set_tile_reuse(reuse);
     engine
@@ -67,8 +67,8 @@ fn engine(font: &[u8], chapters: usize, reuse: bool) -> Engine {
 
 fn tile(engine: &mut Engine, spine: usize, y: f32, height: f32, scale: f32) -> Bitmap {
     engine
-        .flow_tile(
-            FlowPos {
+        .view_tile(
+            ViewPos {
                 spine: spine as u32,
                 y,
             },
@@ -174,8 +174,8 @@ fn crossing_a_chapter_boundary_matches_a_full_repaint() {
                 .expect("append");
         }
         engine
-            .flow_begin(viewport(), Style::default())
-            .expect("flow_begin");
+            .view_begin(viewport(), Style::default())
+            .expect("view_begin");
         engine.set_tile_reuse(reuse);
         engine
     };
@@ -202,8 +202,8 @@ fn replacing_a_chapter_invalidates_the_cached_tile() {
                 .expect("append");
         }
         engine
-            .flow_begin(viewport(), Style::default())
-            .expect("flow_begin");
+            .view_begin(viewport(), Style::default())
+            .expect("view_begin");
         engine.set_tile_reuse(reuse);
         engine
     };
@@ -237,12 +237,12 @@ fn changing_the_style_invalidates_the_cached_tile() {
         ..Style::default()
     };
     reused
-        .flow_begin(viewport(), style)
-        .expect("flow_begin again");
+        .view_begin(viewport(), style)
+        .expect("view_begin again");
     let mut fresh = engine(&font, 2, false);
     fresh
-        .flow_begin(viewport(), style)
-        .expect("flow_begin again");
+        .view_begin(viewport(), style)
+        .expect("view_begin again");
     for y in [0.0f32, 60.0] {
         let a = tile(&mut reused, 0, y, 800.0, 1.0);
         let b = tile(&mut fresh, 0, y, 800.0, 1.0);

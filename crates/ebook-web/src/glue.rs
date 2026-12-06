@@ -248,12 +248,12 @@ pub fn eb_font_face_count() -> u32 {
 
 // ---- 连续流 --------------------------------------------------------------
 // 位置是 (spine, y) 的章内坐标；全书总高只给滚动条。与 C ABI 的
-// `eb_plain_flow_*` 是同一个 `Engine`，差别只在字符串/字节的传递方式。
+// `eb_plain_view_*` 是同一个 `Engine`，差别只在字符串/字节的传递方式。
 
 #[cfg(feature = "epub")]
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
-pub fn eb_flow_begin(
+pub fn eb_view_begin(
     width: f32,
     height: f32,
     left: f32,
@@ -265,7 +265,7 @@ pub fn eb_flow_begin(
     letter_px: f32,
     align: u32,
 ) -> i32 {
-    crate::flow_begin(
+    crate::view_begin(
         width, height, left, right, top, bottom, font_scale, line_scale, letter_px, align,
     )
 }
@@ -273,28 +273,35 @@ pub fn eb_flow_begin(
 /// `{spine,ok,height,estimated}`；排版失败时 `ok == false`。
 #[cfg(feature = "epub")]
 #[wasm_bindgen]
-pub fn eb_flow_chapter(spine: u32) -> String {
-    crate::flow_chapter_json(spine)
+pub fn eb_view_chapter(spine: u32) -> String {
+    crate::view_chapter_json(spine)
 }
 
-/// 全书估计总高（滚动条 contentSize）；-1 表示没有 flow 会话。
+/// 最近一次排版的章内内容总高。
 #[cfg(feature = "epub")]
 #[wasm_bindgen]
-pub fn eb_flow_total_estimate() -> f32 {
-    crate::flow_total_estimate()
+pub fn eb_content_height() -> f32 {
+    crate::content_height()
+}
+
+/// 全书估计总高（滚动条 contentSize）；-1 表示没有 view 会话。
+#[cfg(feature = "epub")]
+#[wasm_bindgen]
+pub fn eb_view_total_estimate() -> f32 {
+    crate::view_total_estimate()
 }
 
 #[cfg(feature = "epub")]
 #[wasm_bindgen]
-pub fn eb_flow_progress(spine: u32, y: f32) -> f32 {
-    crate::flow_progress(spine, y)
+pub fn eb_view_progress(spine: u32, y: f32) -> f32 {
+    crate::view_progress(spine, y)
 }
 
 /// 连续流一屏：8 字节头（w,h）+ RGBA。
 #[cfg(feature = "epub")]
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
-pub fn eb_flow_tile(
+pub fn eb_view_tile(
     spine: u32,
     y: f32,
     height: f32,
@@ -303,49 +310,62 @@ pub fn eb_flow_tile(
     paper: u32,
     bold: bool,
 ) -> Vec<u8> {
-    crate::flow_tile(spine, y, height, scale, ink, paper, bold)
+    crate::view_tile(spine, y, height, scale, ink, paper, bold)
 }
 
 /// `{ok,spine,line,byte,y}` 或 `{ok:false}`。
 #[cfg(feature = "epub")]
 #[wasm_bindgen]
-pub fn eb_flow_hit(spine: u32, y: f32, x: f32, viewport_y: f32) -> String {
-    crate::flow_hit_json(spine, y, x, viewport_y)
+pub fn eb_view_hit(spine: u32, y: f32, x: f32, viewport_y: f32) -> String {
+    crate::view_hit_json(spine, y, x, viewport_y)
 }
 
 /// `{spine,y}`；失败时 `spine == u32::MAX`。
 #[cfg(feature = "epub")]
 #[wasm_bindgen]
-pub fn eb_flow_normalize(spine: u32, y: f32) -> String {
-    crate::flow_normalize_json(spine, y)
+pub fn eb_view_normalize(spine: u32, y: f32) -> String {
+    crate::view_normalize_json(spine, y)
 }
 
 #[cfg(feature = "epub")]
 #[wasm_bindgen]
-pub fn eb_flow_advance(spine: u32, y: f32, dy: f32) -> String {
-    crate::flow_advance_json(spine, y, dy)
+pub fn eb_view_advance(spine: u32, y: f32, dy: f32) -> String {
+    crate::view_advance_json(spine, y, dy)
 }
 
 #[cfg(feature = "epub")]
 #[wasm_bindgen]
-pub fn eb_flow_pos_at_offset(offset: f32) -> String {
-    crate::flow_pos_at_offset_json(offset)
+pub fn eb_view_pos_at_offset(offset: f32) -> String {
+    crate::view_pos_at_offset_json(offset)
 }
 
 #[cfg(feature = "epub")]
 #[wasm_bindgen]
-pub fn eb_flow_line(spine: u32, line: u32) -> String {
-    crate::flow_line_json(spine, line)
+pub fn eb_view_link_at(spine: u32, y: f32, x: f32, viewport_y: f32) -> String {
+    crate::view_link_json(spine, y, x, viewport_y)
+}
+
+/// `{start,end,rects:[{page:0,x,y,w,h}],text}`；矩形是章内流坐标。
+#[cfg(feature = "epub")]
+#[wasm_bindgen]
+pub fn eb_view_selection(spine: u32, a_line: u32, a_byte: u32, b_line: u32, b_byte: u32) -> String {
+    crate::view_selection_json(spine, a_line, a_byte, b_line, b_byte)
 }
 
 #[cfg(feature = "epub")]
 #[wasm_bindgen]
-pub fn eb_flow_anchor(spine: u32, fragment: &str) -> String {
-    crate::flow_anchor_json(spine, fragment)
+pub fn eb_view_line(spine: u32, line: u32) -> String {
+    crate::view_line_json(spine, line)
 }
 
 #[cfg(feature = "epub")]
 #[wasm_bindgen]
-pub fn eb_flow_prefetch(spine: u32, y: f32, height: f32, scale: f32) -> u32 {
-    crate::flow_prefetch(spine, y, height, scale)
+pub fn eb_view_anchor(spine: u32, fragment: &str) -> String {
+    crate::view_anchor_json(spine, fragment)
+}
+
+#[cfg(feature = "epub")]
+#[wasm_bindgen]
+pub fn eb_view_prefetch(spine: u32, y: f32, height: f32, scale: f32) -> u32 {
+    crate::view_prefetch(spine, y, height, scale)
 }

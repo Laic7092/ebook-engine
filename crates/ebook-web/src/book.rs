@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use ebook_format::Book;
 use ebook_ir::{codec, EdgesF, Location};
-use ebook_reader::{Engine, FlowPos, Locator, Style, Viewport};
+use ebook_reader::{Engine, Locator, Style, ViewPos, Viewport};
 
 /// 当前打开的书。wasm 只在 worker 里跑，`Mutex` 只是为了让 `&mut` 调用
 /// 与 wasm-bindgen 的共享全局兼容；没有跨线程争用。
@@ -201,10 +201,11 @@ pub fn page_bitmap(page: u32, scale: f32, ink: u32, paper: u32, bold: bool) -> V
 /// （`w, h, left, right, top, bottom, line_start, line_len, progress`）。
 pub fn page_meta() -> Vec<u8> {
     let pages = with_engine(Engine::pages).unwrap_or_default();
-    let mut out = Vec::with_capacity(4 + pages.len() * 36);
+    let mut out = Vec::with_capacity(4 + pages.len() * 40);
     out.extend_from_slice(&(pages.len() as u32).to_le_bytes());
     for page in &pages {
         for value in [
+            page.start,
             page.width,
             page.height,
             page.inset.left,
@@ -423,11 +424,11 @@ pub fn search_locate(spine: u32, node: u32, offset: u32) -> u32 {
 
 // ---------------------------------------------------------------- 连续流
 
-fn flow_style(font_scale: f32, line_scale: f32, letter_px: f32, align: u32) -> Style {
+fn view_style(font_scale: f32, line_scale: f32, letter_px: f32, align: u32) -> Style {
     style(font_scale, line_scale, letter_px, align)
 }
 
-fn flow_viewport(
+fn view_viewport(
     width: f32,
     height: f32,
     left: f32,
@@ -449,7 +450,7 @@ fn flow_viewport(
 
 /// 建立连续流会话。返回章数；-1 表示没有书/参数错。
 #[allow(clippy::too_many_arguments)]
-pub fn flow_begin(
+pub fn view_begin(
     width: f32,
     height: f32,
     left: f32,
@@ -463,9 +464,9 @@ pub fn flow_begin(
 ) -> i32 {
     with_engine_mut(|engine| {
         engine
-            .flow_begin(
-                flow_viewport(width, height, left, right, top, bottom),
-                flow_style(font_scale, line_scale, letter_px, align),
+            .view_begin(
+                view_viewport(width, height, left, right, top, bottom),
+                view_style(font_scale, line_scale, letter_px, align),
             )
             .map(|count| count as i32)
             .unwrap_or(-1)
@@ -474,8 +475,8 @@ pub fn flow_begin(
 }
 
 /// 一章的实测高度；不排版时 `estimated == true`。
-pub fn flow_chapter_json(spine: u32) -> String {
-    let chapter = with_engine_mut(|engine| engine.flow_chapter(spine as usize));
+pub fn view_chapter_json(spine: u32) -> String {
+    let chapter = with_engine_mut(|engine| engine.view_chapter(spine as usize));
     let mut out = String::from("{\"spine\":");
     let _ = write!(out, "{spine}");
     match chapter {
@@ -495,23 +496,28 @@ pub fn flow_chapter_json(spine: u32) -> String {
     out
 }
 
-/// 全书估计总高（滚动条 contentSize）；-1 表示没有 flow 会话。
-pub fn flow_total_estimate() -> f32 {
-    with_engine_mut(Engine::flow_total_estimate)
+/// 最近一次排版的章内内容总高。
+pub fn content_height() -> f32 {
+    with_engine(Engine::content_height).unwrap_or(0.0)
+}
+
+/// 全书估计总高（滚动条 contentSize）；-1 表示没有 view 会话。
+pub fn view_total_estimate() -> f32 {
+    with_engine_mut(Engine::view_total_estimate)
         .and_then(Result::ok)
         .unwrap_or(-1.0)
 }
 
-/// 位置 → 全书进度 0..=1；-1 表示没有 flow 会话。
-pub fn flow_progress(spine: u32, y: f32) -> f32 {
-    with_engine_mut(|engine| engine.flow_progress(FlowPos { spine, y }))
+/// 位置 → 全书进度 0..=1；-1 表示没有 view 会话。
+pub fn view_progress(spine: u32, y: f32) -> f32 {
+    with_engine_mut(|engine| engine.view_progress(ViewPos { spine, y }))
         .and_then(Result::ok)
         .unwrap_or(-1.0)
 }
 
 /// 位置规范化：`{spine,y}`；失败时 `spine == u32::MAX`。
-pub fn flow_normalize_json(spine: u32, y: f32) -> String {
-    let pos = with_engine_mut(|engine| engine.flow_normalize(FlowPos { spine, y }));
+pub fn view_normalize_json(spine: u32, y: f32) -> String {
+    let pos = with_engine_mut(|engine| engine.view_normalize(ViewPos { spine, y }));
     match pos {
         Some(Ok(pos)) => format!("{{\"spine\":{},\"y\":{}}}", pos.spine, pos.y),
         _ => String::from("{\"spine\":4294967295,\"y\":0}"),
@@ -519,8 +525,8 @@ pub fn flow_normalize_json(spine: u32, y: f32) -> String {
 }
 
 /// 全书偏移（估计总高坐标系）→ `(spine, y)`。
-pub fn flow_pos_at_offset_json(offset: f32) -> String {
-    let pos = with_engine_mut(|engine| engine.flow_pos_at_offset(offset));
+pub fn view_pos_at_offset_json(offset: f32) -> String {
+    let pos = with_engine_mut(|engine| engine.view_pos_at_offset(offset));
     match pos {
         Some(Ok(pos)) => format!("{{\"spine\":{},\"y\":{}}}", pos.spine, pos.y),
         _ => String::from("{\"spine\":4294967295,\"y\":0}"),
@@ -528,8 +534,8 @@ pub fn flow_pos_at_offset_json(offset: f32) -> String {
 }
 
 /// 从位置步进 `dy` 点。
-pub fn flow_advance_json(spine: u32, y: f32, dy: f32) -> String {
-    let pos = with_engine_mut(|engine| engine.flow_advance(FlowPos { spine, y }, dy));
+pub fn view_advance_json(spine: u32, y: f32, dy: f32) -> String {
+    let pos = with_engine_mut(|engine| engine.view_advance(ViewPos { spine, y }, dy));
     match pos {
         Some(Ok(pos)) => format!("{{\"spine\":{},\"y\":{}}}", pos.spine, pos.y),
         _ => String::from("{\"spine\":4294967295,\"y\":0}"),
@@ -537,8 +543,8 @@ pub fn flow_advance_json(spine: u32, y: f32, dy: f32) -> String {
 }
 
 /// 行号 → 位置；没有时 `spine == u32::MAX`。
-pub fn flow_line_json(spine: u32, line: u32) -> String {
-    let pos = with_engine_mut(|engine| engine.flow_line(spine as usize, line));
+pub fn view_line_json(spine: u32, line: u32) -> String {
+    let pos = with_engine_mut(|engine| engine.view_line(spine as usize, line));
     match pos {
         Some(Ok(Some(pos))) => format!("{{\"spine\":{},\"y\":{}}}", pos.spine, pos.y),
         _ => String::from("{\"spine\":4294967295,\"y\":0}"),
@@ -546,8 +552,8 @@ pub fn flow_line_json(spine: u32, line: u32) -> String {
 }
 
 /// `#fragment` → 位置；没有时 `spine == u32::MAX`。
-pub fn flow_anchor_json(spine: u32, fragment: &str) -> String {
-    let pos = with_engine_mut(|engine| engine.flow_anchor(spine as usize, fragment));
+pub fn view_anchor_json(spine: u32, fragment: &str) -> String {
+    let pos = with_engine_mut(|engine| engine.view_anchor(spine as usize, fragment));
     match pos {
         Some(Ok(Some(pos))) => format!("{{\"spine\":{},\"y\":{}}}", pos.spine, pos.y),
         _ => String::from("{\"spine\":4294967295,\"y\":0}"),
@@ -555,8 +561,8 @@ pub fn flow_anchor_json(spine: u32, fragment: &str) -> String {
 }
 
 /// 位置 + 视口内点 → 命中；`ok == false` 表示没有命中。
-pub fn flow_hit_json(spine: u32, y: f32, x: f32, viewport_y: f32) -> String {
-    let hit = with_engine_mut(|engine| engine.flow_hit(FlowPos { spine, y }, x, viewport_y));
+pub fn view_hit_json(spine: u32, y: f32, x: f32, viewport_y: f32) -> String {
+    let hit = with_engine_mut(|engine| engine.view_hit(ViewPos { spine, y }, x, viewport_y));
     match hit {
         Some(Ok(Some(hit))) => format!(
             "{{\"ok\":true,\"spine\":{},\"line\":{},\"byte\":{},\"y\":{}}}",
@@ -566,9 +572,76 @@ pub fn flow_hit_json(spine: u32, y: f32, x: f32, viewport_y: f32) -> String {
     }
 }
 
+/// 位置 + 视口内点 → 链接地址。
+pub fn view_link_json(spine: u32, y: f32, x: f32, viewport_y: f32) -> String {
+    let href = with_engine_mut(|engine| engine.view_link_at(ViewPos { spine, y }, x, viewport_y))
+        .and_then(Result::ok)
+        .flatten();
+    let mut out = String::from("{\"href\":");
+    match href {
+        Some(href) => push_json_str(&mut out, &href),
+        None => out.push_str("null"),
+    }
+    out.push('}');
+    out
+}
+
+/// 两个原文位置 → 选区；矩形是章内流坐标（`page` 固定 0）。
+pub fn view_selection_json(
+    spine: u32,
+    a_line: u32,
+    a_byte: u32,
+    b_line: u32,
+    b_byte: u32,
+) -> String {
+    let selection = with_engine_mut(|engine| {
+        engine.view_selection(
+            spine as usize,
+            Location {
+                page: 0,
+                line: a_line,
+                byte: a_byte,
+            },
+            Location {
+                page: 0,
+                line: b_line,
+                byte: b_byte,
+            },
+        )
+    })
+    .and_then(Result::ok)
+    .flatten();
+    let Some(selection) = selection else {
+        return String::from("{\"rects\":[],\"text\":\"\"}");
+    };
+    let mut out = String::from("{\"start\":");
+    push_location(&mut out, selection.start);
+    out.push_str(",\"end\":");
+    push_location(&mut out, selection.end);
+    out.push_str(",\"rects\":[");
+    for (index, item) in selection.rects.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{{\"page\":0,\"x\":");
+        push_f32(&mut out, item.rect.x);
+        out.push_str(",\"y\":");
+        push_f32(&mut out, item.rect.y);
+        out.push_str(",\"w\":");
+        push_f32(&mut out, item.rect.w);
+        out.push_str(",\"h\":");
+        push_f32(&mut out, item.rect.h);
+        out.push('}');
+    }
+    out.push_str("],\"text\":");
+    push_json_str(&mut out, &selection.text);
+    out.push('}');
+    out
+}
+
 /// 画一屏连续流：`[w:u32, h:u32, rgba...]`。
 #[allow(clippy::too_many_arguments)]
-pub fn flow_tile(
+pub fn view_tile(
     spine: u32,
     y: f32,
     height: f32,
@@ -578,7 +651,7 @@ pub fn flow_tile(
     bold: bool,
 ) -> Vec<u8> {
     let Some(Ok(bitmap)) = with_engine_mut(|engine| {
-        engine.flow_tile(FlowPos { spine, y }, height, scale, ink, paper, bold)
+        engine.view_tile(ViewPos { spine, y }, height, scale, ink, paper, bold)
     }) else {
         return Vec::new();
     };
@@ -590,8 +663,8 @@ pub fn flow_tile(
 }
 
 /// 预热一屏里的图片；返回这次真解了几张。
-pub fn flow_prefetch(spine: u32, y: f32, height: f32, scale: f32) -> u32 {
-    with_engine_mut(|engine| engine.flow_prefetch(FlowPos { spine, y }, height, scale))
+pub fn view_prefetch(spine: u32, y: f32, height: f32, scale: f32) -> u32 {
+    with_engine_mut(|engine| engine.view_prefetch(ViewPos { spine, y }, height, scale))
         .and_then(Result::ok)
         .unwrap_or(0) as u32
 }

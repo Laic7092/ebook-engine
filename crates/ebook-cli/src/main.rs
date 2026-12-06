@@ -14,7 +14,7 @@ use ebook_ir::{
 use ebook_layout::{
     Layout, LayoutEnv, PageConstraint, Reader, ResourceView, StubMeasurer, TextMeasurer,
 };
-use ebook_reader::{Engine, FlowPos, Style, Viewport};
+use ebook_reader::{Engine, Style, ViewPos, Viewport};
 use ebook_render::{paint, WindowOptions};
 
 fn main() -> ExitCode {
@@ -31,7 +31,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// 按宿主的真实用法滚一遍：每帧只要新露出的那一条，量每一次 `flow_tile`。
+/// 按宿主的真实用法滚一遍：每帧只要新露出的那一条，量每一次 `view_tile`。
 ///
 /// 这是引擎对外的接口面（CLI 之外的宿主走的也是它），所以这个数字就是
 /// "外部端"的数字，不是内部测试的。
@@ -124,9 +124,9 @@ fn run_scroll(args: &[String]) -> Result<(), String> {
         left: margin,
     };
     engine
-        .flow_begin(viewport, Style::default())
+        .view_begin(viewport, Style::default())
         .map_err(|e| format!("{e:?}"))?;
-    let chapters = engine.flow_chapters().map_err(|e| format!("{e:?}"))?;
+    let chapters = engine.view_chapters().map_err(|e| format!("{e:?}"))?;
     let mut samples: Vec<f64> = Vec::new();
     let mut total = 0.0f64;
     let opened = std::time::Instant::now();
@@ -140,8 +140,8 @@ fn run_scroll(args: &[String]) -> Result<(), String> {
                 cancel: None,
             };
             engine
-                .flow_tile_with(
-                    FlowPos {
+                .view_tile_with(
+                    ViewPos {
                         spine: spine as u32,
                         y,
                     },

@@ -21,7 +21,7 @@ use ebook_ir::{
 };
 use ebook_layout::{Layout, LayoutEnv, NoImageSizes, PageConstraint, ResourceView, TextMeasurer};
 use ebook_raster::RgbaSurface;
-use ebook_reader::{Engine, FlowPos, Style, Viewport};
+use ebook_reader::{Engine, Style, ViewPos, Viewport};
 
 use super::stats::Summary;
 use super::{measure, measure_phases, measure_with_setup, peak_bytes, Cfg};
@@ -1124,10 +1124,10 @@ fn macro_engine(out: &mut Vec<Outcome>) -> Result<(), String> {
     let first_screen = || {
         let mut engine = Engine::open(epub.clone(), "images.epub").expect("open");
         engine
-            .flow_begin(Viewport::new(480.0, 800.0), Style::default())
+            .view_begin(Viewport::new(480.0, 800.0), Style::default())
             .expect("flow");
         let bitmap = engine
-            .flow_tile(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
+            .view_tile(ViewPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
             .expect("tile");
         black_box((bitmap.width, bitmap.height, bitmap.rgba.len()));
     };
@@ -1151,7 +1151,7 @@ fn macro_engine(out: &mut Vec<Outcome>) -> Result<(), String> {
     row.counters.push(("frame_px", (480 * 800).to_string()));
     add(out, row);
 
-    // 长章首帧：`flow_tile` 目前会先把整章排完再取窗口，所以这一项是
+    // 长章首帧：`view_tile` 目前会先把整章排完再取窗口，所以这一项是
     // O(章长) 的。它和下面的滚动帧分开，是为了让“首帧随章长线性增长”
     // 一直可见——只测预热后的滚动帧会把这个问题藏起来。
     let chapter_chars = chapter_text.chars().count() as f64;
@@ -1183,10 +1183,10 @@ fn macro_engine(out: &mut Vec<Outcome>) -> Result<(), String> {
                 let mut slot = long_engine.borrow_mut();
                 let engine = slot.as_mut().expect("engine");
                 engine
-                    .flow_begin(Viewport::new(480.0, 800.0), Style::default())
-                    .expect("flow_begin");
+                    .view_begin(Viewport::new(480.0, 800.0), Style::default())
+                    .expect("view_begin");
                 let bitmap = engine
-                    .flow_tile(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
+                    .view_tile(ViewPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
                     .expect("tile");
                 black_box(bitmap.rgba.len());
             },
@@ -1210,14 +1210,14 @@ fn macro_engine(out: &mut Vec<Outcome>) -> Result<(), String> {
                 .expect("append");
         }
         engine
-            .flow_begin(Viewport::new(480.0, 800.0), Style::default())
+            .view_begin(Viewport::new(480.0, 800.0), Style::default())
             .expect("flow");
         engine
-            .layout_flow(0, Viewport::new(480.0, 800.0), Style::default())
+            .layout(0, Viewport::new(480.0, 800.0), Style::default())
             .expect("layout_flow");
         black_box(engine.store_stats());
         let bitmap = engine
-            .flow_tile(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
+            .view_tile(ViewPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
             .expect("tile");
         black_box(bitmap.rgba.len());
     };
@@ -1233,10 +1233,10 @@ fn macro_engine(out: &mut Vec<Outcome>) -> Result<(), String> {
                 .expect("append");
         }
         engine
-            .flow_begin(Viewport::new(480.0, 800.0), Style::default())
+            .view_begin(Viewport::new(480.0, 800.0), Style::default())
             .expect("flow");
         let bitmap = engine
-            .flow_tile(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
+            .view_tile(ViewPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
             .expect("tile");
         black_box(bitmap.rgba.len());
     };
@@ -1289,16 +1289,16 @@ fn macro_engine(out: &mut Vec<Outcome>) -> Result<(), String> {
                 .map_err(|e| format!("append_chapter: {e:?}"))?;
         }
         engine
-            .flow_begin(Viewport::new(480.0, 800.0), Style::default())
-            .map_err(|e| format!("flow_begin: {e:?}"))?;
+            .view_begin(Viewport::new(480.0, 800.0), Style::default())
+            .map_err(|e| format!("view_begin: {e:?}"))?;
         let first = engine
-            .flow_tile(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
+            .view_tile(ViewPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
             .map_err(|e| format!("tile: {e:?}"))?;
         black_box((first.width, first.height, first.rgba.len()));
         // 首帧只排了前缀；宿主的正常动作是紧接着预热整章（首帧已经上屏）。
         // 不做这一步，整章排版会落进下面的计时循环里，把“滚动帧”测成一次排版。
         engine
-            .flow_prefetch(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0)
+            .view_prefetch(ViewPos { spine: 0, y: 0.0 }, 800.0, 1.0)
             .map_err(|e| format!("prefetch: {e:?}"))?;
 
         let mut frames = Vec::new();
@@ -1306,7 +1306,7 @@ fn macro_engine(out: &mut Vec<Outcome>) -> Result<(), String> {
         for _ in 0..40 {
             let start = std::time::Instant::now();
             let bitmap = engine
-                .flow_tile(FlowPos { spine: 0, y }, 800.0, 1.0, 0, 0, false)
+                .view_tile(ViewPos { spine: 0, y }, 800.0, 1.0, 0, 0, false)
                 .map_err(|e| format!("tile: {e:?}"))?;
             frames.push(start.elapsed().as_nanos() as u64);
             black_box(bitmap.rgba.len());
@@ -1379,10 +1379,10 @@ fn macro_zh(out: &mut Vec<Outcome>) -> Result<(), String> {
     let first_screen = || {
         let mut engine = open();
         engine
-            .flow_begin(Viewport::new(480.0, 800.0), Style::default())
+            .view_begin(Viewport::new(480.0, 800.0), Style::default())
             .expect("flow");
         let bitmap = engine
-            .flow_tile(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
+            .view_tile(ViewPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
             .expect("tile");
         black_box((bitmap.width, bitmap.height, bitmap.rgba.len()));
     };
@@ -1418,18 +1418,18 @@ fn macro_zh(out: &mut Vec<Outcome>) -> Result<(), String> {
                 .expect("append");
         }
         engine
-            .flow_begin(Viewport::new(480.0, 800.0), Style::default())
+            .view_begin(Viewport::new(480.0, 800.0), Style::default())
             .expect("flow");
         engine
-            .layout_flow(0, Viewport::new(480.0, 800.0), Style::default())
+            .layout(0, Viewport::new(480.0, 800.0), Style::default())
             .expect("layout_flow");
         black_box(engine.store_stats());
         let bitmap = engine
-            .flow_tile(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
+            .view_tile(ViewPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
             .expect("tile");
         black_box(bitmap.rgba.len());
     };
-    // 冷启动只看首屏：`flow_begin` + 第一帧，不先排整章。前缀记录让这一步
+    // 冷启动只看首屏：`view_begin` + 第一帧，不先排整章。前缀记录让这一步
     // 只解一屏的 IR（几十 KB），而不是整章（中文一章几 MB）。
     let screen = || {
         let mut engine = Engine::new_book("bench");
@@ -1441,10 +1441,10 @@ fn macro_zh(out: &mut Vec<Outcome>) -> Result<(), String> {
                 .expect("append");
         }
         engine
-            .flow_begin(Viewport::new(480.0, 800.0), Style::default())
+            .view_begin(Viewport::new(480.0, 800.0), Style::default())
             .expect("flow");
         let bitmap = engine
-            .flow_tile(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
+            .view_tile(ViewPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
             .expect("tile");
         black_box(bitmap.rgba.len());
     };
@@ -1496,14 +1496,14 @@ fn macro_zh(out: &mut Vec<Outcome>) -> Result<(), String> {
                 .map_err(|e| format!("append_chapter: {e:?}"))?;
         }
         engine
-            .flow_begin(Viewport::new(480.0, 800.0), Style::default())
-            .map_err(|e| format!("flow_begin: {e:?}"))?;
+            .view_begin(Viewport::new(480.0, 800.0), Style::default())
+            .map_err(|e| format!("view_begin: {e:?}"))?;
         let first = engine
-            .flow_tile(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
+            .view_tile(ViewPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
             .map_err(|e| format!("tile: {e:?}"))?;
         black_box((first.width, first.height, first.rgba.len()));
         engine
-            .flow_prefetch(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0)
+            .view_prefetch(ViewPos { spine: 0, y: 0.0 }, 800.0, 1.0)
             .map_err(|e| format!("prefetch: {e:?}"))?;
 
         let mut frames = Vec::new();
@@ -1511,7 +1511,7 @@ fn macro_zh(out: &mut Vec<Outcome>) -> Result<(), String> {
         for _ in 0..40 {
             let start = std::time::Instant::now();
             let bitmap = engine
-                .flow_tile(FlowPos { spine: 0, y }, 800.0, 1.0, 0, 0, false)
+                .view_tile(ViewPos { spine: 0, y }, 800.0, 1.0, 0, 0, false)
                 .map_err(|e| format!("tile: {e:?}"))?;
             frames.push(start.elapsed().as_nanos() as u64);
             black_box(bitmap.rgba.len());
@@ -1543,10 +1543,10 @@ fn macro_zh(out: &mut Vec<Outcome>) -> Result<(), String> {
                 ..Style::default()
             };
             engine
-                .flow_begin(Viewport::new(480.0, 800.0), style)
-                .expect("flow_begin");
+                .view_begin(Viewport::new(480.0, 800.0), style)
+                .expect("view_begin");
             let bitmap = engine
-                .flow_tile(FlowPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
+                .view_tile(ViewPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
                 .expect("tile");
             black_box(bitmap.rgba.len());
         }

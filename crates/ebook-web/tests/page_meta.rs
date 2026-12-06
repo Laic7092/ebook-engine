@@ -12,7 +12,7 @@ const WIDTH: f32 = 260.0;
 const HEIGHT: f32 = 220.0;
 const MARGIN: f32 = 20.0;
 /// 每页 9 个 f32：w, h, left, right, top, bottom, line_start, line_len, progress。
-const STRIDE: usize = 9;
+const STRIDE: usize = 10;
 
 fn demo() -> Vec<u8> {
     std::fs::read(concat!(
@@ -51,28 +51,29 @@ fn page_meta_and_fragment_line_describe_the_current_chapter() {
 
     for (index, page) in pages.iter().enumerate() {
         let (w, h, left, right, top, bottom) =
-            (page[0], page[1], page[2], page[3], page[4], page[5]);
+            (page[1], page[2], page[3], page[4], page[5], page[6]);
         // 页面盒子就是排版入参：宽高与页边距必须原样回来。
         assert!((w + left + right - WIDTH).abs() < 0.5, "page {index} width");
         // 突出版心的页会比版心高一点（孤行/寡行修复），只要求不低于视口。
         assert!(h + top + bottom >= HEIGHT - 0.5, "page {index} height");
         assert!(left >= 0.0 && top >= 0.0, "page {index} insets");
         // 行区间连续、有序，最后一个页码正好覆盖全章所有行。
-        assert!(page[7] > 0.0, "page {index} has no lines");
-        assert!((0.0..=1.0).contains(&page[8]), "page {index} progress");
+        assert!(page[8] > 0.0, "page {index} has no lines");
+        assert!((0.0..=1.0).contains(&page[9]), "page {index} progress");
         if index > 0 {
             let previous = pages[index - 1];
-            assert_eq!(previous[6] + previous[7], page[6], "page {index} line gap");
-            assert!(page[8] >= previous[8], "page {index} progress went back");
+            assert_eq!(previous[7] + previous[8], page[7], "page {index} line gap");
+            assert!(page[9] >= previous[9], "page {index} progress went back");
+            assert!(page[0] >= previous[0], "page {index} start went back");
         }
     }
     // 首尾进度夹在 0..=1 之间，首页从 0 开始。
-    assert!(pages[0][8] <= 0.05, "first page progress {}", pages[0][8]);
+    assert!(pages[0][9] <= 0.05, "first page progress {}", pages[0][9]);
     assert!(
         pages.len() > 1,
         "test page size should split the chapter into pages"
     );
-    assert!(pages[pages.len() - 1][8] > 0.0, "last page progress");
+    assert!(pages[pages.len() - 1][9] > 0.0, "last page progress");
 
     // demo.epub 第一章带 id="n" 的锚点（与 contract.mjs 用的是同一个）。
     let line = fragment_line("note");
@@ -81,7 +82,7 @@ fn page_meta_and_fragment_line_describe_the_current_chapter() {
     assert!(
         pages
             .iter()
-            .any(|page| line as f32 >= page[6] && (line as f32) < page[6] + page[7]),
+            .any(|page| line as f32 >= page[7] && (line as f32) < page[7] + page[8]),
         "line {line} is inside the chapter"
     );
 

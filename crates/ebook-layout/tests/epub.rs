@@ -45,16 +45,17 @@ fn has_image(ops: &[Op]) -> bool {
 }
 
 #[test]
-fn epub_pages_partition_ops() {
+fn epub_pages_partition_lines() {
     let result = ir();
     assert!(!result.pages.is_empty());
-    let mut ops = 0u32;
+    let mut lines = 0u32;
     for page in &result.pages {
-        assert_eq!(page.ops.start, ops);
-        assert!(page.ops.len > 0);
-        ops += page.ops.len;
+        assert_eq!(page.lines.start, lines);
+        assert!(page.lines.len > 0);
+        lines += page.lines.len;
     }
-    assert_eq!(ops as usize, result.display.ops.len());
+    assert_eq!(lines as usize, result.runs.lines.len());
+    assert!(result.content_height > 0.0);
 }
 
 #[test]

@@ -9,6 +9,7 @@
 
 import init, {
   eb_base_font_size,
+  eb_content_height,
   eb_font,
   eb_font_count,
   eb_font_error,
@@ -16,18 +17,20 @@ import init, {
   eb_font_face_count,
   eb_font_reset,
   eb_fragment_line,
-  eb_flow_advance,
-  eb_flow_pos_at_offset,
-  eb_flow_anchor,
-  eb_flow_begin,
-  eb_flow_chapter,
-  eb_flow_hit,
-  eb_flow_line,
-  eb_flow_normalize,
-  eb_flow_prefetch,
-  eb_flow_progress,
-  eb_flow_tile,
-  eb_flow_total_estimate,
+  eb_view_advance,
+  eb_view_link_at,
+  eb_view_selection,
+  eb_view_pos_at_offset,
+  eb_view_anchor,
+  eb_view_begin,
+  eb_view_chapter,
+  eb_view_hit,
+  eb_view_line,
+  eb_view_normalize,
+  eb_view_prefetch,
+  eb_view_progress,
+  eb_view_tile,
+  eb_view_total_estimate,
   eb_hit,
   eb_last_error,
   eb_layout_style,
@@ -196,6 +199,9 @@ const handlers = {
     const value = layout(msg);
     return { value, transfer: [value.values.buffer] };
   },
+  contentHeight() {
+    return { value: eb_content_height() };
+  },
   pageMeta() {
     const value = readPages(eb_page_meta());
     return { value, transfer: [value.values.buffer] };
@@ -231,8 +237,8 @@ const handlers = {
     const line = eb_search_locate(msg.spine, msg.node, msg.offset);
     return { value: line === 0xffffffff ? null : line };
   },
-  flowBegin(msg) {
-    const count = eb_flow_begin(
+  viewBegin(msg) {
+    const count = eb_view_begin(
       msg.width,
       msg.height,
       msg.left,
@@ -249,17 +255,17 @@ const handlers = {
     }
     return { value: count };
   },
-  flowChapter(msg) {
-    return { value: JSON.parse(eb_flow_chapter(msg.spine)) };
+  viewChapter(msg) {
+    return { value: JSON.parse(eb_view_chapter(msg.spine)) };
   },
-  flowTotalEstimate() {
-    return { value: eb_flow_total_estimate() };
+  viewTotalEstimate() {
+    return { value: eb_view_total_estimate() };
   },
-  flowProgress(msg) {
-    return { value: eb_flow_progress(msg.spine, msg.y) };
+  viewProgress(msg) {
+    return { value: eb_view_progress(msg.spine, msg.y) };
   },
-  flowTile(msg) {
-    const bytes = eb_flow_tile(
+  viewTile(msg) {
+    const bytes = eb_view_tile(
       msg.spine,
       msg.y,
       msg.height,
@@ -277,26 +283,36 @@ const handlers = {
     const copy = bytes.slice();
     return { value: copy, transfer: [copy.buffer] };
   },
-  flowHit(msg) {
-    return { value: JSON.parse(eb_flow_hit(msg.spine, msg.y, msg.x, msg.viewportY)) };
+  viewHit(msg) {
+    return { value: JSON.parse(eb_view_hit(msg.spine, msg.y, msg.x, msg.viewportY)) };
   },
-  flowNormalize(msg) {
-    return { value: JSON.parse(eb_flow_normalize(msg.spine, msg.y)) };
+  viewLinkAt(msg) {
+    return { value: decodeLink(eb_view_link_at(msg.spine, msg.y, msg.x, msg.viewportY)) };
   },
-  flowAdvance(msg) {
-    return { value: JSON.parse(eb_flow_advance(msg.spine, msg.y, msg.dy)) };
+  viewSelection(msg) {
+    return {
+      value: decodeSelection(
+        eb_view_selection(msg.spine, msg.a.line, msg.a.byte, msg.b.line, msg.b.byte),
+      ),
+    };
   },
-  flowPosAtOffset(msg) {
-    return { value: JSON.parse(eb_flow_pos_at_offset(msg.offset)) };
+  viewNormalize(msg) {
+    return { value: JSON.parse(eb_view_normalize(msg.spine, msg.y)) };
   },
-  flowLine(msg) {
-    return { value: JSON.parse(eb_flow_line(msg.spine, msg.line)) };
+  viewAdvance(msg) {
+    return { value: JSON.parse(eb_view_advance(msg.spine, msg.y, msg.dy)) };
   },
-  flowAnchor(msg) {
-    return { value: JSON.parse(eb_flow_anchor(msg.spine, msg.fragment || "")) };
+  viewPosAtOffset(msg) {
+    return { value: JSON.parse(eb_view_pos_at_offset(msg.offset)) };
   },
-  flowPrefetch(msg) {
-    return { value: eb_flow_prefetch(msg.spine, msg.y, msg.height, msg.dpr) };
+  viewLine(msg) {
+    return { value: JSON.parse(eb_view_line(msg.spine, msg.line)) };
+  },
+  viewAnchor(msg) {
+    return { value: JSON.parse(eb_view_anchor(msg.spine, msg.fragment || "")) };
+  },
+  viewPrefetch(msg) {
+    return { value: eb_view_prefetch(msg.spine, msg.y, msg.height, msg.dpr) };
   },
   resolveLink(msg) {
     return { value: decodeResolvedLink(eb_resolve_link(msg.href)) };

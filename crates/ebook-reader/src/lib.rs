@@ -15,15 +15,16 @@ mod types;
 
 pub use engine::{insets, Engine};
 pub use types::{
-    Bitmap, EngineError, FlowChapter, FlowHit, FlowMetrics, FlowPos, Limits, Locator, LocatorRange,
-    MemoryUsage, PageBox, SearchHit, SearchResults, SelectionResult, Style, Tile, Viewport,
+    Bitmap, EngineError, Limits, Locator, LocatorRange, MemoryUsage, PageBox, SearchHit,
+    SearchResults, SelectionResult, Style, Tile, ViewChapter, ViewHit, ViewMetrics, ViewPos,
+    Viewport,
 };
 
 pub use ebook_format::TocEntry;
 pub use ebook_ir::{
     default_text_color, Anchor, AnchorRange, BlockBox, EdgesF, LayoutResult, Location, NodeId,
 };
+pub use ebook_layout::BlockWindow;
 pub use ebook_layout::SelectionRect;
-pub use ebook_layout::{BlockWindow, Mode};
 pub use ebook_render;
 pub use ebook_render::{Cancel, WindowOptions};

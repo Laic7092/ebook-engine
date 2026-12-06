@@ -64,13 +64,14 @@ fn a_block_window_only_contains_the_requested_block() {
     engine.layout(0, viewport(), Style::default()).unwrap();
     let full_lines = engine.ir().unwrap().runs.lines.len();
     let ir = engine.ir().unwrap();
-    let page = &ir.pages[0];
-    let line = &ir.runs.lines[20].rect;
+    let line_index = 20u32;
+    let page = ir.page_of_line(line_index).expect("page");
+    let line = &ir.runs.lines[line_index as usize].rect;
     let (x, y) = (
         line.x + line.w * 0.5 - page.origin.x + page.inset.left,
-        line.y + 2.0 - page.origin.y + page.inset.top,
+        line.y + ir.page_shift(page.index, line.y) + 2.0 - page.origin.y + page.inset.top,
     );
-    let anchor = engine.anchor_at(0, x, y).expect("anchor");
+    let anchor = engine.anchor_at(page.index, x, y).expect("anchor");
     let block = engine.block_of_anchor(&anchor).expect("block");
 
     engine

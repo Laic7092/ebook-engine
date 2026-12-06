@@ -1,7 +1,45 @@
 # Changelog
 
-本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
-版本号遵循 `0.x` 阶段的语义：`0.1.0` 是第一条可运行的完整链路。
+本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
+
+## [0.13.0] - 2026-12-06
+
+**统一视口。** 这是破坏性版本：分页与滚动不再有两种排版模型、两套位置、
+两套查询 API。
+
+### Changed
+
+- **排版只有一份章内连续流 + 页切点。** `LayoutResult` 增加
+  `content_height`、`shifts`、`pages_truncated`；`display.ops` / `runs.lines`
+  不再按页切片，`Page` 只保留页顶、行区间、页内位移与页首锚点。
+- **删除 `Mode`**（`Paged` / `Flow`）与 `LayoutOptions::mode` /
+  `LayoutOptions::flow()`。`layout` / `layout_cached` / `layout_bounded`
+  都产出同一份结果。
+- **位置统一为 `ViewPos { spine, y }`。** 分页只是把视口吸附到页切点，
+  滚动是自由视口；`view_tile` / `view_hit` / `view_link_at` /
+  `view_selection` / `view_line` / `view_anchor` / `view_progress` 两者共用。
+- **高亮与链接进入滚动模式。** 选区矩形改为章内流坐标；Web 选区层不再按页
+  过滤，跨页/滚动高亮走同一条路径。
+- **Web 阅读器只有一个 `pos`、一个章节排版、一个进度/保存路径。**
+  `web/selection.js` 的回调从 `hit(page,x,y)` / `select(page)` 改为
+  `hit(x,y)` / `select(a,b)`；绘制不再接收页号。
+- **C ABI 破坏性改名：** `eb_plain_flow_*` → `eb_plain_view_*`，
+  `EbFlow*` → `EbView*`，`EB_FLOW_*` → `EB_VIEW_*`，postcard 的
+  `Request::Flow*` → `View*`。`EbPageInfo` 增加 `start`（页顶在章内流坐标）。
+  `EB_ABI_VERSION` 6，IR 2.0。
+- **`FlowCache` → `BreakCache`**：它缓存的始终是断行/整形前段，与分页/滚动无关。
+
+### Removed
+
+- `Engine::layout_flow`、`Engine::flow_*`、`Mode`、`Page.ops`、
+  `LayoutOptions::flow()`，以及 Web worker/client 里的 `layout` + `flow*` 双通道。
+
+### Fixed
+
+- 分页视图按「内容属于哪一页」选择 op，不再让下一页第一行的升部/降部穿过
+  页底；像素基线与 0.12.0 逐字节一致。
+- 前缀覆盖高度只按真正排出的行计算，装饰 op 不会把一份没盖住屏幕的前缀
+  伪装成够用。
 
 ## [0.12.0] - 2026-12-05
 

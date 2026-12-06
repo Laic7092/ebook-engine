@@ -119,17 +119,19 @@ impl Rng {
 }
 
 fn page_ir(width: f32, height: f32, ops: Vec<Op>, glyphs: Vec<Glyph>) -> LayoutResult {
-    let count = ops.len() as u32;
     LayoutResult {
         version: IR_VERSION,
         spine: 0,
+        content_height: height,
+        shifts: Vec::new(),
+        pages_truncated: false,
         pages: vec![Page {
             index: 0,
             origin: PointF::new(0.0, 0.0),
             size: SizeF::new(width, height),
             inset: EdgesF::ZERO,
-            ops: Span::new(0, count),
             lines: Span::EMPTY,
+            shifts: Span::EMPTY,
             anchor: None,
         }],
         display: DisplayList { ops, glyphs },

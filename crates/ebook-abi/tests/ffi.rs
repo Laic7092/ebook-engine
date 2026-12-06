@@ -1,6 +1,6 @@
 //! C ABI 的往返测试：走真正的 `extern "C"` 入口，包括缓冲区的分配与释放。
 
-use ebook_abi::protocol::{FlowPos, Insets, Request, Response, Style, Viewport};
+use ebook_abi::protocol::{Insets, Request, Response, Style, ViewPos, Viewport};
 use ebook_abi::*;
 
 /// `eb_last_error` / `eb_plain_last_error` 是进程级缓冲：成功开书会清空它。
@@ -252,50 +252,50 @@ fn version_and_the_error_buffer_contract() {
 }
 
 #[test]
-fn flow_requests_round_trip() {
+fn view_requests_round_trip() {
     let _guard = serial();
     let engine = open();
 
-    // 开始 flow，一次拿到章节表（协议面可以返回数组）。
+    // 开始 view，一次拿到章节表（协议面可以返回数组）。
     let chapters = match call(
         engine,
-        &Request::FlowBegin {
+        &Request::ViewBegin {
             viewport: viewport(),
             style: style(),
         },
     ) {
-        Response::FlowChapters(chapters) => chapters,
-        other => panic!("FlowBegin 应回章节表，实际 {other:?}"),
+        Response::ViewChapters(chapters) => chapters,
+        other => panic!("ViewBegin 应回章节表，实际 {other:?}"),
     };
     assert!(!chapters.is_empty(), "demo.txt 应至少一章");
     assert_eq!(chapters[0].spine, 0);
     assert!(chapters[0].height > 0.0);
 
     // 全部实测后再问总高；正好等于各章高度之和。
-    let chapters = match call(engine, &Request::FlowChapters) {
-        Response::FlowChapters(chapters) => chapters,
-        other => panic!("FlowChapters 应回章节表，实际 {other:?}"),
+    let chapters = match call(engine, &Request::ViewChapters) {
+        Response::ViewChapters(chapters) => chapters,
+        other => panic!("ViewChapters 应回章节表，实际 {other:?}"),
     };
-    let total = match call(engine, &Request::FlowTotalEstimate) {
+    let total = match call(engine, &Request::ViewTotalEstimate) {
         Response::Number(total) => total,
-        other => panic!("FlowTotalEstimate 应回数字，实际 {other:?}"),
+        other => panic!("ViewTotalEstimate 应回数字，实际 {other:?}"),
     };
     let sum: f32 = chapters.iter().map(|chapter| chapter.height).sum();
     assert!((total - sum).abs() < 0.01);
     assert!(matches!(
-        call(engine, &Request::FlowChapter { index: 9999 }),
-        Response::FlowChapter(None)
+        call(engine, &Request::ViewChapter { index: 9999 }),
+        Response::ViewChapter(None)
     ));
     assert!(matches!(
-        call(engine, &Request::FlowEstimate { index: 9999 }),
-        Response::FlowChapter(None)
+        call(engine, &Request::ViewEstimate { index: 9999 }),
+        Response::ViewChapter(None)
     ));
 
     // 一屏：直接回像素，不用落盘。
-    let origin = FlowPos { spine: 0, y: 0.0 };
+    let origin = ViewPos { spine: 0, y: 0.0 };
     match call(
         engine,
-        &Request::FlowTile {
+        &Request::ViewTile {
             pos: origin,
             height: 100.0,
             scale: 1.0,
@@ -314,67 +314,67 @@ fn flow_requests_round_trip() {
             assert_eq!(height, 100);
             assert_eq!(rgba.len(), 400 * 100 * 4);
         }
-        other => panic!("FlowTile 应回位图，实际 {other:?}"),
+        other => panic!("ViewTile 应回位图，实际 {other:?}"),
     }
 
     // 命中带章号，行号能换回同一个章内位置。
     let hit = match call(
         engine,
-        &Request::FlowHit {
+        &Request::ViewHit {
             pos: origin,
             x: 40.0,
             y: 20.0,
         },
     ) {
-        Response::FlowHit(Some(hit)) => hit,
-        other => panic!("FlowHit 应有命中，实际 {other:?}"),
+        Response::ViewHit(Some(hit)) => hit,
+        other => panic!("ViewHit 应有命中，实际 {other:?}"),
     };
     assert_eq!(hit.spine, 0);
     match call(
         engine,
-        &Request::FlowLine {
+        &Request::ViewLine {
             spine: 0,
             line: hit.line,
         },
     ) {
-        Response::FlowPosition(Some(pos)) => {
+        Response::ViewPosition(Some(pos)) => {
             assert_eq!(pos.spine, 0);
             assert!((pos.y - hit.y).abs() < 0.01);
         }
-        other => panic!("FlowLine 应回位置，实际 {other:?}"),
+        other => panic!("ViewLine 应回位置，实际 {other:?}"),
     }
     // 不存在的锚点：`None`，不是错误。
     assert!(matches!(
         call(
             engine,
-            &Request::FlowAnchor {
+            &Request::ViewAnchor {
                 spine: 0,
                 fragment: "not-here".to_string(),
             },
         ),
-        Response::FlowPosition(None)
+        Response::ViewPosition(None)
     ));
 
     // 进度：书尾是 1。
     let last = chapters.last().unwrap();
-    let end = FlowPos {
+    let end = ViewPos {
         spine: last.spine,
         y: last.height,
     };
-    match call(engine, &Request::FlowProgress { pos: end }) {
+    match call(engine, &Request::ViewProgress { pos: end }) {
         Response::Number(progress) => assert!((progress - 1.0).abs() < 1.0e-6),
-        other => panic!("FlowProgress 应回数字，实际 {other:?}"),
+        other => panic!("ViewProgress 应回数字，实际 {other:?}"),
     }
 
     // 步进跨过第一章正好到下一章首（只有一个章时就留在书尾）。
     match call(
         engine,
-        &Request::FlowAdvance {
+        &Request::ViewAdvance {
             pos: origin,
             dy: chapters[0].height,
         },
     ) {
-        Response::FlowPosition(Some(pos)) => {
+        Response::ViewPosition(Some(pos)) => {
             if chapters.len() > 1 {
                 assert_eq!(pos.spine, 1);
                 assert!(pos.y.abs() < 0.01);
@@ -383,13 +383,13 @@ fn flow_requests_round_trip() {
                 assert!((pos.y - chapters[0].height).abs() < 0.01);
             }
         }
-        other => panic!("FlowAdvance 应回位置，实际 {other:?}"),
+        other => panic!("ViewAdvance 应回位置，实际 {other:?}"),
     }
 
     unsafe { eb_close(engine) };
     let bare = open();
     assert!(matches!(
-        call(bare, &Request::FlowTotalEstimate),
+        call(bare, &Request::ViewTotalEstimate),
         Response::Error(_)
     ));
     unsafe { eb_close(bare) };

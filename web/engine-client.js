@@ -159,6 +159,9 @@ export function createEngine(options = {}) {
     layout(params) {
       return send("layout", params).then(pages);
     },
+    contentHeight() {
+      return send("contentHeight", {});
+    },
     pageMeta() {
       return send("pageMeta", {}).then(pages);
     },
@@ -170,46 +173,52 @@ export function createEngine(options = {}) {
       return image(await send("bitmap", { page, dpr, ink, paper, bold }));
     },
     /** 建立连续流会话；返回章数。参数与 `layout` 同形。 */
-    flowBegin(params) {
-      return send("flowBegin", params);
+    viewBegin(params) {
+      return send("viewBegin", params);
     },
     /** 一章的实测高度：`{spine,ok,height,estimated}`。 */
-    flowChapter(spine) {
-      return send("flowChapter", { spine });
+    viewChapter(spine) {
+      return send("viewChapter", { spine });
     },
     /** 滚动条用的全书估计总高；没有 flow 会话时为 -1。 */
-    flowTotalEstimate() {
-      return send("flowTotalEstimate", {});
+    viewTotalEstimate() {
+      return send("viewTotalEstimate", {});
     },
-    flowProgress(spine, y) {
-      return send("flowProgress", { spine, y });
+    viewProgress(spine, y) {
+      return send("viewProgress", { spine, y });
     },
     /** 连续流一屏：返回 `ImageData`，与 `bitmap` 同形。 */
-    async flowTile(spine, y, height, dpr, ink = 0, paper = 0, bold = false) {
+    async viewTile(spine, y, height, dpr, ink = 0, paper = 0, bold = false) {
       return image(
-        await send("flowTile", { spine, y, height, dpr, ink, paper, bold }),
+        await send("viewTile", { spine, y, height, dpr, ink, paper, bold }),
       );
     },
-    flowHit(spine, y, x, viewportY) {
-      return send("flowHit", { spine, y, x, viewportY });
+    viewHit(spine, y, x, viewportY) {
+      return send("viewHit", { spine, y, x, viewportY });
     },
-    flowNormalize(spine, y) {
-      return send("flowNormalize", { spine, y });
+    viewLinkAt(spine, y, x, viewportY) {
+      return send("viewLinkAt", { spine, y, x, viewportY });
     },
-    flowAdvance(spine, y, dy) {
-      return send("flowAdvance", { spine, y, dy });
+    viewSelection(spine, a, b) {
+      return send("viewSelection", { spine, a, b });
     },
-    flowPosAtOffset(offset) {
-      return send("flowPosAtOffset", { offset });
+    viewNormalize(spine, y) {
+      return send("viewNormalize", { spine, y });
     },
-    flowLine(spine, line) {
-      return send("flowLine", { spine, line });
+    viewAdvance(spine, y, dy) {
+      return send("viewAdvance", { spine, y, dy });
     },
-    flowAnchor(spine, fragment) {
-      return send("flowAnchor", { spine, fragment });
+    viewPosAtOffset(offset) {
+      return send("viewPosAtOffset", { offset });
     },
-    flowPrefetch(spine, y, height, dpr) {
-      return send("flowPrefetch", { spine, y, height, dpr });
+    viewLine(spine, line) {
+      return send("viewLine", { spine, line });
+    },
+    viewAnchor(spine, fragment) {
+      return send("viewAnchor", { spine, fragment });
+    },
+    viewPrefetch(spine, y, height, dpr) {
+      return send("viewPrefetch", { spine, y, height, dpr });
     },
     hit(page, x, y) {
       return send("hit", { page, x, y });

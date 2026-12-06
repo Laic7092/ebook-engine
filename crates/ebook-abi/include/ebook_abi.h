@@ -53,25 +53,25 @@ extern "C" {
  *     if (eb_abi_version() != EB_ABI_VERSION) { 拒绝加载 }
  *
  * 只新增函数不算破坏性变更。 */
-#define EB_ABI_VERSION 5
+#define EB_ABI_VERSION 6
 
-/* `eb_plain_flow_tile` 的回值：画到一半宿主换了代（见
- * `eb_plain_flow_cancel`），这块位置已经没人要，未落盘。不当错误处理。 */
-#define EB_FLOW_CANCELLED (-3)
+/* `eb_plain_view_tile` 的回值：画到一半宿主换了代（见
+ * `eb_plain_view_cancel`），这块位置已经没人要，未落盘。不当错误处理。 */
+#define EB_VIEW_CANCELLED (-3)
 
 /* `eb_struct_size` 的 kind。宿主可用它做二次校验（头文件与库同源）。 */
 #define EB_STRUCT_PAGE_INFO 1
 #define EB_STRUCT_LOC 2
 #define EB_STRUCT_SELECTION_RECT 3
 #define EB_STRUCT_LINK 4
-#define EB_STRUCT_FLOW_POS 5
-#define EB_STRUCT_FLOW_CHAPTER 6
+#define EB_STRUCT_VIEW_POS 5
+#define EB_STRUCT_VIEW_CHAPTER 6
 #define EB_STRUCT_METADATA 7
 #define EB_STRUCT_IMAGE_INFO 8
 #define EB_STRUCT_LAYOUT_OPTIONS 9
-#define EB_STRUCT_FLOW_TILE_OPTIONS 10
+#define EB_STRUCT_VIEW_TILE_OPTIONS 10
 #define EB_STRUCT_SELECTION 11
-#define EB_STRUCT_FLOW_HIT 12
+#define EB_STRUCT_VIEW_HIT 12
 
 /* `eb_plain_capabilities` 的位。 */
 #define EB_CAP_EPUB 1u
@@ -136,6 +136,7 @@ uint8_t *eb_request(EbEngine *engine, const uint8_t *req, size_t len, size_t *ou
  * width/height 是内容盒（视口减留白），不含留白。 */
 typedef struct EbPageInfo {
   int32_t ok;        /* 1 有，0 没有 */
+  float start;       /* 页顶在章内流坐标里的位置 */
   float width;
   float height;
   float progress;    /* 本章内进度 0..1 */
@@ -179,27 +180,27 @@ typedef struct EbSelection {
 } EbSelection;
 
 /* 连续滚动的位置：章 + 章内流坐标（点）。 */
-typedef struct EbFlowPos {
+typedef struct EbViewPos {
   uint32_t spine;
   float y;
-} EbFlowPos;
+} EbViewPos;
 
 /* 连续滚动的一章。estimated == 0 时 height 是实测值。 */
-typedef struct EbFlowChapter {
+typedef struct EbViewChapter {
   int32_t ok;
   uint32_t spine;
   float height;
   int32_t estimated;   /* 1 估计值，0 实测值 */
-} EbFlowChapter;
+} EbViewChapter;
 
 /* 连续滚动的命中。ok == 0 表示没有命中。 */
-typedef struct EbFlowHit {
+typedef struct EbViewHit {
   int32_t ok;
   uint32_t spine;
   uint32_t line;       /* 全章行号 */
   uint32_t byte;       /* 行内字节偏移 */
   float y;             /* 该行行盒顶边在章内流坐标里的位置 */
-} EbFlowHit;
+} EbViewHit;
 
 /* 一次取齐的书目。字符串属于句柄，在 eb_plain_close 前一直有效。 */
 typedef struct EbMetadata {
@@ -255,20 +256,20 @@ typedef struct EbLayoutOptions {
 
 #define EB_LAYOUT_OPTIONS_VERSION 2
 
-/* 画一屏 flow。pos 是视口顶边，height 是视口高（点）。 */
-typedef struct EbFlowTileOptions {
+/* 画一屏 view。pos 是视口顶边，height 是视口高（点）。 */
+typedef struct EbViewTileOptions {
   uint32_t size;
   uint32_t version;
-  EbFlowPos pos;
+  EbViewPos pos;
   float height;        /* 视口高，点 */
   float scale;         /* 设备像素比 */
   uint32_t ink;        /* 0xRRGGBBAA；0 = 不修正 */
   uint32_t paper;      /* 0 = 白纸 */
   bool bold;
   bool skip_images;    /* 只画字，图片留纸色 */
-} EbFlowTileOptions;
+} EbViewTileOptions;
 
-#define EB_FLOW_TILE_OPTIONS_VERSION 1
+#define EB_VIEW_TILE_OPTIONS_VERSION 1
 
 
 /* 标量面的版本检查（与上面两个同义，只是给不用 postcard 面的宿主）。 */
@@ -304,9 +305,9 @@ uint64_t eb_plain_chapter_rev(EbEngine *engine, uint32_t spine);
  *
  * 键是书指纹 + 视口 + 样式 + 字体版本；键或章数不匹配时 read 返回 0。 */
 /* 写入字节数；-1 没有滚动会话/句柄错；-3 写失败。 */
-int32_t eb_plain_flow_index_write(EbEngine *engine, const char *path);
+int32_t eb_plain_view_index_write(EbEngine *engine, const char *path);
 /* 1 成功；0 不匹配/不可读；-1 句柄/参数错。 */
-int32_t eb_plain_flow_index_read(EbEngine *engine, const char *path);
+int32_t eb_plain_view_index_read(EbEngine *engine, const char *path);
 
 /* ---- 能力 ---- */
 
@@ -403,46 +404,46 @@ uint8_t *eb_plain_page_bytes(EbEngine *engine, uint32_t page, float scale, uint3
 
 
 
-/* ---- 连续滚动（flow）----
+/* ---- 连续滚动（view）----
  *
  * 位置是 (spine, y) 的章内坐标，不是全书 y。全书总高只用于滚动条，且明确
- * 是估计值。开始后所有 flow_* 调用都用 EbFlowPos；宿主不再维护“章节 top 表”。
+ * 是估计值。开始后所有 view_* 调用都用 EbViewPos；宿主不再维护“章节 top 表”。
  * 上下留白会被置 0（滚动容器自己留），左右保留。 */
 /* 开始滚动会话；回章节数（>= 0），出错为负。 */
-int32_t eb_plain_flow_begin(EbEngine *engine, const EbLayoutOptions *options);
-uint32_t eb_plain_flow_chapter_count(EbEngine *engine);
+int32_t eb_plain_view_begin(EbEngine *engine, const EbLayoutOptions *options);
+uint32_t eb_plain_view_chapter_count(EbEngine *engine);
 /* 实测一章的内容高度。ok == 0 表示下标越界或这一章排不出来。 */
-EbFlowChapter eb_plain_flow_chapter(EbEngine *engine, uint32_t spine);
+EbViewChapter eb_plain_view_chapter(EbEngine *engine, uint32_t spine);
 /* 估计一章的高度；不排版。 */
-EbFlowChapter eb_plain_flow_estimate(EbEngine *engine, uint32_t spine);
+EbViewChapter eb_plain_view_estimate(EbEngine *engine, uint32_t spine);
 /* 全书估计总高（滚动条 contentSize）；不排整本书。 */
-float eb_plain_flow_total_estimate(EbEngine *engine);
+float eb_plain_view_total_estimate(EbEngine *engine);
 /* 位置 + 步进（点）→ 新位置。 */
-EbFlowPos eb_plain_flow_advance(EbEngine *engine, EbFlowPos pos, float dy);
+EbViewPos eb_plain_view_advance(EbEngine *engine, EbViewPos pos, float dy);
 /* 行号 → 位置（行盒顶边）；spine == UINT32_MAX 表示没有。 */
-EbFlowPos eb_plain_flow_line(EbEngine *engine, uint32_t spine, uint32_t line);
+EbViewPos eb_plain_view_line(EbEngine *engine, uint32_t spine, uint32_t line);
 /* "#fragment" → 位置；spine == UINT32_MAX 表示没有。 */
-EbFlowPos eb_plain_flow_anchor(EbEngine *engine, uint32_t spine, const char *fragment);
+EbViewPos eb_plain_view_anchor(EbEngine *engine, uint32_t spine, const char *fragment);
 /* 位置 + 视口内点 → 原文位置。 */
-EbFlowHit eb_plain_flow_hit(EbEngine *engine, EbFlowPos pos, float x, float viewport_y);
+EbViewHit eb_plain_view_hit(EbEngine *engine, EbViewPos pos, float x, float viewport_y);
 /* 位置 → 全书进度 0..1（估计；只用于进度条）。 */
-float eb_plain_flow_progress(EbEngine *engine, EbFlowPos pos);
-/* 画一屏 flow，写成 EQP1。回 0 成功，-1 句柄/路径错，-2 画不出来，
- * EB_FLOW_CANCELLED 被取消（未落盘）。
+float eb_plain_view_progress(EbEngine *engine, EbViewPos pos);
+/* 画一屏 view，写成 EQP1。回 0 成功，-1 句柄/路径错，-2 画不出来，
+ * EB_VIEW_CANCELLED 被取消（未落盘）。
  *
  * 可以分两次画同一块：先 skip_images = true 上一次屏（只有字，几毫秒），
  * 再把图解码好、skip_images = false 重画一次。 */
-int32_t eb_plain_flow_tile(EbEngine *engine, const EbFlowTileOptions *options,
+int32_t eb_plain_view_tile(EbEngine *engine, const EbViewTileOptions *options,
                            const char *path);
 /* 同上，但把 EQP1 字节交给宿主；用 eb_free(ptr, *out_len) 释放。 */
-uint8_t *eb_plain_flow_tile_bytes(EbEngine *engine, const EbFlowTileOptions *options,
+uint8_t *eb_plain_view_tile_bytes(EbEngine *engine, const EbViewTileOptions *options,
                                   size_t *out_len);
 /* 画面换代：正在画的那一块在解下一张图之前停下。不取引擎锁。 */
-void eb_plain_flow_cancel(EbEngine *engine);
+void eb_plain_view_cancel(EbEngine *engine);
 
 /* 预热这一块里的图片：解码进缓存，不画。回这次真解了几张，-1 句柄/参数错。
  * 先 skip_images 画字，再在读者走到之前把图解掉，走到时那块只剩 blit。 */
-int32_t eb_plain_flow_prefetch(EbEngine *engine, EbFlowPos pos, float height, float scale);
+int32_t eb_plain_view_prefetch(EbEngine *engine, EbViewPos pos, float height, float scale);
 
 /* ---- 位置与交互 ---- */
 

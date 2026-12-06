@@ -5,7 +5,7 @@
 //! 2. `scale = n` 时坐标、边框、advance 与**字号**一起乘 n——字号是光栅化
 //!    入参，只有它变了，字形才是按设备像素渲染而不是被插值放大。
 
-use ebook_ir::{EdgesF, GlyphBitmap, ImageId, Op, RectF, Resources, Rgba8, Span, StyledDoc};
+use ebook_ir::{EdgesF, GlyphBitmap, ImageId, Op, RectF, Resources, Rgba8, StyledDoc};
 use ebook_layout::{layout, LayoutEnv, NoImageSizes, PageConstraint, StubMeasurer};
 use ebook_raster::RgbaSurface;
 use ebook_render::{paint, ScaledSurface};
@@ -54,12 +54,10 @@ fn ir() -> ebook_ir::LayoutResult {
     };
     let constraint = PageConstraint::new(20.0, 20.0).with_margin(EdgesF::all(0.0));
     let mut ir = layout(&doc, &env, &constraint);
-    let start = ir.display.ops.len() as u32;
     ir.display.ops.push(Op::Rect {
         rect: RectF::new(0.0, 0.0, 10.0, 10.0),
         color: Rgba8::new(0, 0, 0, 255),
     });
-    ir.pages[0].ops = Span::new(ir.pages[0].ops.start, start + 1);
     ir
 }
 

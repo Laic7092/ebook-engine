@@ -67,9 +67,6 @@ fn document_ir(text: &str) -> LayoutResult {
 
 fn append_op(ir: &mut LayoutResult, op: Op) {
     ir.display.ops.push(op);
-    if let Some(page) = ir.pages.last_mut() {
-        page.ops.len += 1;
-    }
 }
 
 fn first_run(ir: &LayoutResult) -> GlyphRun {
@@ -189,7 +186,6 @@ fn offscreen_ops_leave_the_canvas_white() {
     ir.display.glyphs.clear();
     ir.runs.lines.clear();
     ir.pages.truncate(1);
-    ir.pages[0].ops = ebook_ir::Span::EMPTY;
     ir.pages[0].lines = ebook_ir::Span::EMPTY;
 
     let ops = [
@@ -276,7 +272,6 @@ fn blank_ir() -> LayoutResult {
     ir.display.glyphs.clear();
     ir.runs.lines.clear();
     ir.pages.truncate(1);
-    ir.pages[0].ops = Span::EMPTY;
     ir.pages[0].lines = Span::EMPTY;
     ir
 }

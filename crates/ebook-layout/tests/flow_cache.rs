@@ -1,4 +1,4 @@
-//! 前段缓存（[`FlowCache`]）必须只省时间、不改输出。
+//! 前段缓存（[`BreakCache`]）必须只省时间、不改输出。
 //!
 //! 这一层的正确性只有一条判据：**同一份输入，走缓存与不走缓存的 IR 必须逐字节
 //! 相同**。分页依赖页高、断行只依赖宽度，所以「换页高」应当命中，「换宽度」
@@ -7,7 +7,8 @@
 use ebook_format::{open, MemorySource};
 use ebook_ir::{EdgesF, LayoutResult, StyledDoc};
 use ebook_layout::{
-    layout, FlowCache, Layout, LayoutEnv, LayoutOptions, NoImageSizes, PageConstraint, StubMeasurer,
+    layout, BreakCache, Layout, LayoutEnv, LayoutOptions, NoImageSizes, PageConstraint,
+    StubMeasurer,
 };
 
 const REV: u64 = 7;
@@ -39,7 +40,7 @@ fn cached(
     doc: &StyledDoc,
     c: &PageConstraint,
     opts: &LayoutOptions,
-    cache: &mut FlowCache,
+    cache: &mut BreakCache,
     rev: u64,
 ) -> LayoutResult {
     let env = LayoutEnv {
@@ -63,7 +64,7 @@ fn cached_output_matches_uncached() {
     let doc = chapter();
     let opts = LayoutOptions::default();
     let c = constraint(390.0, 760.0);
-    let mut cache = FlowCache::new();
+    let mut cache = BreakCache::new();
 
     let first = cached(&doc, &c, &opts, &mut cache, REV);
     assert_eq!(cache.misses(), 1, "第一次必然未命中");
@@ -80,7 +81,7 @@ fn cached_output_matches_uncached() {
 fn width_change_misses() {
     let doc = chapter();
     let opts = LayoutOptions::default();
-    let mut cache = FlowCache::new();
+    let mut cache = BreakCache::new();
 
     cached(&doc, &constraint(390.0, 760.0), &opts, &mut cache, REV);
     let wide = constraint(420.0, 760.0);
@@ -94,7 +95,7 @@ fn rev_change_misses() {
     let doc = chapter();
     let opts = LayoutOptions::default();
     let c = constraint(390.0, 760.0);
-    let mut cache = FlowCache::new();
+    let mut cache = BreakCache::new();
 
     cached(&doc, &c, &opts, &mut cache, REV);
     let result = cached(&doc, &c, &opts, &mut cache, REV + 1);
@@ -106,7 +107,7 @@ fn rev_change_misses() {
 fn line_budget_change_misses() {
     let doc = chapter();
     let c = constraint(390.0, 760.0);
-    let mut cache = FlowCache::new();
+    let mut cache = BreakCache::new();
 
     let opts = LayoutOptions::default();
     cached(&doc, &c, &opts, &mut cache, REV);
@@ -125,23 +126,21 @@ fn line_budget_change_misses() {
 }
 
 #[test]
-fn mode_switch_reuses_the_flow() {
+fn height_switch_reuses_the_flow() {
     let doc = chapter();
     let c = constraint(390.0, 760.0);
-    let mut cache = FlowCache::new();
+    let mut cache = BreakCache::new();
 
-    let paged = LayoutOptions::default();
-    let first = cached(&doc, &c, &paged, &mut cache, REV);
-
-    // 分页 ↔ 连续流只换分页策略，断行结果完全一样。
-    let flow = LayoutOptions::flow();
-    let second = cached(&doc, &c, &flow, &mut cache, REV);
-    assert_eq!(cache.hits(), 1, "换模式必须命中");
-    assert_bytes_equal(&second, &plain(&doc, &c, &flow), "换模式");
+    let opts = LayoutOptions::default();
+    let first = cached(&doc, &c, &opts, &mut cache, REV);
+    let taller = constraint(390.0, 900.0);
+    let second = cached(&doc, &taller, &opts, &mut cache, REV);
+    assert_eq!(cache.hits(), 1, "换页高必须命中");
+    assert_bytes_equal(&second, &plain(&doc, &taller, &opts), "换页高");
     assert_ne!(
         ebook_ir::codec::to_bytes(&first).unwrap(),
         ebook_ir::codec::to_bytes(&second).unwrap(),
-        "两种模式的页确实不同，命中的只是前段"
+        "页高变了，页切点应当不同；命中的只是流"
     );
 }
 
@@ -150,7 +149,7 @@ fn clear_forces_a_rerun() {
     let doc = chapter();
     let opts = LayoutOptions::default();
     let c = constraint(390.0, 760.0);
-    let mut cache = FlowCache::new();
+    let mut cache = BreakCache::new();
 
     cached(&doc, &c, &opts, &mut cache, REV);
     cache.clear();

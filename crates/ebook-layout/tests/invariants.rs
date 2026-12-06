@@ -24,18 +24,15 @@ fn pages_partition_ops_and_lines() {
     let result = ir(600.0, 800.0);
     assert!(!result.pages.is_empty());
 
-    let mut ops = 0u32;
     let mut lines = 0u32;
     for (i, page) in result.pages.iter().enumerate() {
         assert_eq!(page.index as usize, i);
-        assert_eq!(page.ops.start, ops);
         assert_eq!(page.lines.start, lines);
-        assert!(page.ops.len > 0);
-        ops += page.ops.len;
+        assert!(page.lines.len > 0);
         lines += page.lines.len;
     }
-    assert_eq!(ops as usize, result.display.ops.len());
     assert_eq!(lines as usize, result.runs.lines.len());
+    assert!(result.content_height > 0.0);
 }
 
 #[test]

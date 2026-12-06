@@ -213,11 +213,11 @@ fn a_different_profile_misses_the_store() {
 
 fn first_tile(engine: &mut Engine) -> ebook_reader::Bitmap {
     engine
-        .flow_begin(viewport(), Style::default())
-        .expect("flow_begin");
+        .view_begin(viewport(), Style::default())
+        .expect("view_begin");
     engine
-        .flow_tile(
-            ebook_reader::FlowPos { spine: 0, y: 0.0 },
+        .view_tile(
+            ebook_reader::ViewPos { spine: 0, y: 0.0 },
             800.0,
             1.0,
             0,
@@ -244,7 +244,7 @@ fn the_first_screen_survives_a_new_engine() {
     let cold = first_tile(&mut first);
     assert_eq!(cold.rgba, reference.rgba, "落盘的这一帧必须和现场排版一致");
     assert_eq!(store.ir_puts(), 1, "只该写一条前缀，不写整章");
-    assert!(!first.flow_complete(), "首帧之后整章还没排完");
+    assert!(!first.view_complete(), "首帧之后整章还没排完");
 
     let mut second = book(&font_bytes, Some(store.clone()));
     let warm = first_tile(&mut second);
@@ -267,11 +267,11 @@ fn a_taller_viewport_does_not_borrow_a_short_prefix() {
     let _ = first_tile(&mut short());
     let mut tall_engine = tall();
     tall_engine
-        .flow_begin(viewport(), Style::default())
+        .view_begin(viewport(), Style::default())
         .expect("flow");
     let tall_tile = tall_engine
-        .flow_tile(
-            ebook_reader::FlowPos { spine: 0, y: 0.0 },
+        .view_tile(
+            ebook_reader::ViewPos { spine: 0, y: 0.0 },
             1600.0,
             1.0,
             0,

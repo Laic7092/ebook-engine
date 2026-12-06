@@ -166,6 +166,8 @@ fn scale_fonts(doc: &mut ebook_ir::StyledDoc, scale: f32) {
 #[derive(Clone, Copy, Debug)]
 pub struct PageBox {
     pub index: u32,
+    /// 页顶在章内流坐标里的位置。宿主用 `(spine, start)` 表示分页位置。
+    pub start: f32,
     pub width: f32,
     pub height: f32,
     pub inset: EdgesF,
@@ -180,27 +182,27 @@ pub struct PageBox {
 /// 这是渲染、命中、锚点、书签唯一的位置类型。全书 `y` 只给滚动条/进度条，
 /// 不参与任何内容定位。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct FlowPos {
+pub struct ViewPos {
     pub spine: u32,
     pub y: f32,
 }
 
 /// 一章的内容高度与测量状态。
 #[derive(Clone, Copy, Debug)]
-pub struct FlowChapter {
+pub struct ViewChapter {
     /// 章节在 spine 里的下标。
     pub spine: u32,
     /// 真实内容高度（实测）；`estimated == true` 时是估计值。
     pub height: f32,
     /// 排版成功为 `true`；失败的章高度按 0 计，不会拖垮后面的章。
     pub ok: bool,
-    /// `true` 表示 `height` 还是估计值，宿主可以再调 `flow_chapter` 实测。
+    /// `true` 表示 `height` 还是估计值，宿主可以再调 `view_chapter` 实测。
     pub estimated: bool,
 }
 
 /// 全书高度索引的当前状态。只服务滚动条/进度条。
 #[derive(Clone, Copy, Debug)]
-pub struct FlowMetrics {
+pub struct ViewMetrics {
     /// 当前高度索引里的全书总高（实测 + 估计）。
     pub total_estimate: f32,
     /// 已经实测过的章数。
@@ -230,7 +232,7 @@ pub struct LocatorRange {
 
 /// 连续滚动的命中结果：章 + 章内位置。
 #[derive(Clone, Copy, Debug)]
-pub struct FlowHit {
+pub struct ViewHit {
     /// 落在哪个 spine 下标。
     pub spine: u32,
     /// 全章行号（不是页内行号）。
