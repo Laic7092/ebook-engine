@@ -1230,6 +1230,202 @@ pub extern "C" fn eb_plain_view_hit(
     })
 }
 
+/// 位置 + 视口内点 → 链接地址（`""` 没有）。分页与滚动共用。
+#[no_mangle]
+pub extern "C" fn eb_plain_view_link_at(
+    engine: *mut EbEngine,
+    pos: EbViewPos,
+    x: f32,
+    viewport_y: f32,
+) -> *const c_char {
+    let value = with_engine(engine, |core| {
+        core.view_link_at(
+            ebook_reader::ViewPos {
+                spine: pos.spine,
+                y: pos.y,
+            },
+            x,
+            viewport_y,
+        )
+    })
+    .and_then(Result::ok)
+    .flatten();
+    intern(engine, value.as_deref().unwrap_or(""))
+}
+
+/// 一章在统一视口里的页数；`0` 表示句柄无效或没有这一章。
+#[no_mangle]
+pub extern "C" fn eb_plain_view_page_count(engine: *mut EbEngine, spine: u32) -> u32 {
+    with_engine(engine, |core| {
+        core.view_chapter(spine as usize)
+            .ok()
+            .map(|_| core.page_count())
+    })
+    .flatten()
+    .unwrap_or(0)
+}
+
+/// 一章里一页的元数据（`start` 是页顶在章内流坐标里的位置）。
+#[no_mangle]
+pub extern "C" fn eb_plain_view_page_info(
+    engine: *mut EbEngine,
+    spine: u32,
+    page: u32,
+) -> EbPageInfo {
+    let none = EbPageInfo {
+        ok: 0,
+        start: 0.0,
+        width: 0.0,
+        height: 0.0,
+        progress: -1.0,
+    };
+    with_engine(engine, |core| {
+        core.view_chapter(spine as usize).ok()?;
+        core.page(page).map(|item| EbPageInfo {
+            ok: 1,
+            start: item.start,
+            width: item.width,
+            height: item.height,
+            progress: item.progress,
+        })
+    })
+    .flatten()
+    .unwrap_or(none)
+}
+
+/// 一章里一页的位图，同 `eb_plain_page_raw`。
+#[no_mangle]
+pub extern "C" fn eb_plain_view_page_raw(
+    engine: *mut EbEngine,
+    spine: u32,
+    page: u32,
+    scale: f32,
+    ink: u32,
+    paper: u32,
+    bold: bool,
+    path: *const c_char,
+) -> i32 {
+    guard(|| {
+        let Some(path) = c_path(path) else {
+            crate::set_last_error("位图路径为空");
+            return -1;
+        };
+        let bitmap = match with_engine(engine, |core| {
+            core.view_chapter(spine as usize)?;
+            core.bitmap(page, scale, ink, paper, bold)
+        }) {
+            Some(Ok(bitmap)) => bitmap,
+            Some(Err(error)) => {
+                crate::set_last_error(format!("{error:?}"));
+                return -2;
+            }
+            None => return -1,
+        };
+        write_raw(&path, &bitmap)
+    })
+}
+
+/// 两个章内行位置 → 选区；矩形是章内流坐标（`page` 字段恒为 0）。
+/// 端点顺序无所谓，库会规范化。快照归调用方，用完 `eb_plain_selection_free`。
+#[no_mangle]
+pub extern "C" fn eb_plain_view_selection(
+    engine: *mut EbEngine,
+    spine: u32,
+    a_line: u32,
+    a_byte: u32,
+    b_line: u32,
+    b_byte: u32,
+) -> *mut EbSelection {
+    guard_ptr(|| {
+        let location = |line, byte| ebook_reader::Location {
+            page: 0,
+            line,
+            byte,
+        };
+        let selection = with_engine(engine, |core| {
+            core.view_selection(
+                spine as usize,
+                location(a_line, a_byte),
+                location(b_line, b_byte),
+            )
+        });
+        let Some(selection) = selection else {
+            crate::set_last_error("句柄无效");
+            return std::ptr::null_mut();
+        };
+        let selection = match selection {
+            Ok(Some(selection)) => selection,
+            Ok(None) => {
+                crate::set_last_error("端点越界，或选区为空");
+                return std::ptr::null_mut();
+            }
+            Err(error) => {
+                crate::set_last_error(format!("{error:?}"));
+                return std::ptr::null_mut();
+            }
+        };
+        if selection.rects.is_empty() {
+            crate::set_last_error("端点越界，或选区为空");
+            return std::ptr::null_mut();
+        }
+        let endpoints = with_engine(engine, |core| {
+            let start = EbLoc {
+                page: selection.start.page as i32,
+                line: selection.start.line,
+                byte: selection.start.byte,
+                progress: core.progress(selection.start).unwrap_or(-1.0),
+            };
+            let end = EbLoc {
+                page: selection.end.page as i32,
+                line: selection.end.line,
+                byte: selection.end.byte,
+                progress: core.progress(selection.end).unwrap_or(-1.0),
+            };
+            (start, end)
+        })
+        .unwrap_or_else(|| {
+            (
+                EbLoc {
+                    page: -1,
+                    line: 0,
+                    byte: 0,
+                    progress: -1.0,
+                },
+                EbLoc {
+                    page: -1,
+                    line: 0,
+                    byte: 0,
+                    progress: -1.0,
+                },
+            )
+        });
+        let text = CString::new(selection.text.replace('\0', ""))
+            .unwrap_or_default()
+            .into_raw();
+        let rects: Vec<EbSelectionRect> = selection
+            .rects
+            .iter()
+            .map(|rect| EbSelectionRect {
+                ok: 1,
+                page: 0,
+                x: rect.rect.x,
+                y: rect.rect.y,
+                w: rect.rect.w,
+                h: rect.rect.h,
+            })
+            .collect();
+        let rect_count = rects.len() as u32;
+        let rects = Box::into_raw(rects.into_boxed_slice()) as *mut EbSelectionRect;
+        Box::into_raw(Box::new(EbSelection {
+            start: endpoints.0,
+            end: endpoints.1,
+            rect_count,
+            text,
+            rects,
+        }))
+    })
+}
+
 /// 位置 → 全书进度 0..=1（估计；只用于进度条）。
 #[no_mangle]
 pub extern "C" fn eb_plain_view_progress(engine: *mut EbEngine, pos: EbViewPos) -> f32 {

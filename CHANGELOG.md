@@ -2,6 +2,22 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.13.1] - 2026-12-06
+
+**标量面补上统一视口的交互。** 0.13.0 的 `view_hit` / `view_link_at` /
+`view_selection` 只在 Rust 与 postcard 面，C 宿主无法用同一套章内坐标做
+命中、链接和选区，只好退回「最近一次排版的那一章 + 页号」。
+
+### Added
+
+- `eb_plain_view_link_at(engine, pos, x, viewport_y)`：章内一点下的链接。
+- `eb_plain_view_selection(engine, spine, a_line, a_byte, b_line, b_byte)`：
+  章内两行之间的选区，矩形是章内流坐标（`page` 恒 0）。
+- `eb_plain_view_page_count` / `eb_plain_view_page_info`   / `eb_plain_view_page_raw`：按 `(spine, page)` 取页，不依赖
+  `eb_plain_last_spine` 的隐式状态。
+
+ABI 仍是 6：只新增函数，没有结构体或符号改名。
+
 ## [0.13.0] - 2026-12-06
 
 **统一视口。** 这是破坏性版本：分页与滚动不再有两种排版模型、两套位置、

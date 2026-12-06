@@ -876,6 +876,98 @@ fn view_session_is_cross_chapter_and_tile_rendering_works() {
 }
 
 #[test]
+fn view_page_and_interactions_are_chapter_local() {
+    let _guard = serial();
+    let Ok(bytes) = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/demo.epub"
+    )) else {
+        eprintln!("fixtures/demo.epub 不在，跳过 view page 测试");
+        return;
+    };
+    let engine = unsafe { eb_plain_open(bytes.as_ptr(), bytes.len(), c"demo.epub".as_ptr()) };
+    assert!(!engine.is_null());
+    assert_eq!(
+        view_begin(engine, 400.0, 700.0, 0.0, 24.0, 0.0, 24.0, 1.0, 1.0, 0.0, 0.0, 0),
+        2
+    );
+
+    // 页是统一视口的切点：同一章问页，不依赖「上次排了哪一章」。
+    let pages = eb_plain_view_page_count(engine, 1);
+    assert!(pages > 0, "第 1 章应有一页以上");
+    let first = eb_plain_view_page_info(engine, 1, 0);
+    assert_eq!(first.ok, 1);
+    assert_eq!(first.start, 0.0);
+    assert!(first.height > 0.0 && first.width > 0.0);
+    let second = eb_plain_view_page_info(engine, 1, 1);
+    if pages > 1 {
+        assert!((second.start - first.height).abs() < 0.01);
+    }
+    // 越界章/页是 0，不是崩溃。
+    assert_eq!(eb_plain_view_page_count(engine, 99), 0);
+    assert_eq!(eb_plain_view_page_info(engine, 99, 0).ok, 0);
+    assert_eq!(eb_plain_view_page_info(engine, 1, 99).ok, 0);
+
+    // 位图是这一页的视口，不是上一章的。
+    let path = std::env::temp_dir().join("eb-plain-view-page.eqp");
+    let c_path = CString::new(path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        eb_plain_view_page_raw(engine, 1, 0, 1.0, 0, 0, false, c_path.as_ptr()),
+        0
+    );
+    let on_disk = std::fs::read(&path).unwrap();
+    assert_eq!(&on_disk[..4], b"EQP1");
+    assert_eq!(u32::from_le_bytes(on_disk[4..8].try_into().unwrap()), 400);
+
+    // 命中给的是章内行号，选区矩形是章内流坐标（page 恒 0）。
+    let hit = eb_plain_view_hit(engine, EbViewPos { spine: 1, y: 1.0 }, 60.0, 20.0);
+    assert_eq!(hit.ok, 1);
+    assert_eq!(hit.spine, 1);
+    let selection_ptr = eb_plain_view_selection(engine, 1, hit.line, 0, hit.line, 1);
+    assert!(!selection_ptr.is_null(), "单字节选区不应为空");
+    let selection = unsafe { &*selection_ptr };
+    assert_eq!(selection.start.page, 0);
+    assert!(selection.rect_count > 0);
+    let rect = unsafe { &*selection.rects };
+    assert_eq!(rect.page, 0);
+    assert!(rect.y >= 0.0 && rect.y < 700.0, "rect y {}", rect.y);
+    assert!(!selection.text.is_null());
+    eb_plain_selection_free(selection_ptr);
+
+    // 没有链接的位置是 ""；不是空指针。
+    let link = eb_plain_view_link_at(engine, EbViewPos { spine: 1, y: 1.0 }, 2.0, 2.0);
+    assert!(!link.is_null());
+
+    let _ = std::fs::remove_file(&path);
+    eb_plain_close(engine);
+
+    // 空句柄：页数 0、选区空、链接空串、位图 -1。
+    assert_eq!(eb_plain_view_page_count(std::ptr::null_mut(), 0), 0);
+    assert_eq!(eb_plain_view_page_info(std::ptr::null_mut(), 0, 0).ok, 0);
+    assert!(eb_plain_view_selection(std::ptr::null_mut(), 0, 0, 0, 0, 0).is_null());
+    assert!(!eb_plain_view_link_at(
+        std::ptr::null_mut(),
+        EbViewPos { spine: 0, y: 0.0 },
+        0.0,
+        0.0
+    )
+    .is_null());
+    assert_eq!(
+        eb_plain_view_page_raw(
+            std::ptr::null_mut(),
+            0,
+            0,
+            1.0,
+            0,
+            0,
+            false,
+            c"x.eqp".as_ptr(),
+        ),
+        -1
+    );
+}
+
+#[test]
 fn view_requires_a_handle_and_a_book() {
     let _guard = serial();
     let pos = EbViewPos { spine: 0, y: 0.0 };

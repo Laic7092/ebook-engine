@@ -428,6 +428,22 @@ EbViewPos eb_plain_view_anchor(EbEngine *engine, uint32_t spine, const char *fra
 EbViewHit eb_plain_view_hit(EbEngine *engine, EbViewPos pos, float x, float viewport_y);
 /* 位置 → 全书进度 0..1（估计；只用于进度条）。 */
 float eb_plain_view_progress(EbEngine *engine, EbViewPos pos);
+/* 位置 + 视口内点 → 链接地址（"" 没有）。分页与滚动共用。 */
+const char *eb_plain_view_link_at(EbEngine *engine, EbViewPos pos, float x,
+                                  float viewport_y);
+/* 一章在统一视口里的页数；0 表示句柄无效或没有这一章。 */
+uint32_t eb_plain_view_page_count(EbEngine *engine, uint32_t spine);
+/* 一章里一页的元数据（start 是页顶在章内流坐标里的位置）。 */
+EbPageInfo eb_plain_view_page_info(EbEngine *engine, uint32_t spine, uint32_t page);
+/* 一章里一页的位图，同 eb_plain_page_raw。 */
+int32_t eb_plain_view_page_raw(EbEngine *engine, uint32_t spine, uint32_t page,
+                               float scale, uint32_t ink, uint32_t paper, bool bold,
+                               const char *path);
+/* 两个章内行位置 → 选区；矩形是章内流坐标（page 字段恒为 0）。
+ * 快照由 eb_plain_view_selection 分配，用完 eb_plain_selection_free。 */
+EbSelection *eb_plain_view_selection(EbEngine *engine, uint32_t spine,
+                                     uint32_t a_line, uint32_t a_byte,
+                                     uint32_t b_line, uint32_t b_byte);
 /* 画一屏 view，写成 EQP1。回 0 成功，-1 句柄/路径错，-2 画不出来，
  * EB_VIEW_CANCELLED 被取消（未落盘）。
  *
