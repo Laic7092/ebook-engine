@@ -2,6 +2,41 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.14.0] - 2026-12-06
+
+**删掉旧入口，ABI 直接升 v8。** 不保留兼容包装：宿主必须按新头文件重编。
+
+### Removed
+
+- Engine 的旧页 / `last` 入口：`layout`、`layout_block_window`、`blocks`、
+  `ir`、`spine`、`content_height`、`page_count`、`page`、`pages`、`bitmap`、
+  `hit`、`anchor_at`、`anchor_range`、`locate`、`locator_at`、
+  `locate_locator`、`locator_range`、`block_of_*`、`link_at`、`selection`、
+  `view_selection`、`view_selection_locator`、`progress`、`fragment_line`、
+  `resolve_link`、`images`、`image_full`。
+- C ABI：`eb_plain_layout`、`eb_plain_last_spine`、`eb_plain_page_*`、
+  `eb_plain_hit/progress/locator_*/locate/link_at/select/selection_free/
+  fragment_line/resolve_link`、`eb_plain_image_*`，以及 `EbSelection` /
+  `EbSelectionRect`。
+- postcard 面：`Layout` / `Bitmap` / `Hit` / `AnchorAt` / `Locate` /
+  `AnchorRange` / `Blocks` / `BlockWindow` / `LinkAt` / `Selection` /
+  `Progress` / `FragmentLine` / `ResolveLink` / `Pages` 请求与响应。
+- wasm 面：旧的 `eb_page_bitmap` / `eb_layout` / `eb_page_meta` /
+  `eb_hit` / `eb_selection` / `eb_progress` / `eb_fragment_line` /
+  `eb_resolve_link` / `eb_content_height` 导出。
+
+### Added
+
+- `Engine::view_images(spine)` / `view_image_full(spine, id)`。
+- `Engine::view_resolve_link(spine, href)`。
+- `Engine::view_fragment_line(spine, fragment)`。
+- C ABI：`eb_plain_view_image_*`、`eb_plain_view_resolve_link`。
+- `EB_ABI_VERSION` / `eb_abi_version()` = 8。
+
+### Changed
+
+- 旧入口的测试改成 view 会话测试；`blocks` / 旧页 / 旧 locator 测试删除。
+
 ## [0.13.3] - 2026-12-06
 
 **把宿主还在自己算的几何收回引擎。** 只做加法与内部重构：没有删导出、没有

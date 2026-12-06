@@ -283,7 +283,13 @@ export function decodeSelection(input) {
   const rects = Array.isArray(value.rects) ? value.rects : [];
   const out = [];
   for (const rect of rects) {
-    if (!Number.isInteger(rect.page) || rect.page < 0) {
+    // 连续流选区给的是章内矩形 + `spine`；分页投影给的是 `page`。
+    const page = Number.isInteger(rect.page)
+      ? rect.page
+      : Number.isInteger(rect.spine) && rect.spine >= 0
+        ? 0
+        : NaN;
+    if (!Number.isInteger(page) || page < 0) {
       throw new Error(`selection: bad page ${rect.page}`);
     }
     for (const key of ["x", "y", "w", "h"]) {
@@ -294,14 +300,13 @@ export function decodeSelection(input) {
     if (rect.w < 0 || rect.h < 0) {
       throw new Error("selection: negative rect");
     }
-    out.push({ page: rect.page, x: rect.x, y: rect.y, w: rect.w, h: rect.h });
+    out.push({ page, x: rect.x, y: rect.y, w: rect.w, h: rect.h });
   }
-  const start = value.start === undefined || value.start === null
-    ? null
-    : readLocation(value.start, "selection start");
-  const end = value.end === undefined || value.end === null
-    ? null
-    : readLocation(value.end, "selection end");
+  // 稳定端点（spine/node/offset）不是页内位置，UI 不用；只保留旧的分页端点。
+  const pagePoint = (point, what) =>
+    !point || !Number.isInteger(point.page) ? null : readLocation(point, what);
+  const start = pagePoint(value.start, "selection start");
+  const end = pagePoint(value.end, "selection end");
   return { start, end, rects: out, text: typeof value.text === "string" ? value.text : "" };
 }
 

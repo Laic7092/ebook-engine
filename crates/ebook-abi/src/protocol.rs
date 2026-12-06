@@ -4,7 +4,6 @@
 //! 没有 JSON、没有"当前书"这种隐含状态：除了书本身，每次调用都把参数带全。
 //! 这样调用方不需要维护"我上次设置的 viewport 是什么"。
 
-use ebook_reader::{Anchor, AnchorRange, BlockBox};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -29,13 +28,6 @@ pub struct Style {
     pub letter_px: f32,
     pub word_px: f32,
     pub align: u32,
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct Loc {
-    pub page: u32,
-    pub line: u32,
-    pub byte: u32,
 }
 
 /// 连续滚动的位置：章 + 章内流坐标。
@@ -70,17 +62,8 @@ pub struct ViewHit {
     pub line: u32,
     pub byte: u32,
     pub y: f32,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Page {
-    pub index: u32,
-    pub width: f32,
-    pub height: f32,
-    pub insets: Insets,
-    pub line_from: u32,
-    pub line_len: u32,
-    pub progress: f32,
+    pub node: u32,
+    pub offset: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -139,23 +122,6 @@ pub struct Link {
     pub external: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SelectionRect {
-    pub page: u32,
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Selection {
-    pub start: Loc,
-    pub end: Loc,
-    pub rects: Vec<SelectionRect>,
-    pub text: String,
-}
-
 /// 全文搜索的一条命中。`node + offset` 可以直接喂给 `Locate` 的底层
 /// `Locator`；`chapter` 是目录里的章名。
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -182,67 +148,6 @@ pub struct SearchResults {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Request {
-    /// 一次调用里带全排版参数：ABI 层不保存 viewport/style。
-    Layout {
-        spine: u32,
-        viewport: Viewport,
-        style: Style,
-    },
-    Bitmap {
-        page: u32,
-        scale: f32,
-        ink: u32,
-        paper: u32,
-        bold: bool,
-    },
-    Hit {
-        page: u32,
-        x: f32,
-        y: f32,
-    },
-    /// 页内点 → 不依赖像素的原文锚点（章 + DOM 路径 + 字节偏移）。
-    AnchorAt {
-        page: u32,
-        x: f32,
-        y: f32,
-    },
-    /// 稳定锚点 → 当前排版里的页/行/字节。
-    Locate {
-        anchor: Anchor,
-    },
-    /// 两个页内位置 → 稳定区间。
-    AnchorRange {
-        a: Loc,
-        b: Loc,
-    },
-    /// 最近一次排版的块表。
-    Blocks,
-    /// 只排一章里的一个块窗口（`from..=to` 的文档节点子树）。
-    BlockWindow {
-        spine: u32,
-        from: u32,
-        to: u32,
-        viewport: Viewport,
-        style: Style,
-    },
-    LinkAt {
-        page: u32,
-        x: f32,
-        y: f32,
-    },
-    Selection {
-        a: Loc,
-        b: Loc,
-    },
-    Progress {
-        loc: Loc,
-    },
-    FragmentLine {
-        fragment: String,
-    },
-    ResolveLink {
-        href: String,
-    },
     RegisterFont {
         bytes: Vec<u8>,
     },
@@ -252,7 +157,6 @@ pub enum Request {
     BaseFontSize,
     Metadata,
     Toc,
-    Pages,
     Limits {
         max_page_pixels: u64,
         image_cache_bytes: u32,
@@ -337,6 +241,11 @@ pub enum Request {
     ViewProgress {
         pos: ViewPos,
     },
+    /// 在 `spine` 章的上下文里解析书内链接。
+    ViewResolveLink {
+        spine: u32,
+        href: String,
+    },
     /// 阅读顺序（manifest 过滤后的线性项）。
     Spine,
     /// 书内嵌字体面。
@@ -356,20 +265,11 @@ pub enum Response {
     Pong,
     Metadata(Metadata),
     Toc(Vec<TocEntry>),
-    Pages(Vec<Page>),
     Bitmap {
         width: u32,
         height: u32,
         rgba: Vec<u8>,
     },
-    Hit(Option<Loc>),
-    Anchor(Option<Anchor>),
-    AnchorRange(Option<AnchorRange>),
-    Blocks(Vec<BlockBox>),
-    Link(Option<String>),
-    Selection(Option<Selection>),
-    Progress(Option<f32>),
-    Line(Option<u32>),
     Target(Option<Link>),
     Font(u32),
     Number(f32),

@@ -71,64 +71,6 @@ pub fn eb_font_count() -> u32 {
     crate::font_count()
 }
 
-/// 当前章整页 RGBA（8 字节头 + `w*h*4`），由引擎自己光栅化。
-/// 头部与参数含义见 `crate::page_bitmap`；页号越界/未排版返回空数组。
-#[cfg(feature = "epub")]
-#[wasm_bindgen]
-pub fn eb_page_bitmap(page: u32, scale: f32, ink: u32, paper: u32, bold: bool) -> Vec<u8> {
-    crate::page_bitmap(page, scale, ink, paper, bold)
-}
-
-#[cfg(feature = "epub")]
-#[wasm_bindgen(js_name = "eb_layout")]
-pub fn eb_layout_book(spine: u32, width: f32, height: f32, margin: f32) -> Vec<u8> {
-    crate::layout_cached(spine, width, height, margin)
-}
-
-#[cfg(feature = "epub")]
-#[wasm_bindgen(js_name = "eb_layout_insets")]
-#[allow(clippy::too_many_arguments)]
-pub fn eb_layout_book_insets(
-    spine: u32,
-    width: f32,
-    height: f32,
-    left: f32,
-    right: f32,
-    top: f32,
-    bottom: f32,
-    font_scale: f32,
-) -> Vec<u8> {
-    crate::layout_cached_insets(spine, width, height, left, right, top, bottom, font_scale)
-}
-
-#[cfg(feature = "epub")]
-#[wasm_bindgen(js_name = "eb_layout_style")]
-#[allow(clippy::too_many_arguments)]
-pub fn eb_layout_book_style(
-    spine: u32,
-    width: f32,
-    height: f32,
-    left: f32,
-    right: f32,
-    top: f32,
-    bottom: f32,
-    font_scale: f32,
-    line_scale: f32,
-    letter_px: f32,
-    align: u32,
-) -> Vec<u8> {
-    crate::layout_cached_style(
-        spine, width, height, left, right, top, bottom, font_scale, line_scale, letter_px, align,
-    )
-}
-
-/// 页级元数据（`[count] + 每页 9 个 f32`）。宿主不解析 IR 就能翻页。
-#[cfg(feature = "epub")]
-#[wasm_bindgen]
-pub fn eb_page_meta() -> Vec<u8> {
-    crate::page_meta()
-}
-
 /// 当前书第一章根节点的字号，宿主用它把“字号 18px”换算成缩放比例。
 #[cfg(feature = "epub")]
 #[wasm_bindgen]
@@ -142,55 +84,9 @@ pub fn eb_layout_text_named(text: &str, width: f32, height: f32, margin: f32) ->
     crate::layout_text(text, width, height, margin)
 }
 
-#[cfg(feature = "epub")]
-#[wasm_bindgen]
-pub fn eb_layout_chapter(
-    bytes: &[u8],
-    name: &str,
-    spine: usize,
-    width: f32,
-    height: f32,
-    margin: f32,
-) -> Vec<u8> {
-    crate::layout_chapter(bytes, name, spine, width, height, margin)
-}
-
 #[wasm_bindgen]
 pub fn eb_version() -> u32 {
     (ebook_ir::IR_VERSION.major as u32) << 16 | ebook_ir::IR_VERSION.minor as u32
-}
-
-// 交互查询：都作用在最近一次 `eb_layout*` 的 IR 上，返回 JSON（与 `protocol.rs`
-// 同一套"明确字段"约定），JS 侧由 `decode.js` 解析。
-#[cfg(feature = "epub")]
-#[wasm_bindgen]
-pub fn eb_hit(page: u32, x: f32, y: f32) -> String {
-    crate::hit_json(page, x, y)
-}
-
-#[cfg(feature = "epub")]
-#[wasm_bindgen]
-pub fn eb_link_at(page: u32, x: f32, y: f32) -> String {
-    crate::link_at_json(page, x, y)
-}
-
-#[cfg(feature = "epub")]
-#[wasm_bindgen]
-pub fn eb_selection(
-    a_page: u32,
-    a_line: u32,
-    a_byte: u32,
-    b_page: u32,
-    b_line: u32,
-    b_byte: u32,
-) -> String {
-    crate::selection_json(a_page, a_line, a_byte, b_page, b_line, b_byte)
-}
-
-#[cfg(feature = "epub")]
-#[wasm_bindgen]
-pub fn eb_progress(page: u32, line: u32, byte: u32) -> String {
-    crate::progress_json(page, line, byte)
 }
 
 // ---- 资源、目录与跳转 ------------------------------------------------------
@@ -201,13 +97,6 @@ pub fn eb_progress(page: u32, line: u32, byte: u32) -> String {
 #[wasm_bindgen]
 pub fn eb_toc() -> String {
     crate::toc_json()
-}
-
-/// 当前章节的 `#fragment` → 行号（`u32::MAX` = 没有这个锚点）。
-#[cfg(feature = "epub")]
-#[wasm_bindgen]
-pub fn eb_fragment_line(fragment: &str) -> u32 {
-    crate::fragment_line(fragment)
 }
 
 /// 全书全文搜索：`{hits:[{spine,node,offset,end,chapter,before,text,after,...}],...}`。
@@ -221,17 +110,9 @@ pub fn eb_search(query: &str, limit: u32) -> String {
 /// 搜索命中（`node + offset`）→ 当前排版里的行号（`u32::MAX` = 定位不到）。
 /// 调用前必须先排版命中所在的章。
 #[cfg(feature = "epub")]
-#[cfg(feature = "epub")]
 #[wasm_bindgen]
 pub fn eb_search_locate(spine: u32, node: u32, offset: u32) -> u32 {
     crate::search_locate(spine, node, offset)
-}
-
-/// 按当前章节解析书内链接：`{target:{spine,fragment,external}}`。
-#[cfg(feature = "epub")]
-#[wasm_bindgen]
-pub fn eb_resolve_link(href: &str) -> String {
-    crate::resolve_link_json(href)
 }
 
 #[cfg(feature = "epub")]
@@ -277,11 +158,26 @@ pub fn eb_view_chapter(spine: u32) -> String {
     crate::view_chapter_json(spine)
 }
 
-/// 最近一次排版的章内内容总高。
+/// 一章的分页元数据；格式见 `crate::view_page_meta`。
 #[cfg(feature = "epub")]
 #[wasm_bindgen]
-pub fn eb_content_height() -> f32 {
-    crate::content_height()
+pub fn eb_view_page_meta(spine: u32) -> Vec<u8> {
+    crate::view_page_meta(spine)
+}
+
+/// 一章里一页的 RGBA：8 字节头（w,h）+ 像素。
+#[cfg(feature = "epub")]
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn eb_view_bitmap(
+    spine: u32,
+    page: u32,
+    scale: f32,
+    ink: u32,
+    paper: u32,
+    bold: bool,
+) -> Vec<u8> {
+    crate::view_bitmap(spine, page, scale, ink, paper, bold)
 }
 
 /// 全书估计总高（滚动条 contentSize）；-1 表示没有 view 会话。
@@ -368,4 +264,18 @@ pub fn eb_view_anchor(spine: u32, fragment: &str) -> String {
 #[wasm_bindgen]
 pub fn eb_view_prefetch(spine: u32, y: f32, height: f32, scale: f32) -> u32 {
     crate::view_prefetch(spine, y, height, scale)
+}
+
+/// 在 `spine` 章的上下文里解析链接。
+#[cfg(feature = "epub")]
+#[wasm_bindgen]
+pub fn eb_view_resolve_link(spine: u32, href: &str) -> String {
+    crate::view_resolve_link_json(spine, href)
+}
+
+/// `#fragment` → 行号；`u32::MAX` 表示没有。
+#[cfg(feature = "epub")]
+#[wasm_bindgen]
+pub fn eb_view_fragment_line(spine: u32, fragment: &str) -> u32 {
+    crate::view_fragment_line(spine, fragment)
 }

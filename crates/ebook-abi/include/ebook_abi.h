@@ -26,8 +26,8 @@
  *       * `eb_version` / `eb_plain_version`：进程生命周期
  *       * `eb_plain_last_error` / `eb_last_error`：只增不减，旧指针不会失效
  *       * 其余 `eb_plain_*` 字符串：存在句柄自己的池里，直到 `eb_plain_close`
- *   - **选区归调用方**：`eb_plain_select` 返回 `EbSelection *`，用完必须
- *     `eb_plain_selection_free`；快照之间互不覆盖。
+ *   - **选区归调用方**：`eb_plain_view_select` 返回 `EbViewSelection *`，用完必须
+ *     `eb_plain_view_selection_free`；快照之间互不覆盖。
  *   - **句柄是不透明指针**：`eb_open` / `eb_plain_open` 返回 `EbEngine *`，
  *     失败返回 NULL。句柄关闭后不得再使用；其余入口对 NULL 返回 0 / `-1` /
  *     空串 / `ok == 0` 的结构体，不 panic。
@@ -53,7 +53,7 @@ extern "C" {
  *     if (eb_abi_version() != EB_ABI_VERSION) { 拒绝加载 }
  *
  * 只新增函数不算破坏性变更。 */
-#define EB_ABI_VERSION 6
+#define EB_ABI_VERSION 8
 
 /* `eb_plain_view_tile` 的回值：画到一半宿主换了代（见
  * `eb_plain_view_cancel`），这块位置已经没人要，未落盘。不当错误处理。 */
@@ -62,7 +62,6 @@ extern "C" {
 /* `eb_struct_size` 的 kind。宿主可用它做二次校验（头文件与库同源）。 */
 #define EB_STRUCT_PAGE_INFO 1
 #define EB_STRUCT_LOC 2
-#define EB_STRUCT_SELECTION_RECT 3
 #define EB_STRUCT_LINK 4
 #define EB_STRUCT_VIEW_POS 5
 #define EB_STRUCT_VIEW_CHAPTER 6
@@ -70,8 +69,11 @@ extern "C" {
 #define EB_STRUCT_IMAGE_INFO 8
 #define EB_STRUCT_LAYOUT_OPTIONS 9
 #define EB_STRUCT_VIEW_TILE_OPTIONS 10
-#define EB_STRUCT_SELECTION 11
 #define EB_STRUCT_VIEW_HIT 12
+#define EB_STRUCT_LOCATOR 13
+#define EB_STRUCT_LOCATOR_RANGE 14
+#define EB_STRUCT_VIEW_SELECTION_RECT 15
+#define EB_STRUCT_VIEW_SELECTION 16
 
 /* `eb_plain_capabilities` 的位。 */
 #define EB_CAP_EPUB 1u
@@ -136,6 +138,7 @@ uint8_t *eb_request(EbEngine *engine, const uint8_t *req, size_t len, size_t *ou
  * width/height 是内容盒（视口减留白），不含留白。 */
 typedef struct EbPageInfo {
   int32_t ok;        /* 1 有，0 没有 */
+  uint32_t count;    /* 本章总页数 */
   float start;       /* 页顶在章内流坐标里的位置 */
   float width;
   float height;
@@ -150,16 +153,6 @@ typedef struct EbLoc {
   float progress;    /* 全书进度 0..1（-1 未知） */
 } EbLoc;
 
-/* 选区里的一块矩形。ok == 0 表示没有这一块。 */
-typedef struct EbSelectionRect {
-  int32_t ok;
-  uint32_t page;
-  float x;
-  float y;
-  float w;
-  float h;
-} EbSelectionRect;
-
 /* 链接解析结果。ok == 0 表示解不出。外部链接也算解出（external == 1）。
  * fragment 指向句柄字符串池（不带 '#'），在 eb_plain_close 前有效。 */
 typedef struct EbLink {
@@ -168,16 +161,6 @@ typedef struct EbLink {
   int32_t external;       /* 1 外部链接，0 书内 */
   const char *fragment;   /* 没有 fragment 时是空串 */
 } EbLink;
-
-/* 选区快照。由 eb_plain_select 分配，调用方必须 eb_plain_selection_free。
- * text / rects 归快照所有，不要单独 free。 */
-typedef struct EbSelection {
-  EbLoc start;
-  EbLoc end;
-  uint32_t rect_count;
-  const char *text;
-  const EbSelectionRect *rects;
-} EbSelection;
 
 /* 连续滚动的位置：章 + 章内流坐标（点）。 */
 typedef struct EbViewPos {
@@ -193,6 +176,40 @@ typedef struct EbViewChapter {
   int32_t estimated;   /* 1 估计值，0 实测值 */
 } EbViewChapter;
 
+/* 稳定位置：章 + 文本节点 + 节点内字节偏移。 */
+typedef struct EbLocator {
+  uint32_t spine;
+  uint32_t node;
+  uint32_t offset;
+} EbLocator;
+
+/* 稳定区间。ok == 0 表示两端没有都解出来。 */
+typedef struct EbLocatorRange {
+  int32_t ok;
+  EbLocator start;
+  EbLocator end;
+} EbLocatorRange;
+
+/* 跨章选区的一段矩形：spine 指明贴到哪一章，坐标是该章的章内流坐标。 */
+typedef struct EbViewSelectionRect {
+  uint32_t spine;
+  float x;
+  float y;
+  float w;
+  float h;
+} EbViewSelectionRect;
+
+/* 跨章选区快照：两个稳定端点 + 扁平矩形 + 原文。
+ * 由 eb_plain_view_select 分配，调用方必须 eb_plain_view_selection_free。 */
+typedef struct EbViewSelection {
+  int32_t ok;
+  EbLocator start;
+  EbLocator end;
+  const EbViewSelectionRect *rects;
+  uint32_t rect_count;
+  const char *text;
+} EbViewSelection;
+
 /* 连续滚动的命中。ok == 0 表示没有命中。 */
 typedef struct EbViewHit {
   int32_t ok;
@@ -200,6 +217,8 @@ typedef struct EbViewHit {
   uint32_t line;       /* 全章行号 */
   uint32_t byte;       /* 行内字节偏移 */
   float y;             /* 该行行盒顶边在章内流坐标里的位置 */
+  uint32_t node;       /* 稳定 locator：文本节点 */
+  uint32_t offset;     /* 稳定 locator：节点内字节偏移 */
 } EbViewHit;
 
 /* 一次取齐的书目。字符串属于句柄，在 eb_plain_close 前一直有效。 */
@@ -346,9 +365,6 @@ const char *eb_plain_spine_href(EbEngine *engine, uint32_t index);        /* 归
 const char *eb_plain_spine_id(EbEngine *engine, uint32_t index);          /* manifest id */
 const char *eb_plain_spine_media_type(EbEngine *engine, uint32_t index);
 int32_t eb_plain_spine_linear(EbEngine *engine, uint32_t index);          /* 1 在阅读顺序里 */
-/* 最近一次排版的章节下标（-1 没有）。 */
-int32_t eb_plain_last_spine(EbEngine *engine);
-
 /* ---- 目录（TOC）---- */
 
 uint32_t eb_plain_toc_count(EbEngine *engine);
@@ -367,42 +383,16 @@ int32_t eb_plain_register_font(EbEngine *engine, const uint8_t *bytes, size_t le
 int32_t eb_plain_register_font_face(EbEngine *engine, uint32_t index);
 uint32_t eb_plain_font_count(EbEngine *engine);
 
-/* ---- 排版 ---- */
-
-/* options 一次带全参数：ABI 不保存 viewport/style。
- * width/height 是视口（含留白），top/right/bottom/left 是留白，
- * font_scale/line_scale 是倍率，letter_px/word_px 是额外字距/词距（点），
- * align：0 原书、1 左、2 中、3 右、4 两端。
- * 0 好；-1 句柄/参数错；-2 排版失败（原因见 eb_plain_last_error）。 */
-int32_t eb_plain_layout(EbEngine *engine, const EbLayoutOptions *options);
-
-/* 排出来的页数。 */
-uint32_t eb_plain_page_count(EbEngine *engine);
-/* 一页的逻辑尺寸与本章进度。ok == 0 表示没有这一页。 */
-EbPageInfo eb_plain_page_info(EbEngine *engine, uint32_t page);
-
 /* ---- 像素 ----
  *
- * 位图可以写成 EQP1 文件（`_raw`），也可以直接返回 EQP1 字节（`_bytes`）：
+ * 位图格式（`_raw` 落盘、`_bytes` 返回）：
  *
  *   "EQP1" | u32le width | u32le height | width*height*4 bytes RGBA8
  *
  * 行优先，直通 alpha（非预乘）。`scale` 是设备像素比，`ink`/`paper` 是
  * 0xRRGGBBAA 主题色（0 = 不修正 / 白纸），`bold` 全局加粗。`ink` 只替换
  * 默认字色（正文主导色），书里显式写的链接色/强调色保留。
- * 位图覆盖整个视口（含留白），不是内容盒。
- * 写文件是原子的：先写 {path}.{pid}.{seq}.part 再 rename；宿主用「文件存在」
- * 判断可用时不会读到半张位图。
- * 返回：0 好，-1 句柄/路径错，-2 光栅化失败，-3 写文件失败。 */
-int32_t eb_plain_page_raw(EbEngine *engine, uint32_t page, float scale, uint32_t ink,
-                          uint32_t paper, bool bold, const char *path);
-/* 同上，但把 EQP1 字节交给宿主；用 eb_free(ptr, *out_len) 释放。 */
-uint8_t *eb_plain_page_bytes(EbEngine *engine, uint32_t page, float scale, uint32_t ink,
-                             uint32_t paper, bool bold, size_t *out_len);
-
-
-
-
+ */
 
 /* ---- 连续滚动（view）----
  *
@@ -444,6 +434,8 @@ float eb_plain_view_chapter_progress(EbEngine *engine, uint32_t spine, float y);
 /* 位置 + 视口内点 → 链接地址（"" 没有）。分页与滚动共用。 */
 const char *eb_plain_view_link_at(EbEngine *engine, EbViewPos pos, float x,
                                   float viewport_y);
+/* 在 `spine` 章的上下文里解析书内链接；ok == 0 表示解不出。 */
+EbLink eb_plain_view_resolve_link(EbEngine *engine, uint32_t spine, const char *href);
 /* 一章在统一视口里的页数；0 表示句柄无效或没有这一章。 */
 uint32_t eb_plain_view_page_count(EbEngine *engine, uint32_t spine);
 /* 一章里一页的元数据（start 是页顶在章内流坐标里的位置）。 */
@@ -451,20 +443,25 @@ EbPageInfo eb_plain_view_page_info(EbEngine *engine, uint32_t spine, uint32_t pa
 /* 章内流坐标 y 落在哪一页；y < 0 当 0，y >= 章高当最后一页，页边界
  * （y == start）属于该页。无章/失败返回 UINT32_MAX。 */
 uint32_t eb_plain_view_page_at(EbEngine *engine, uint32_t spine, float y);
-/* 一章里一页的位图，同 eb_plain_page_raw。 */
+/* 一章里一页的位图，格式见上面“像素”。 */
 int32_t eb_plain_view_page_raw(EbEngine *engine, uint32_t spine, uint32_t page,
                                float scale, uint32_t ink, uint32_t paper, bool bold,
                                const char *path);
-/* 两个章内行位置 → 选区；矩形是章内流坐标（page 字段恒为 0）。
- * 快照由 eb_plain_view_selection 分配，用完 eb_plain_selection_free。 */
-EbSelection *eb_plain_view_selection(EbEngine *engine, uint32_t spine,
-                                     uint32_t a_line, uint32_t a_byte,
-                                     uint32_t b_line, uint32_t b_byte);
-/* 两个引擎产出的 locator（spine:node:offset）→ 选区；矩形仍是章内流坐标。
- * 解析失败/不属于这一章返回 NULL，原因见 eb_plain_last_error。
- * 快照由 eb_plain_view_selection_locator 分配，用完 eb_plain_selection_free。 */
-EbSelection *eb_plain_view_selection_locator(EbEngine *engine, uint32_t spine,
-                                             const char *a, const char *b);
+/* 行号 + 行内字节 → 稳定 locator；spine == UINT32_MAX 表示没有。 */
+EbLocator eb_plain_view_locator(EbEngine *engine, uint32_t spine, uint32_t line,
+                                uint32_t byte);
+/* 稳定 locator → 当前排版里的行/字节；page == -1 表示解不出。 */
+EbLoc eb_plain_view_locate(EbEngine *engine, EbLocator locator);
+/* 两个行内位置 → 稳定区间；ok == 0 表示端点解不出。 */
+EbLocatorRange eb_plain_view_locator_range(EbEngine *engine, uint32_t spine,
+                                           EbLoc a, EbLoc b);
+/* 一行的原文；没有这一行时返回空串。指针属于句柄字符串池。 */
+const char *eb_plain_view_line_text(EbEngine *engine, uint32_t spine, uint32_t line);
+/* 两个稳定 locator → 跨章选区；NULL 表示端点越界/选区为空/句柄无效。
+ * 快照由 eb_plain_view_select 分配，用完 eb_plain_view_selection_free。 */
+EbViewSelection *eb_plain_view_select(EbEngine *engine, EbLocator a, EbLocator b);
+/* 释放 eb_plain_view_select 返回的快照。 */
+void eb_plain_view_selection_free(EbViewSelection *selection);
 /* 画一屏 view，写成 EQP1。回 0 成功，-1 句柄/路径错，-2 画不出来，
  * EB_VIEW_CANCELLED 被取消（未落盘）。
  *
@@ -486,36 +483,6 @@ void eb_plain_view_cancel(EbEngine *engine);
  * 已经在缓存里的图不重复解码，返回 0。 */
 int32_t eb_plain_view_prefetch(EbEngine *engine, EbViewPos pos, float height, float scale);
 
-/* ---- 位置与交互 ---- */
-
-/* 页内点（点坐标）→ 原文位置；page == -1 表示没有命中。 */
-EbLoc eb_plain_hit(EbEngine *engine, uint32_t page, float x, float y);
-/* 位置 → 全书进度 0..1（-1 未知）。 */
-float eb_plain_progress(EbEngine *engine, uint32_t page, uint32_t line, uint32_t byte);
-/* 稳定位置：spine:node:offset。重排/换字号后仍指向同一段原文。 */
-const char *eb_plain_locator_at(EbEngine *engine, uint32_t page, float x, float y);
-const char *eb_plain_locator_range(EbEngine *engine, uint32_t a_page, uint32_t a_line,
-                                   uint32_t a_byte, uint32_t b_page,
-                                   uint32_t b_line, uint32_t b_byte);
-EbLoc eb_plain_locate(EbEngine *engine, const char *locator);
-/* 页内点 → 链接地址（"" 没有）。 */
-const char *eb_plain_link_at(EbEngine *engine, uint32_t page, float x, float y);
-/* 当前章 "#fragment" 的行号；-1 本章没有这个锚点。 */
-int32_t eb_plain_fragment_line(EbEngine *engine, const char *fragment);
-
-/* 选区。端点按 (page, line, byte) 给，顺序无所谓（库会规范化）。
- * 成功返回快照指针，失败 NULL（原因见 eb_plain_last_error）。
- * 宿主用完必须 eb_plain_selection_free；快照之间互不覆盖。 */
-EbSelection *eb_plain_select(EbEngine *engine, uint32_t a_page, uint32_t a_line,
-                             uint32_t a_byte, uint32_t b_page, uint32_t b_line,
-                             uint32_t b_byte);
-/* 释放选区快照；NULL 安全，同一快照只能释放一次。 */
-void eb_plain_selection_free(EbSelection *selection);
-
-/* 在最近一次排版的那一章里解析书内链接。ok == 0 表示解不出。
- * fragment 就在返回值里，不带 '#'。 */
-EbLink eb_plain_resolve_link(EbEngine *engine, const char *href);
-
 /* 资源上限：单页像素与书级图片缓存（解码后的 RGBA 字节数）。
  * 默认 4096×4096 / 24 MiB。0 好，-1 句柄无效。 */
 int32_t eb_plain_set_limits(EbEngine *engine, uint64_t max_page_pixels, uint64_t image_cache_bytes);
@@ -528,16 +495,18 @@ uint64_t eb_plain_memory_bytes(EbEngine *engine);
 
 /* ---- 图片 ---- */
 
-/* 当前章图片数；下标就是 image_id。 */
-uint32_t eb_plain_image_count(EbEngine *engine);
+/* 一章的图片数；下标就是 image_id。 */
+uint32_t eb_plain_view_image_count(EbEngine *engine, uint32_t spine);
 /* 第 index 张图片的元数据；ok == 0 表示越界/没排版。 */
-EbImageInfo eb_plain_image_info(EbEngine *engine, uint32_t index);
+EbImageInfo eb_plain_view_image_info(EbEngine *engine, uint32_t spine, uint32_t index);
 
-/* 当前章一张图片的原分辨率 RGBA，写成 EQP1 文件（点击查看原图用）。
+/* 一章一张图片的原分辨率 RGBA，写成 EQP1 文件（点击查看原图用）。
  * 0 好，-1 图片不存在，-3 写失败。 */
-int32_t eb_plain_image_full_write(EbEngine *engine, uint32_t image_id, const char *path);
+int32_t eb_plain_view_image_full_write(EbEngine *engine, uint32_t spine,
+                                       uint32_t image_id, const char *path);
 /* 同上，但返回 EQP1 字节；用 eb_free(ptr, len) 释放。 */
-uint8_t *eb_plain_image_full_bytes(EbEngine *engine, uint32_t image_id, size_t *out_len);
+uint8_t *eb_plain_view_image_full_bytes(EbEngine *engine, uint32_t spine,
+                                        uint32_t image_id, size_t *out_len);
 
 #ifdef __cplusplus
 } /* extern "C" */

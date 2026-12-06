@@ -22,12 +22,9 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{LazyLock, Mutex};
 
 use ebook_reader::EdgesF;
-use ebook_reader::{Engine, Limits, Location, SelectionRect as CoreRect, Style, Viewport};
+use ebook_reader::{Engine, Limits, Style, Viewport};
 
-use protocol::{
-    Creator, FontFace, Insets, Link, Loc, Metadata, Page, Request, Response, Selection,
-    SelectionRect, SpineItem, TocEntry,
-};
+use protocol::{Creator, FontFace, Link, Metadata, Request, Response, SpineItem, TocEntry};
 
 /// `repr(C)` 结构体与函数签名的布局版本。
 ///
@@ -37,7 +34,7 @@ use protocol::{
 ///
 /// 只加新函数、新枚举变体不算破坏（句柄、缓冲区契约不变），但结构体加字段
 /// 一定算：C 是按偏移读的。
-pub const ABI_VERSION: u32 = 6;
+pub const ABI_VERSION: u32 = 8;
 
 /// 一块 view 画到一半，宿主换了代（`eb_plain_view_cancel`）：没人要它了，
 /// 不落盘。宿主不必当成错误，也不要重试同一块。
@@ -192,13 +189,12 @@ pub extern "C" fn eb_abi_version() -> u32 {
 }
 
 /// `repr(C)` 结构体的字节数，供宿主校验头文件与本库同源。`kind` 见头文件
-/// （1..11）；未知返回 0。
+/// （1..16）；未知返回 0。
 #[no_mangle]
 pub extern "C" fn eb_struct_size(kind: u32) -> usize {
     match kind {
         plain::EB_STRUCT_PAGE_INFO => std::mem::size_of::<plain::EbPageInfo>(),
         plain::EB_STRUCT_LOC => std::mem::size_of::<plain::EbLoc>(),
-        plain::EB_STRUCT_SELECTION_RECT => std::mem::size_of::<plain::EbSelectionRect>(),
         plain::EB_STRUCT_LINK => std::mem::size_of::<plain::EbLink>(),
         plain::EB_STRUCT_VIEW_POS => std::mem::size_of::<plain::EbViewPos>(),
         plain::EB_STRUCT_VIEW_CHAPTER => std::mem::size_of::<plain::EbViewChapter>(),
@@ -206,8 +202,11 @@ pub extern "C" fn eb_struct_size(kind: u32) -> usize {
         plain::EB_STRUCT_IMAGE_INFO => std::mem::size_of::<plain::EbImageInfo>(),
         plain::EB_STRUCT_LAYOUT_OPTIONS => std::mem::size_of::<plain::EbLayoutOptions>(),
         plain::EB_STRUCT_VIEW_TILE_OPTIONS => std::mem::size_of::<plain::EbViewTileOptions>(),
-        plain::EB_STRUCT_SELECTION => std::mem::size_of::<plain::EbSelection>(),
         plain::EB_STRUCT_VIEW_HIT => std::mem::size_of::<plain::EbViewHit>(),
+        plain::EB_STRUCT_LOCATOR => std::mem::size_of::<plain::EbLocator>(),
+        plain::EB_STRUCT_LOCATOR_RANGE => std::mem::size_of::<plain::EbLocatorRange>(),
+        plain::EB_STRUCT_VIEW_SELECTION_RECT => std::mem::size_of::<plain::EbViewSelectionRect>(),
+        plain::EB_STRUCT_VIEW_SELECTION => std::mem::size_of::<plain::EbViewSelection>(),
         _ => 0,
     }
 }
@@ -361,75 +360,6 @@ pub unsafe extern "C" fn eb_request(
 
 fn dispatch(engine: &mut Engine, request: Request) -> Response {
     match request {
-        Request::Layout {
-            spine,
-            viewport,
-            style,
-        } => {
-            let viewport = viewport_core(viewport);
-            let style = style_core(style);
-            match engine.layout(spine as usize, viewport, style) {
-                Ok(()) => Response::Pages(engine.pages().into_iter().map(page_wire).collect()),
-                Err(error) => Response::Error(error.to_string()),
-            }
-        }
-        Request::Bitmap {
-            page,
-            scale,
-            ink,
-            paper,
-            bold,
-        } => match engine.bitmap(page, scale, ink, paper, bold) {
-            Ok(bitmap) => Response::Bitmap {
-                width: bitmap.width,
-                height: bitmap.height,
-                rgba: bitmap.rgba,
-            },
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::Hit { page, x, y } => Response::Hit(engine.hit(page, x, y).map(loc_wire)),
-        Request::AnchorAt { page, x, y } => Response::Anchor(engine.anchor_at(page, x, y)),
-        Request::Locate { anchor } => Response::Hit(engine.locate(&anchor).map(loc_wire)),
-        Request::AnchorRange { a, b } => {
-            Response::AnchorRange(engine.anchor_range(loc_core(a), loc_core(b)))
-        }
-        Request::Blocks => Response::Blocks(engine.blocks().to_vec()),
-        Request::BlockWindow {
-            spine,
-            from,
-            to,
-            viewport,
-            style,
-        } => {
-            let viewport = viewport_core(viewport);
-            let style = style_core(style);
-            match engine.layout_block_window(spine as usize, from, to, viewport, style) {
-                Ok(()) => Response::Pages(engine.pages().into_iter().map(page_wire).collect()),
-                Err(error) => Response::Error(error.to_string()),
-            }
-        }
-        Request::LinkAt { page, x, y } => {
-            Response::Link(engine.link_at(page, x, y).map(str::to_string))
-        }
-        Request::Selection { a, b } => Response::Selection(
-            engine
-                .selection(loc_core(a), loc_core(b))
-                .map(|sel| Selection {
-                    start: loc_wire(sel.start),
-                    end: loc_wire(sel.end),
-                    rects: sel.rects.iter().map(rect_wire).collect(),
-                    text: sel.text,
-                }),
-        ),
-        Request::Progress { loc } => Response::Progress(engine.progress(loc_core(loc))),
-        Request::FragmentLine { fragment } => Response::Line(engine.fragment_line(&fragment)),
-        Request::ResolveLink { href } => {
-            Response::Target(engine.resolve_link(&href).map(|link| Link {
-                spine: link.spine as i32,
-                fragment: link.fragment,
-                external: link.external,
-            }))
-        }
         Request::ViewBegin { viewport, style } => {
             let viewport = viewport_core(viewport);
             let style = style_core(style);
@@ -536,6 +466,16 @@ fn dispatch(engine: &mut Engine, request: Request) -> Response {
             Ok(progress) => Response::Number(progress),
             Err(error) => Response::Error(error.to_string()),
         },
+        Request::ViewResolveLink { spine, href } => {
+            match engine.view_resolve_link(spine as usize, &href) {
+                Ok(target) => Response::Target(target.map(|link| Link {
+                    spine: link.spine as i32,
+                    fragment: link.fragment,
+                    external: link.external,
+                })),
+                Err(error) => Response::Error(error.to_string()),
+            }
+        }
         Request::AppendChapter { title, text } => match engine.append_chapter(&title, &text) {
             Ok(count) => Response::Count(count as u32),
             Err(error) => Response::Error(error.to_string()),
@@ -590,10 +530,6 @@ fn dispatch(engine: &mut Engine, request: Request) -> Response {
         Request::Spine => Response::Spine(spine_wire(engine)),
         Request::Fonts => Response::Fonts(fonts_wire(engine)),
         Request::Toc => Response::Toc(engine.toc().iter().map(toc_wire).collect()),
-        Request::Pages => {
-            // 排版结果没变时，宿主随时可以重新要页列表（例如换了窗口大小前的兜底）。
-            Response::Pages(engine.pages().into_iter().map(page_wire).collect())
-        }
         Request::Limits {
             max_page_pixels,
             image_cache_bytes,
@@ -663,49 +599,8 @@ fn view_hit_wire(hit: ebook_reader::ViewHit) -> protocol::ViewHit {
         line: hit.line,
         byte: hit.byte,
         y: hit.y,
-    }
-}
-
-fn loc_core(loc: Loc) -> Location {
-    Location {
-        page: loc.page,
-        line: loc.line,
-        byte: loc.byte,
-    }
-}
-
-fn loc_wire(loc: Location) -> Loc {
-    Loc {
-        page: loc.page,
-        line: loc.line,
-        byte: loc.byte,
-    }
-}
-
-fn page_wire(page: ebook_reader::PageBox) -> Page {
-    Page {
-        index: page.index,
-        width: page.width,
-        height: page.height,
-        insets: Insets {
-            top: page.inset.top,
-            right: page.inset.right,
-            bottom: page.inset.bottom,
-            left: page.inset.left,
-        },
-        line_from: page.line_from,
-        line_len: page.line_len,
-        progress: page.progress,
-    }
-}
-
-fn rect_wire(rect: &CoreRect) -> SelectionRect {
-    SelectionRect {
-        page: rect.page,
-        x: rect.rect.x,
-        y: rect.rect.y,
-        w: rect.rect.w,
-        h: rect.rect.h,
+        node: hit.locator.node,
+        offset: hit.locator.offset,
     }
 }
 

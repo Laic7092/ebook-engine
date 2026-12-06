@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 const HEADER: &str = include_str!("../include/ebook_abi.h");
 
 /// 头文件里声明可以出现的返回类型（声明行以它们开头）。
-const RETURN_TYPES: [&str; 20] = [
+const RETURN_TYPES: [&str; 21] = [
     "const char",
     "const uint8_t",
     "uint8_t",
@@ -25,14 +25,15 @@ const RETURN_TYPES: [&str; 20] = [
     "EbEngine",
     "EbPageInfo",
     "EbLoc",
-    "EbSelectionRect",
     "EbLink",
     "EbViewPos",
     "EbViewChapter",
     "EbViewHit",
     "EbMetadata",
     "EbImageInfo",
-    "EbSelection",
+    "EbLocator",
+    "EbLocatorRange",
+    "EbViewSelection",
 ];
 
 fn rust_symbols() -> BTreeSet<String> {
@@ -175,10 +176,6 @@ fn struct_sizes_match_the_header_kinds() {
         size_of::<ebook_abi::plain::EbLoc>()
     );
     assert_eq!(
-        ebook_abi::eb_struct_size(ebook_abi::plain::EB_STRUCT_SELECTION_RECT),
-        size_of::<ebook_abi::plain::EbSelectionRect>()
-    );
-    assert_eq!(
         ebook_abi::eb_struct_size(ebook_abi::plain::EB_STRUCT_LINK),
         size_of::<ebook_abi::plain::EbLink>()
     );
@@ -195,6 +192,22 @@ fn struct_sizes_match_the_header_kinds() {
         size_of::<ebook_abi::plain::EbViewHit>()
     );
     assert_eq!(
+        ebook_abi::eb_struct_size(ebook_abi::plain::EB_STRUCT_LOCATOR),
+        size_of::<ebook_abi::plain::EbLocator>()
+    );
+    assert_eq!(
+        ebook_abi::eb_struct_size(ebook_abi::plain::EB_STRUCT_LOCATOR_RANGE),
+        size_of::<ebook_abi::plain::EbLocatorRange>()
+    );
+    assert_eq!(
+        ebook_abi::eb_struct_size(ebook_abi::plain::EB_STRUCT_VIEW_SELECTION_RECT),
+        size_of::<ebook_abi::plain::EbViewSelectionRect>()
+    );
+    assert_eq!(
+        ebook_abi::eb_struct_size(ebook_abi::plain::EB_STRUCT_VIEW_SELECTION),
+        size_of::<ebook_abi::plain::EbViewSelection>()
+    );
+    assert_eq!(
         ebook_abi::eb_struct_size(ebook_abi::plain::EB_STRUCT_METADATA),
         size_of::<ebook_abi::plain::EbMetadata>()
     );
@@ -209,10 +222,6 @@ fn struct_sizes_match_the_header_kinds() {
     assert_eq!(
         ebook_abi::eb_struct_size(ebook_abi::plain::EB_STRUCT_VIEW_TILE_OPTIONS),
         size_of::<ebook_abi::plain::EbViewTileOptions>()
-    );
-    assert_eq!(
-        ebook_abi::eb_struct_size(ebook_abi::plain::EB_STRUCT_SELECTION),
-        size_of::<ebook_abi::plain::EbSelection>()
     );
     assert_eq!(ebook_abi::eb_struct_size(0), 0, "未知 kind 应为 0");
 }
@@ -235,7 +244,6 @@ fn header_compiles_and_agrees_with_rust_layout() {
 _Static_assert(EB_ABI_VERSION == {version}, "ABI version");
 _Static_assert(EB_STRUCT_PAGE_INFO == 1, "kind 1");
 _Static_assert(EB_STRUCT_LOC == 2, "kind 2");
-_Static_assert(EB_STRUCT_SELECTION_RECT == 3, "kind 3");
 _Static_assert(EB_STRUCT_LINK == 4, "kind 4");
 _Static_assert(EB_STRUCT_VIEW_POS == 5, "kind 5");
 _Static_assert(EB_STRUCT_VIEW_CHAPTER == 6, "kind 6");
@@ -243,8 +251,11 @@ _Static_assert(EB_STRUCT_METADATA == 7, "kind 7");
 _Static_assert(EB_STRUCT_IMAGE_INFO == 8, "kind 8");
 _Static_assert(EB_STRUCT_LAYOUT_OPTIONS == 9, "kind 9");
 _Static_assert(EB_STRUCT_VIEW_TILE_OPTIONS == 10, "kind 10");
-_Static_assert(EB_STRUCT_SELECTION == 11, "kind 11");
 _Static_assert(EB_STRUCT_VIEW_HIT == 12, "kind 12");
+_Static_assert(EB_STRUCT_LOCATOR == 13, "kind 13");
+_Static_assert(EB_STRUCT_LOCATOR_RANGE == 14, "kind 14");
+_Static_assert(EB_STRUCT_VIEW_SELECTION_RECT == 15, "kind 15");
+_Static_assert(EB_STRUCT_VIEW_SELECTION == 16, "kind 16");
 
 _Static_assert(sizeof(EbPageInfo) == {page_info}, "EbPageInfo");
 _Static_assert(sizeof(EbLoc) == {loc}, "EbLoc");
@@ -252,12 +263,14 @@ _Static_assert(sizeof(EbViewPos) == {view_pos}, "EbViewPos");
 _Static_assert(sizeof(EbViewChapter) == {view_chapter}, "EbViewChapter");
 _Static_assert(sizeof(EbViewHit) == {view_hit}, "EbViewHit");
 _Static_assert(sizeof(EbViewTileOptions) == {view_tile}, "EbViewTileOptions");
-_Static_assert(sizeof(EbSelectionRect) == {rect}, "EbSelectionRect");
 _Static_assert(sizeof(EbLink) == {link}, "EbLink");
 _Static_assert(sizeof(EbMetadata) == {metadata}, "EbMetadata");
 _Static_assert(sizeof(EbImageInfo) == {image_info}, "EbImageInfo");
 _Static_assert(sizeof(EbLayoutOptions) == {layout_options}, "EbLayoutOptions");
-_Static_assert(sizeof(EbSelection) == {selection}, "EbSelection");
+_Static_assert(sizeof(EbLocator) == {locator}, "EbLocator");
+_Static_assert(sizeof(EbLocatorRange) == {locator_range}, "EbLocatorRange");
+_Static_assert(sizeof(EbViewSelectionRect) == {selection_rect}, "EbViewSelectionRect");
+_Static_assert(sizeof(EbViewSelection) == {view_selection}, "EbViewSelection");
 
 _Static_assert(sizeof(float) == 4, "f32");
 _Static_assert(sizeof(uint64_t) == 8, "u64");
@@ -265,31 +278,32 @@ _Static_assert(sizeof(uint64_t) == 8, "u64");
 void probe_types(void) {{
   EbEngine *engine = eb_open((const uint8_t *)0, 0, (const char *)0);
   eb_close(engine);
-  EbPageInfo info = eb_plain_page_info((EbEngine *)0, 0);
-  EbLoc loc = eb_plain_hit((EbEngine *)0, 0, 0.0f, 0.0f);
-  EbSelection *selected = eb_plain_select((EbEngine *)0, 0, 0, 0, 0, 0, 0);
-  eb_plain_selection_free(selected);
-  EbLink link = eb_plain_resolve_link((EbEngine *)0, (const char *)0);
+  EbPageInfo info = eb_plain_view_page_info((EbEngine *)0, 0, 0);
   EbViewChapter chapter = eb_plain_view_chapter((EbEngine *)0, 0);
   EbViewPos pos = eb_plain_view_line((EbEngine *)0, 0, 0);
   EbViewHit hit = eb_plain_view_hit((EbEngine *)0, pos, 0.0f, 0.0f);
+  EbLocator locator = eb_plain_view_locator((EbEngine *)0, 0, 0, 0);
+  EbLoc resolved_loc = eb_plain_view_locate((EbEngine *)0, locator);
+  EbLocatorRange locator_range = eb_plain_view_locator_range((EbEngine *)0, 0, resolved_loc, resolved_loc);
+  const char *line_text = eb_plain_view_line_text((EbEngine *)0, 0, 0);
+  EbViewSelection *view_selection = eb_plain_view_select((EbEngine *)0, locator, locator);
+  eb_plain_view_selection_free(view_selection);
   EbMetadata meta = eb_plain_metadata((EbEngine *)0);
-  EbLayoutOptions layout = {{0}};
-  int32_t lay = eb_plain_layout((EbEngine *)0, &layout);
   EbViewTileOptions slice = {{0}};
   int32_t sl = eb_plain_view_tile((EbEngine *)0, &slice, (const char *)0);
-  (void)lay; (void)sl;
-  EbImageInfo image = eb_plain_image_info((EbEngine *)0, 0);
+  (void)sl;
+  EbImageInfo image = eb_plain_view_image_info((EbEngine *)0, 0, 0);
+  EbLink link = eb_plain_view_resolve_link((EbEngine *)0, 0, (const char *)0);
   size_t len = 0;
   uint8_t *bytes = eb_plain_view_tile_bytes((EbEngine *)0, &slice, &len);
-  (void)info; (void)loc; (void)link; (void)chapter; (void)hit;
-  (void)meta; (void)image; (void)bytes;
+  (void)info; (void)chapter; (void)hit;
+  (void)meta; (void)image; (void)bytes; (void)locator; (void)resolved_loc;
+  (void)locator_range; (void)line_text; (void)link; (void)view_selection;
 }}
 "#,
         version = version,
         page_info = size_of::<ebook_abi::plain::EbPageInfo>(),
         loc = size_of::<ebook_abi::plain::EbLoc>(),
-        rect = size_of::<ebook_abi::plain::EbSelectionRect>(),
         link = size_of::<ebook_abi::plain::EbLink>(),
         view_pos = size_of::<ebook_abi::plain::EbViewPos>(),
         view_chapter = size_of::<ebook_abi::plain::EbViewChapter>(),
@@ -298,7 +312,10 @@ void probe_types(void) {{
         metadata = size_of::<ebook_abi::plain::EbMetadata>(),
         image_info = size_of::<ebook_abi::plain::EbImageInfo>(),
         layout_options = size_of::<ebook_abi::plain::EbLayoutOptions>(),
-        selection = size_of::<ebook_abi::plain::EbSelection>(),
+        locator = size_of::<ebook_abi::plain::EbLocator>(),
+        locator_range = size_of::<ebook_abi::plain::EbLocatorRange>(),
+        selection_rect = size_of::<ebook_abi::plain::EbViewSelectionRect>(),
+        view_selection = size_of::<ebook_abi::plain::EbViewSelection>(),
     );
     std::fs::write(&probe, source).expect("写 probe.c");
 

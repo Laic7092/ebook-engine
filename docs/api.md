@@ -329,7 +329,7 @@ fn image_size(&self, id: ImageId) -> Option<SizeF>;
 `ResourceView` 不提供像素数据，只提供“固有尺寸”——真正的像素由渲染层的
 `Resources::image(id, target)` 取得，两层不交叉。`target` 是页面实际要画的
 设备像素尺寸；`ebook-reader` 会按它把大图降采样后缓存，点击查看原图时再走
-独立的 `Engine::image_full` / `eb_plain_image_full_write`。
+独立的 `Engine::view_image_full(spine, id)` / `eb_plain_view_image_full_write`。
 
 ### 4.4 `PageConstraint`
 
@@ -439,8 +439,7 @@ pub fn paint_view_part(
 - `paint_view_part` 把一章的 `[src_top, src_top + src_height)` 画到 surface 的
   `dst_top`；跨章由调用方按顺序调用多次。窗口外的 op 直接跳过，代价只跟
   窗口高有关，不跟章高有关。
-- 单章入口：`Engine::layout`；C ABI：`eb_plain_layout` +
-  `eb_plain_view_*`。
+- 单章入口：`Engine::view_chapter(spine)`；C ABI：`eb_plain_view_*`。
 
 #### 4.7.1 跨章连续流
 
@@ -462,7 +461,7 @@ engine.view_tile(pos, height, scale, ink, paper, bold)?;  // 可跨章的一屏
 engine.view_tile_size(height, scale)?;                    // → (width, height) 设备像素
 engine.view_tile_view(pos, height, scale, ink, paper, bold, opts)?;  // 同上，像素借给你
 engine.view_tile_into(pos, height, scale, ink, paper, bold, opts, canvas)?; // 画进你的缓冲
-engine.view_hit(pos, x, viewport_y)?;       // → { spine, line, byte, y }
+engine.view_hit(pos, x, viewport_y)?;       // → { spine, line, byte, y, locator }
 engine.view_line(spine, line)?;             // 行 → ViewPos（只量这一章）
 engine.view_anchor(spine, "#frag")?;        // 目录/链接 → ViewPos（只量这一章）
 engine.view_progress(pos)?;                 // 位置 → 0..1；不排整本
@@ -524,43 +523,29 @@ engine.view_prefetch(pos, height, scale)?;  // 预热图片，不画
 pub struct Locator { pub spine: u32, pub node: u32, pub offset: u32 }
 pub struct LocatorRange { pub start: Locator, pub end: Locator }
 
-engine.locator_at(page, x, y)?;         // 页内点 → 章 + 节点 + 字节
-engine.locate_locator(&locator)?;       // 稳定位置 → 当前页/行/字节
-engine.locator_range(a, b)?;            // 两个位置 → 稳定区间
-engine.block_of_locator(&locator)?;     // 稳定位置 → 块节点
-
-engine.anchor_at(page, x, y)?;          // 底层 Anchor（spine + DOM path + offset）
-engine.anchor_range(a, b)?;             // AnchorRange
-engine.locate(&anchor)?;                // Anchor → 当前页/行/字节
+engine.view_hit(pos, x, viewport_y)?;   // → ViewHit { spine,line,byte,y,locator }
+engine.view_locate(spine, &locator)?;   // locator → 当前行/字节
+engine.view_locator(spine, line, byte)?;// 行/字节 → locator
+engine.view_locator_range(spine, a, b)?;// 行内区间 → locator 区间
+engine.view_line_text(spine, line)?;    // 一行原文，长按选词用
+engine.view_select(&a, &b)?;            // 两个 locator → ViewSelection（可跨章）
 ```
+
+`ViewHit.locator` 是命中点对应的稳定位置，宿主不再“命中后再查一次”。
+`ViewSelection` 按章返回 `SelectionSegment { spine, start, end, rects, text }`；
+矩形是该章的章内流坐标，跨章选择时宿主按 `segment.spine` 贴到对应章。
 
 `Locator` 不依赖像素、页号或滚动值；章节内容变了用 `chapter_rev` 作废。
-C 面用不透明字符串 `spine:node:offset`（区间是 `a|b`）：
-`eb_plain_locator_at` / `_locator_range` / `_locate`；postcard 面是
-`Request::AnchorAt` / `Locate` / `AnchorRange`。
+`ViewPos` 是 `ViewSpec` 的投影，换字号/视口/字体后必须重算，**不要持久化**。
+C 面：`EbViewHit` 带 `node`/`offset`；`eb_plain_view_locator` / `_view_locate` /
+`_view_locator_range` / `_view_line_text` 是逐条查询；`eb_plain_view_select`
+返回 `EbViewSelection`（两个 `EbLocator` + 扁平 `EbViewSelectionRect` + 原文），
+用 `eb_plain_view_selection_free` 释放。
 
-块级单元由 `LayoutResult.blocks` 给出：
-
-```rust
-pub struct BlockBox {
-    pub node: NodeId,      // 稳定节点 id；Anchor 可折到它
-    pub rect: RectF,       // 这一块在流里的边框盒
-    pub anchor: Option<Anchor>,
-    pub lines: u32,        // 子树排出的行数
-    pub depth: u16,
-}
-```
-
-`engine.blocks()` 返回当前窗/整章的块表。只排一块（或一段连续块）用：
-
-```rust
-engine.layout_block_window(spine, from_node, to_node, viewport, style)?;
-```
-
-窗口外的块不进入 `flow`：不整形、不产生行和 op，坐标归一化到 0 附近；
-`pages` / `bitmap` / `hit` 都只看到这一窗。`from`/`to` 是文档节点 id，
-用 `block_of_locator` / `StyledDoc::block_of_anchor` 得到。内核入口是
-`LayoutOptions::window(from, to)`（`BlockWindow`），`BreakCache` 不参与窗口排版。
+块级单元仍在 `LayoutResult.blocks` 里（`BlockBox { node, rect, anchor, lines,
+depth }`），但 `Engine` 已不再暴露“按窗口排版”或“按 locator 找块”的入口。
+窗口排版只是内核的 `LayoutOptions::window(from, to)`（`BlockWindow`），不再
+是宿主 API；`BreakCache` 不参与窗口排版。
 
 ### 4.8 持久化缝 `Store`（`ebook-ir`）
 
@@ -773,7 +758,7 @@ impl Engine {
 - 索引按 `(spine, rev)` 缓存；流式书 `replace_chapter` 只失效该章。
 - 单章解析失败计入 `skipped`，其余章继续；空查询返回空结果，不扫任何章。
 - 命中不依赖字号、页高、滚动位置。宿主对 `hit.spine` 排版后，用
-  `Engine::locate_locator(&hit.range.start)` 得到当前页/行；`hit.range.end`
+  `Engine::view_locate(hit.spine, &hit.range.start)` 得到行/字节；`hit.range.end`
   可以用于高亮原文区间。
 - wasm 面：`eb_search(query, limit)` 返回 JSON，`eb_search_locate(node, offset)`
   返回当前排版里的行号（`u32::MAX` = 定位不到）。postcard ABI 是
@@ -921,12 +906,12 @@ trait Renderer {
 DPR 不进入 IR：`ScaledSurface` 装饰任何 `Surface`，把坐标、边框宽度、字形
 advance 与**字号**一起乘 `scale`，因此字形按设备像素光栅化，而不是画完再放大。
 `scale = 1` 与直接绘制逐字节相同（`crates/ebook-raster/tests/scale.rs`）。
-`eb_page_bitmap` 就是“`ScaledSurface` + `RgbaSurface` + `paint`”这三件套。
+`eb_view_bitmap` / `eb_view_tile` 就是“`ScaledSurface` + `RgbaSurface` + `paint`”这三件套。
 
 线程模型：wasm 实例只创建在 worker 里（`web/engine-worker.js`），主线程通过
 `web/engine-client.js` 发 RPC。开书/注册字体/排版/光栅/查询都在 worker 完成，
-回来的只有页元数据（`eb_page_meta`）、位图（`eb_page_bitmap`，`ArrayBuffer`
-`transfer`）与查询结果；IR 字节不过线程边界，主线程也不 import wasm。
+回来的只有页元数据（`eb_view_page_meta`）、位图（`eb_view_bitmap` / `eb_view_tile`，
+`ArrayBuffer` `transfer`）与查询结果；IR 字节不过线程边界，主线程也不 import wasm。
 
 ---
 
@@ -935,36 +920,41 @@ advance 与**字号**一起乘 `scale`，因此字形按设备像素光栅化，
 | 导出 | feature | 语义 |
 |---|---|---|
 | `eb_layout(text, w, h, margin)` | 默认 | 纯文本排版，返回 IR 字节 |
-| `eb_layout_text` | `epub` | 同上，命名避开同名导出 |
-| `eb_handle(bytes)` | 任意 | postcard 请求/响应（`Ping` / JSON 之外的二进制协议） |
+| `eb_layout_text(text, w, h, margin)` | `epub` | 同上，命名避开同名导出 |
+| `eb_handle(bytes)` | 任意 | postcard 请求/响应 |
 | `eb_open(bytes)` | `epub` | 打开 EPUB，返回书目 JSON 或 `{"error":...}` |
-| `eb_open_text(text, name)` | `epub` | 打开已解码的 TXT；按标题行分章，`name` 用于书名 |
+| `eb_open_text(text, name)` | `epub` | 打开已解码的 TXT；按标题行分章 |
 | `eb_open_file(bytes, name)` | `epub` | 按 ZIP 魔数自动选择 EPUB / TXT |
-| `eb_close_book()` | `epub` | 关掉当前书并回收它的字节；`eb_open*` 也会在开头自动释放上一本 |
-| `eb_layout_chapter(bytes, name, spine, w, h, margin)` | `epub` | 无缓存地排版一章 |
-| `eb_layout(spine, w, h, margin)` | `epub` | 排版已打开书籍的指定章 |
-| `eb_layout_insets(spine, w, h, left, right, top, bottom, font_scale)` | `epub` | 四边独立页边距 + 只缩放字号/行高；页面容器不变 |
-| `eb_layout_style(spine, w, h, left, right, top, bottom, font_scale, line_scale, letter_px, align)` | `epub` | 在四边页边距上再独立覆盖行距/字距/对齐；`align` 0=原书、1=左、2=中、3=右、4=两端 |
-| `eb_page_meta()` | `epub` | 页级元数据：`[count:u32]` + 每页 9 个 f32（`w,h,left,right,top,bottom,line_start,line_len,progress`）；宿主不解析 IR 就能翻页/画进度 |
-| `eb_fragment_line(fragment)` | `epub` | 当前章 `#fragment` 的行号，`u32::MAX` = 本章没有这个锚点 |
-| `eb_base_font_size()` | `epub` | 当前书首章根节点字号；宿主用它把 px 字号换算成缩放比例 |
-| `eb_font(bytes)` | `epub` | 注册字体，返回 id；失败 `u32::MAX` |
-| `eb_font_reset()` / `eb_font_count()` | `epub` | 字体槽管理 |
-| `eb_page_bitmap(page, scale, ink, paper, bold)` | `epub` | 引擎整页光栅：8 字节头（`w:u32, h:u32`）+ `w*h*4` RGBA；`scale` 是 DPR，`ink`/`paper` 是 `0xRRGGBBAA`（`0` = 不修正/白纸）；`ink` 只替换默认字色（作者显式 `color` 保留），`bold` 是全局加粗 |
-| `eb_hit(page, x, y)` | 任意 | 页内坐标命中：`{"location":{...}|null}` |
-| `eb_link_at(page, x, y)` | 任意 | 页内坐标上的链接：`{"href":"..."|"null"}` |
-| `eb_selection(a_page,a_line,a_byte,b_page,b_line,b_byte)` | 任意 | 选区：`{start,end,rects:[{page,rect}],text}` |
-| `eb_progress(page, line, byte)` | 任意 | 全书进度：`{"progress":0..1}` |
-| `eb_toc()` | 任意 | 目录：`[{label,spine,fragment,depth}]`，`spine` 可为 `null` |
-| `eb_search(query, limit)` | 任意 | 全书搜索：`{hits:[{spine,node,offset,end,chapter,before,text,after,ellipsis_before,ellipsis_after}],truncated,scanned,skipped}`；`limit == 0` 用默认上限 |
-| `eb_search_locate(node, offset)` | 任意 | 搜索命中 → 当前排版里的行号（`u32::MAX` = 定位不到）；调用前先排版命中章 |
-| `eb_resolve_link(href)` | 任意 | 在当前章上下文里解析书内链接：`{target:{spine,fragment,external}}` |
-| `eb_version()` | 任意 | `(major << 16) | minor` |
+| `eb_close_book()` | `epub` | 关掉当前书并回收它的字节 |
+| `eb_base_font_size()` | `epub` | 首章根节点字号 |
+| `eb_font(bytes)` / `eb_font_reset()` / `eb_font_count()` | `epub` | 字体槽 |
+| `eb_font_face(index)` / `eb_font_face_count()` / `eb_font_error()` | `epub` | 内嵌字体 |
+| `eb_toc()` | 任意 | 目录：`[{label,spine,fragment,depth}]` |
+| `eb_search(query, limit)` | 任意 | 全文搜索 |
+| `eb_search_locate(spine, node, offset)` | 任意 | 搜索命中 → 行号；`u32::MAX` = 定位不到 |
+| `eb_version()` | 任意 | `(major << 16) \| minor` |
+| `eb_last_error()` | 任意 | 最近一次错误 |
+| `eb_view_begin(w,h,left,right,top,bottom,font_scale,line_scale,letter_px,align)` | `epub` | 建立 view 会话；返回章数，负数为失败 |
+| `eb_view_chapter(spine)` | `epub` | 实测一章：`{spine,ok,height,estimated}` |
+| `eb_view_page_meta(spine)` | `epub` | `[count:u32]` + 每页 10 个 f32：`start,w,h,left,right,top,bottom,line_start,line_len,progress` |
+| `eb_view_bitmap(spine,page,scale,ink,paper,bold)` | `epub` | 一页：8 字节头（`w:u32,h:u32`）+ RGBA |
+| `eb_view_tile(spine,y,height,scale,ink,paper,bold)` | `epub` | 跨章一屏：8 字节头 + RGBA |
+| `eb_view_total_estimate()` | `epub` | 全书估计总高；-1 = 无会话 |
+| `eb_view_progress(spine,y)` | `epub` | 全书进度 0..1 |
+| `eb_view_hit(spine,y,x,viewport_y)` | `epub` | `{ok,spine,line,byte,y,node,offset}` |
+| `eb_view_link_at(spine,y,x,viewport_y)` | `epub` | `{href}` |
+| `eb_view_selection(spine,a_line,a_byte,b_line,b_byte)` | `epub` | `{start,end,rects:[{spine,x,y,w,h}],text}` |
+| `eb_view_line(spine,line)` | `epub` | 行 → `{spine,y}` |
+| `eb_view_anchor(spine,fragment)` | `epub` | 锚点 → `{spine,y}` |
+| `eb_view_normalize(spine,y)` | `epub` | 折回本章 |
+| `eb_view_advance(spine,y,dy)` | `epub` | 步进，可跨章 |
+| `eb_view_pos_at_offset(offset)` | `epub` | 滚动条 → `{spine,y}` |
+| `eb_view_prefetch(spine,y,height,scale)` | `epub` | 预热图片 |
+| `eb_view_resolve_link(spine,href)` | `epub` | `{target:{spine,fragment,external}}` |
+| `eb_view_fragment_line(spine,fragment)` | `epub` | 锚点 → 行号；`u32::MAX` = 没有 |
 
-`eb_hit` / `eb_link_at` / `eb_selection` / `eb_progress` 都作用在**最近一次**
-`eb_layout*` 产生的 IR 上（宿主需先排版再查询），坐标是页内坐标；返回值是
-JSON 字符串，字段与 `ebook_ir::Location` / `SelectionRect` 一一对应。没有加载过
-IR 或页号越界时返回 `null` 字段，不 panic。
+`eb_view_page_*` / `eb_view_bitmap` 是分页 UI 的投影；引擎内部仍然只有
+`(spine, y)` 和页切点。所有查询都显式带 `spine`，不读“上一次排版的是哪章”。
 
 JS 侧解码器是手写的，IR 版本、枚举 tag、字段顺序都见本文第 2、3 节。
 `web/pkg` 是构建产物，不提交；`web/build.sh` 与 `xtask app` 都会生成它。
@@ -979,11 +969,14 @@ JS 侧解码器是手写的，IR 版本、枚举 tag、字段顺序都见本文�
 并用 `_Static_assert` 对齐 Rust 侧的 `size_of`；头文件与 `pub extern "C" fn`
 的符号集合必须完全相等。
 
-### 9.1 两个面（ABI v5）
+### 9.1 两个面（ABI v8）
 
-`EB_ABI_VERSION` 已升到 5。v1 的整数句柄、进程级字符串环、13 参数
-`eb_plain_layout`、v4 的全书 `y` 与 `scroll_*` 都不再保留；宿主需要按新头文件
-重编。连续流的位置是 `EbViewPos { spine, y }`，全书总高只是滚动条估计值。
+`EB_ABI_VERSION` 已升到 8。v8 直接删除了旧页/`last` 入口：`eb_plain_layout`、
+`eb_plain_page_*`、`eb_plain_hit` / `progress` / `locator_*` / `locate` /
+`link_at` / `select` / `fragment_line` / `resolve_link`、`eb_plain_image_*`
+都不再导出。连续流的位置是
+`EbViewPos { spine, y }`，全书总高只是滚动条估计值。`EbViewHit` 带
+`node`/`offset`（命中即得稳定 locator），`EbPageInfo` 带 `count`（本章总页数）。
 
 | 面 | 入口 | 适合 |
 |---|---|---|
@@ -1006,12 +999,12 @@ JS 侧解码器是手写的，IR 版本、枚举 tag、字段顺序都见本文�
 | `eb_alloc` / `eb_request` 返回值 | 调用方 | 直到 `eb_free(ptr, len)` |
 | 其余 `const char *` | 库 | 见下 |
 | `eb_plain_open` / `eb_open` 句柄 | 调用方 | 直到 `eb_plain_close` / `eb_close` |
-| `eb_plain_select` 快照 | 调用方 | 直到 `eb_plain_selection_free` |
+| `eb_plain_view_select` 快照 | 调用方 | 直到 `eb_plain_view_selection_free` |
 
 - `eb_version` / `eb_plain_version`：静态字符串，进程生命周期。
 - `eb_last_error` / `eb_plain_last_error`：只增不减的错误历史，旧指针不会失效。
 - `eb_plain_*` 其余字符串：存在句柄自己的池里，直到 `eb_plain_close`。
-- `EbSelection` 里的 `text` / `rects` 归快照，`eb_plain_selection_free` 后失效。
+- `EbViewSelection` 里的 `text` / `rects` 归快照，`eb_plain_view_selection_free` 后失效。
 - 无效句柄（`NULL`）返回空串/`0`/`ok == 0` 的结构体；关闭后的指针不得再用。
 
 ### 9.3 版本与布局
@@ -1019,7 +1012,7 @@ JS 侧解码器是手写的，IR 版本、枚举 tag、字段顺序都见本文�
 - `EB_ABI_VERSION`（头文件）必须等于 `eb_abi_version()` / `eb_plain_abi_version()`。
   任何 `repr(C)` 结构体加字段、改字段顺序、改既有函数参数都要 +1；
   只加新函数不算破坏性变更。
-- `eb_struct_size(kind)` 返回各 `repr(C)` 结构体的字节数（kind 1..12），宿主可
+- `eb_struct_size(kind)` 返回各 `repr(C)` 结构体的字节数（kind 1..16），宿主可
   用来二次校验头文件与库同源。
 - `EbLayoutOptions` / `EbViewTileOptions` 都带 `size` + `version`；以后加字段
   只增大 `size`，不再改函数签名。
@@ -1034,7 +1027,7 @@ JS 侧解码器是手写的，IR 版本、枚举 tag、字段顺序都见本文�
 行优先、直通 alpha（非预乘）。位图覆盖整个视口（含留白），不是内容盒。
 写文件是原子的：先写同目录的 `{path}.{pid}.{seq}.part`，再 `rename` 到目标
 路径；宿主用「文件存在」判断可用时不会读到半张位图。
-`eb_plain_page_raw` / `eb_plain_page_bytes` 出一页；连续流用
+一页用 `eb_plain_view_page_raw`；连续流用
 `eb_plain_view_tile` / `eb_plain_view_tile_bytes` 出**跨章**的一屏：输入是
 `EbViewPos { spine, y }` 与 `height`（点），不是全书 `y`。同一位置同一视口
 逐字节可复现；章高是真实内容高度，不做视口取整。
@@ -1053,18 +1046,17 @@ JS 侧解码器是手写的，IR 版本、枚举 tag、字段顺序都见本文�
   publisher / identifier / date / description / cover）。
 - 多作者不再截断：`eb_plain_creator_count` + `eb_plain_creator_at`；`eb_plain_creator`
   仍返回第一作者。
-- 图片可枚举：`eb_plain_image_count` + `eb_plain_image_info`；
-  `eb_plain_image_full_bytes` / `_write` 用同一个 `image_id`。
+- 图片按章枚举：`eb_plain_view_image_count` + `eb_plain_view_image_info`；
+  `eb_plain_view_image_full_bytes` / `_write` 用同一个 `(spine, image_id)`。
 - 封面 MIME/长度/写入共用一次解压结果。
 
 ### 9.6 选区与链接的快照
 
-- `eb_plain_select` 返回 `EbSelection *`，里面直接带 `start` / `end` /
-  `rect_count` / `text` / `rects`。快照由调用方拥有，用完调
-  `eb_plain_selection_free`；失败返回 `NULL`。不同快照互不覆盖，可以同时
-  持有。
-- `eb_plain_resolve_link` 的 `fragment` 直接放进 `EbLink`，指向句柄字符串池；
-  不再有“下一次解析覆盖”的隐藏状态。
+- `eb_plain_view_select(EbLocator a, EbLocator b)` 返回 `EbViewSelection *`，
+  带两个稳定端点、扁平 `EbViewSelectionRect`（每块带 `spine`）和原文。快照
+  由调用方拥有，用完调 `eb_plain_view_selection_free`；失败返回 `NULL`。
+- `eb_plain_view_resolve_link(spine, href)` 的 `fragment` 直接放进 `EbLink`，
+  指向句柄字符串池；不再有“下一次解析覆盖”的隐藏状态。
 - 句柄上只剩封面解压缓存；选区和链接解析都没有跨调用状态。
 
 postcard 面同样把书目和结构拆开：`Metadata` / `Spine` / `Fonts` 三个请求

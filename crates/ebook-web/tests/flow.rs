@@ -6,9 +6,10 @@
 #![cfg(feature = "epub")]
 
 use ebook_web::{
-    open_book, view_advance_json, view_anchor_json, view_begin, view_chapter_json, view_hit_json,
-    view_line_json, view_link_json, view_normalize_json, view_progress, view_selection_json,
-    view_tile, view_total_estimate,
+    open_book, view_advance_json, view_anchor_json, view_begin, view_bitmap, view_chapter_json,
+    view_fragment_line, view_hit_json, view_line_json, view_link_json, view_normalize_json,
+    view_page_meta, view_progress, view_resolve_link_json, view_selection_json, view_tile,
+    view_total_estimate,
 };
 
 fn demo() -> Vec<u8> {
@@ -34,6 +35,21 @@ fn view_round_trips_through_the_wasm_shapes() {
     assert!(second.contains("\"ok\":true"), "{second}");
     let total = view_total_estimate();
     assert!(total > 0.0);
+
+    let meta = view_page_meta(0);
+    assert!(meta.len() >= 4, "page meta");
+    let pages = u32::from_le_bytes(meta[0..4].try_into().unwrap());
+    assert!(pages > 0);
+    assert_eq!(meta.len(), 4 + pages as usize * 10 * 4);
+    let page_bitmap = view_bitmap(0, 0, 1.0, 0, 0, false);
+    assert!(page_bitmap.len() >= 8, "page bitmap");
+    let page_w = u32::from_le_bytes(page_bitmap[0..4].try_into().unwrap());
+    let page_h = u32::from_le_bytes(page_bitmap[4..8].try_into().unwrap());
+    assert_eq!(page_bitmap.len(), 8 + page_w as usize * page_h as usize * 4);
+    assert_ne!(view_fragment_line(0, "note"), u32::MAX);
+    assert_eq!(view_fragment_line(0, "no-such-anchor"), u32::MAX);
+    let resolved = view_resolve_link_json(0, "#note");
+    assert!(resolved.contains("\"target\":{"), "{resolved}");
 
     // 跨章一屏：从第 0 章末尾起，返回 8 字节头 + RGBA。
     let y = 40.0_f32.max(0.0);

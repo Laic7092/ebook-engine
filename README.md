@@ -96,13 +96,13 @@ op 坐标是**排版流坐标**，不是页面内坐标。`Page.origin` 表示�
 |---|---|
 | 格式 | TXT / EPUB（ZIP stored+deflate、container/OPF/spine、XHTML、CSS 级联、命名实体、锚点）；TOC（EPUB3 nav / EPUB2 NCX）、链接、资源清单、字体声明、书目元数据、格式层诊断（`EpubIssueCode`） |
 | 排版 | 盒树、margin collapsing、UAX #14 断行、两端对齐、孤行寡行、强制分页；`layout` 是全函数。断行/整形可经 `Layout::layout_cached` + `BreakCache` 跨调用复用：同宽换页高不再重跑断行（`en.epub` 一章 0.855 → 0.132 ms），带缓存的 IR 与不带缓存逐字节相同 |
-| 统一视口 | 排版只产出一份章内连续流（`LayoutResult.content_height` + 全局 ops/lines）和一组页切点（`Page`, `PageShift`）。位置统一为 `ViewPos { spine, y }`；分页只是把视口吸附到页切点，滚动是自由视口。`view_tile` / `view_hit` / `view_link_at` / `view_selection` / `view_line` / `view_anchor` / `view_progress` 在两种阅读方式下是同一套 API |
+| 统一视口 | 排版只产出一份章内连续流（`LayoutResult.content_height` + 全局 ops/lines）和一组页切点（`Page`, `PageShift`）。位置统一为 `ViewPos { spine, y }`；分页只是把视口吸附到页切点，滚动是自由视口。`view_tile` / `view_hit` / `view_link_at` / `view_select` / `view_line` / `view_anchor` / `view_progress` 在两种阅读方式下是同一套 API |
 | 文本 | `TextMeasurer::shape`（默认逐字，`FontBook` 用 harfrust）、按簇双向重排（UAX #9）、字距/词距、可选断字词典、`TextRules` 三个中文政策开关 |
 | 替换元素 | 块级/行内图片（固有尺寸未知时占位）、ruby 注音 |
 | 契约 | IR 2.0：章内连续流 + 页切点（`content_height` / `PageShift` / `pages_truncated`）、`Glyph.ch`、`Op::Link`、`GlyphRun.weight/style/underline`、`Issue`/`IssueCode`、`LayoutResult.truncated`、`LayoutStats`、`LayoutResult.blocks` |
 | 限额 | `Limits` 六个字段（节点/深度/文本字节/页数/行数/图片像素），超限返回合法截断 IR |
 | 交互 | `Reader`（命中、锚点、进度、链接、夹取）、`Selection`/`SelectionRect`（分页矩形与原文）、wasm 侧 JSON 查询 |
-| 搜索 | `ebook-search`：文本节点拼接、块边界、空白折叠、Unicode 小写、英文/数字词边界；按章 `(spine, rev)` 缓存。`Engine::search` 扫全书，返回与排版无关的 `LocatorRange`，排版后用 `locate_locator` 换页/行；Web 搜索面板、C ABI `Request::Search` |
+| 搜索 | `ebook-search`：文本节点拼接、块边界、空白折叠、Unicode 小写、英文/数字词边界；按章 `(spine, rev)` 缓存。`Engine::search` 扫全书，返回与排版无关的 `LocatorRange`，排版后用 `view_locate` 换行/字节；Web 搜索面板、C ABI `Request::Search` |
 | 缓存 | `ebook-cache`：输入指纹为键的有界 LRU，命中/未命中/淘汰统计 |
 | 并发 | `Layout::layout_parallel`：一次调用内的 `thread::scope`，输出与串行逐字节相同；wasm 走串行 |
 | 渲染 | RGBA8 整数光栅（tone/线性光、嵌套裁剪、双线性图片、PNG+JPEG 图片）、同色字形批处理（可选，`Surface::finish` 收尾）、SVG 预览导出（CLI）、Canvas2D 阅读器（只搬位图） |
@@ -153,8 +153,16 @@ EbLayoutOptions opts = {
   .top = 26, .right = 30, .bottom = 26, .left = 30,
   .font_scale = 1.0, .line_scale = 1.6,
 };
-eb_plain_layout(book, &opts);
-eb_plain_page_raw(book, 0, 3.0, ink, paper, false, "/tmp/page0.eqp");
+eb_plain_view_begin(book, &opts);
+EbViewPos pos = { 0, 0.0f };
+EbViewTileOptions tile = {
+  .size = sizeof(EbViewTileOptions),
+  .version = EB_VIEW_TILE_OPTIONS_VERSION,
+  .pos = pos,
+  .height = 760, .scale = 3.0f,
+  .ink = ink, .paper = paper,
+};
+eb_plain_view_tile(book, &tile, "/tmp/page0.eqp");
 eb_plain_close(book);
 ```
 

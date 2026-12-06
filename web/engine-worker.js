@@ -9,45 +9,38 @@
 
 import init, {
   eb_base_font_size,
-  eb_content_height,
   eb_font,
   eb_font_count,
   eb_font_error,
   eb_font_face,
   eb_font_face_count,
   eb_font_reset,
-  eb_fragment_line,
   eb_view_advance,
-  eb_view_link_at,
-  eb_view_selection,
-  eb_view_pos_at_offset,
   eb_view_anchor,
   eb_view_begin,
+  eb_view_bitmap,
   eb_view_chapter,
+  eb_view_fragment_line,
   eb_view_hit,
   eb_view_line,
+  eb_view_link_at,
   eb_view_normalize,
+  eb_view_page_meta,
+  eb_view_pos_at_offset,
   eb_view_prefetch,
   eb_view_progress,
+  eb_view_resolve_link,
+  eb_view_selection,
   eb_view_tile,
   eb_view_total_estimate,
-  eb_hit,
   eb_last_error,
-  eb_layout_style,
-  eb_link_at,
   eb_open,
   eb_open_text,
-  eb_page_bitmap,
-  eb_page_meta,
-  eb_progress,
-  eb_resolve_link,
   eb_search,
   eb_search_locate,
-  eb_selection,
   eb_toc,
 } from "./pkg/ebook_web.js";
 import {
-  decodeHit,
   decodeLink,
   decodeProgress,
   decodeResolvedLink,
@@ -93,14 +86,20 @@ function bytesOf(value) {
   return new Uint8Array(value.buffer || value, value.byteOffset || 0, value.byteLength);
 }
 
-/** 页元数据：`[count] + 每页 9 个 f32`，主线程按 stride 9 读。 */
+// 分页是 `(spine, y)` 的投影：worker 记住当前章和每页起点，旧的分页 UI
+// 仍然只看到页号/页内坐标。
+let activeSpine = 0;
+let chapterHeight = 0;
+let pageStarts = [0];
+
+/** 页元数据：`[count] + 每页 10 个 f32`（`start` 在第一个）。 */
 function readPages(buffer) {
   const bytes = new Uint8Array(buffer);
   if (bytes.length < 4) {
     return { count: 0, values: new Float32Array(0) };
   }
   const count = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true);
-  const stride = 9;
+  const stride = 10;
   const values = new Float32Array(count * stride);
   const view = new DataView(bytes.buffer, bytes.byteOffset + 4, count * stride * 4);
   for (let index = 0; index < values.length; index += 1) {
@@ -109,29 +108,37 @@ function readPages(buffer) {
   return { count, values };
 }
 
-function layout(params) {
-  const bytes = eb_layout_style(
-    params.spine,
-    params.width,
-    params.height,
-    params.left,
-    params.right,
-    params.top,
-    params.bottom,
-    params.fontScale,
-    params.lineScale,
-    params.letter,
-    params.align,
-  );
-  if (!bytes || !bytes.length) {
-    throw new Error(eb_last_error() || "排版失败");
+function rememberPages(meta) {
+  pageStarts = [];
+  for (let index = 0; index < meta.count; index += 1) {
+    pageStarts.push(meta.values[index * 10] || 0);
   }
-  return readPages(eb_page_meta());
+  if (!pageStarts.length) {
+    pageStarts = [0];
+  }
+  return meta;
+}
+
+function layout(params) {
+  activeSpine = params.spine;
+  const chapter = JSON.parse(eb_view_chapter(params.spine));
+  if (!chapter || chapter.ok === false) {
+    throw new Error(chapter && chapter.error ? chapter.error : "排版失败");
+  }
+  chapterHeight = Number(chapter.height) || 0;
+  return rememberPages(readPages(eb_view_page_meta(params.spine)));
 }
 
 /** 整页 RGBA：把引擎返回的那一块原样 `transfer` 回主线程。 */
 function bitmap(msg) {
-  const bytes = eb_page_bitmap(msg.page, msg.dpr, msg.ink || 0, msg.paper || 0, Boolean(msg.bold));
+  const bytes = eb_view_bitmap(
+    activeSpine,
+    msg.page,
+    msg.dpr,
+    msg.ink || 0,
+    msg.paper || 0,
+    Boolean(msg.bold),
+  );
   if (!bytes || bytes.length < 8) {
     return { value: null };
   }
@@ -200,34 +207,57 @@ const handlers = {
     return { value, transfer: [value.values.buffer] };
   },
   contentHeight() {
-    return { value: eb_content_height() };
+    return { value: chapterHeight };
   },
   pageMeta() {
-    const value = readPages(eb_page_meta());
+    const value = rememberPages(readPages(eb_view_page_meta(activeSpine)));
     return { value, transfer: [value.values.buffer] };
   },
   bitmap,
   hit(msg) {
-    return { value: decodeHit(eb_hit(msg.page, msg.x, msg.y)) };
-  },
-  selection(msg) {
+    const y = pageStarts[msg.page] || 0;
+    const hit = JSON.parse(eb_view_hit(activeSpine, y, msg.x, msg.y));
     return {
-      value: decodeSelection(
-        eb_selection(msg.a.page, msg.a.line, msg.a.byte, msg.b.page, msg.b.line, msg.b.byte),
-      ),
+      value: hit.ok ? { page: msg.page, line: hit.line, byte: hit.byte } : null,
     };
   },
+  selection(msg) {
+    const value = JSON.parse(
+      eb_view_selection(activeSpine, msg.a.line, msg.a.byte, msg.b.line, msg.b.byte),
+    );
+    const rects = [];
+    for (const rect of value.rects || []) {
+      let index = 0;
+      for (let at = 0; at < pageStarts.length; at += 1) {
+        if (rect.y >= pageStarts[at] - 0.5) {
+          index = at;
+        } else {
+          break;
+        }
+      }
+      rects.push({
+        page: index,
+        x: rect.x,
+        y: rect.y - (pageStarts[index] || 0),
+        w: rect.w,
+        h: rect.h,
+      });
+    }
+    return { value: { rects, text: value.text || "" } };
+  },
   linkAt(msg) {
-    return { value: decodeLink(eb_link_at(msg.page, msg.x, msg.y)) };
+    const y = pageStarts[msg.page] || 0;
+    return { value: decodeLink(eb_view_link_at(activeSpine, y, msg.x, msg.y)) };
   },
   progress(msg) {
-    return { value: decodeProgress(eb_progress(msg.page, msg.line || 0, msg.byte || 0)) };
+    const y = pageStarts[msg.page] || 0;
+    return { value: decodeProgress({ progress: eb_view_progress(activeSpine, y) }) };
   },
   toc() {
     return { value: decodeToc(eb_toc()) };
   },
   fragmentLine(msg) {
-    const line = eb_fragment_line(msg.fragment);
+    const line = eb_view_fragment_line(activeSpine, msg.fragment);
     return { value: line === 0xffffffff ? null : line };
   },
   search(msg) {
@@ -256,7 +286,12 @@ const handlers = {
     return { value: count };
   },
   viewChapter(msg) {
-    return { value: JSON.parse(eb_view_chapter(msg.spine)) };
+    const chapter = JSON.parse(eb_view_chapter(msg.spine));
+    if (chapter && chapter.ok !== false) {
+      activeSpine = msg.spine;
+      chapterHeight = Number(chapter.height) || 0;
+    }
+    return { value: chapter };
   },
   viewTotalEstimate() {
     return { value: eb_view_total_estimate() };
@@ -315,7 +350,7 @@ const handlers = {
     return { value: eb_view_prefetch(msg.spine, msg.y, msg.height, msg.dpr) };
   },
   resolveLink(msg) {
-    return { value: decodeResolvedLink(eb_resolve_link(msg.href)) };
+    return { value: decodeResolvedLink(eb_view_resolve_link(activeSpine, msg.href)) };
   },
   lastError() {
     return { value: eb_last_error() };

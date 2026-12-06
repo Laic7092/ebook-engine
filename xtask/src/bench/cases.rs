@@ -1212,9 +1212,7 @@ fn macro_engine(out: &mut Vec<Outcome>) -> Result<(), String> {
         engine
             .view_begin(Viewport::new(480.0, 800.0), Style::default())
             .expect("flow");
-        engine
-            .layout(0, Viewport::new(480.0, 800.0), Style::default())
-            .expect("layout_flow");
+        engine.view_chapter(0).expect("layout_flow");
         black_box(engine.store_stats());
         let bitmap = engine
             .view_tile(ViewPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)
@@ -1420,9 +1418,7 @@ fn macro_zh(out: &mut Vec<Outcome>) -> Result<(), String> {
         engine
             .view_begin(Viewport::new(480.0, 800.0), Style::default())
             .expect("flow");
-        engine
-            .layout(0, Viewport::new(480.0, 800.0), Style::default())
-            .expect("layout_flow");
+        engine.view_chapter(0).expect("layout_flow");
         black_box(engine.store_stats());
         let bitmap = engine
             .view_tile(ViewPos { spine: 0, y: 0.0 }, 800.0, 1.0, 0, 0, false)

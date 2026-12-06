@@ -15,9 +15,8 @@ use ebook_format::{Book, ChapterAnchor, FormatError, LinkTarget, TocEntry};
 use std::sync::Arc;
 
 use ebook_ir::{
-    codec, Anchor, AnchorRange, BlockBox, EdgesF, FontId, GlyphBitmap, ImageData, ImageId,
-    LayoutResult, Location, NodeId, PointF, RectF, Resources, Rgba8, SizeF, Store, StyledDoc,
-    Surface, IR_VERSION, NS_LAYOUT,
+    codec, Anchor, EdgesF, FontId, GlyphBitmap, ImageData, ImageId, LayoutResult, Location, NodeId,
+    PointF, RectF, Resources, Rgba8, SizeF, Store, StyledDoc, Surface, IR_VERSION, NS_LAYOUT,
 };
 use ebook_layout::{
     BlockWindow, BreakCache, Layout, LayoutEnv, LayoutOptions, NoImageSizes, PageConstraint,
@@ -31,8 +30,8 @@ use crate::heights::{estimate_height, index_key, HeightIndex};
 use crate::tile_cache::{self, Key as TileKey, TileCache};
 use crate::types::{
     Bitmap, EngineError, Limits, Locator, LocatorRange, MemoryUsage, PageBox, SearchHit,
-    SearchResults, SelectionResult, Style, Tile, ViewChapter, ViewHit, ViewMetrics, ViewPos,
-    Viewport,
+    SearchResults, SelectionResult, SelectionSegment, Style, Tile, ViewChapter, ViewHit,
+    ViewMetrics, ViewPos, ViewSelection, Viewport,
 };
 
 /// 像素的字节视图：`Rgba8` 是 `repr(C)` 的四个 `u8`。
@@ -131,6 +130,29 @@ fn last_line_in_block(ir: &LayoutResult, anchor: &Anchor) -> Option<u32> {
         }
     }
     fallback
+}
+
+fn fragment_line_in(layout: &LastLayout, fragment: &str) -> Option<u32> {
+    let anchor = layout
+        .anchors
+        .iter()
+        .find(|entry| entry.id == fragment)
+        .map(|entry| &entry.anchor)?;
+    if let Some(line) = line_of_anchor(&layout.ir, anchor) {
+        return Some(line);
+    }
+    // 空的内联锚点（`<a id="m1"></a>`，Calibre 的脚注就是这样）自己不成
+    // 行：它的位置是它后面第一个文本节点。锚点在块尾、后面没有同一块里
+    // 的文本时，落在该块的最后一行。
+    if let Some(next) = next_text_after(&layout.doc, anchor) {
+        let parent = &anchor.path[..anchor.path.len().saturating_sub(1)];
+        if next.path.starts_with(parent) {
+            if let Some(line) = line_of_anchor(&layout.ir, next) {
+                return Some(line);
+            }
+        }
+    }
+    last_line_in_block(&layout.ir, anchor)
 }
 
 fn op_bytes(ops: &[ebook_ir::Op]) -> usize {
@@ -786,18 +808,6 @@ impl Engine {
         self.font_error.as_deref()
     }
 
-    /// 排版一章。内容流、页切点、命中/选区/跳转都从这一份结果派生：
-    /// 同一个 `(spine, viewport, style)` 给出同样的结果，分页与滚动只是
-    /// 宿主如何消费 `pages` / `content_height`。
-    pub fn layout(
-        &mut self,
-        spine: usize,
-        viewport: Viewport,
-        style: Style,
-    ) -> Result<(), EngineError> {
-        self.focus(spine, viewport, style)
-    }
-
     /// 把 `spine` 章按这些输入排版的结果放进 `last`。
     ///
     /// 排版是纯函数：`last` 就是它、或者缓存里有同一份输入的结果时直接复用，
@@ -1106,126 +1116,6 @@ impl Engine {
         })
     }
 
-    /// 只排一章里的一个块窗口（`from..=to` 的文档节点子树）。
-    ///
-    /// 这是章内流式排版入口：窗口外的块不进入 `flow`，所以产出的 ops/行数
-    /// 只和窗口有关，不受前面有多少段影响。窗口坐标已经平移到 0 附近；
-    /// `blocks()` 给出每个块在窗口里的矩形，宿主按 `[spine, node]` 持久化。
-    ///
-    /// 结果会替换当前章的 `last`：`bitmap` / `pages` / `hit` 都只看到这一窗。
-    /// 需要整章时再 `layout()` 一次即可。
-    pub fn layout_block_window(
-        &mut self,
-        spine: usize,
-        from: NodeId,
-        to: NodeId,
-        viewport: Viewport,
-        style: Style,
-    ) -> Result<(), EngineError> {
-        let window = BlockWindow { from, to };
-        let layout = self.build_layout(spine, viewport, style, Some(window), None)?;
-        if let Some(previous) = self.last.replace(layout) {
-            self.remember(previous);
-        }
-        Ok(())
-    }
-
-    /// 当前窗/整章里的块表，按流坐标排序。窗口排版后就是这一窗的块。
-    pub fn blocks(&self) -> &[BlockBox] {
-        self.last
-            .as_ref()
-            .map(|last| last.ir.blocks.as_slice())
-            .unwrap_or(&[])
-    }
-
-    /// 页内点 → 不依赖像素的原文锚点（章 + DOM 路径 + 字节偏移）。
-    pub fn anchor_at(&self, page: u32, x: f32, y: f32) -> Option<Anchor> {
-        self.last
-            .as_ref()?
-            .reader()
-            .anchor_at(page, PointF::new(x, y))
-    }
-
-    /// 两个页内位置 → 稳定区间。
-    pub fn anchor_range(&self, a: Location, b: Location) -> Option<AnchorRange> {
-        self.last.as_ref()?.ir.anchor_range(a, b)
-    }
-
-    /// 稳定锚点 → 当前排版里的页/行/字节位置。
-    pub fn locate(&self, anchor: &Anchor) -> Option<Location> {
-        let last = self.last.as_ref()?;
-        if anchor.spine as usize != last.spine {
-            return None;
-        }
-        last.ir.location_of(anchor)
-    }
-
-    /// 锚点 → 它所属的块节点。窗口排版的 `from`/`to` 用它。
-    pub fn block_of_anchor(&self, anchor: &Anchor) -> Option<NodeId> {
-        let last = self.last.as_ref()?;
-        if anchor.spine as usize != last.spine {
-            return None;
-        }
-        last.doc.block_of_anchor(anchor)
-    }
-
-    /// 当前章里某一行的块单元。
-    pub fn block_at_line(&self, line: u32) -> Option<&BlockBox> {
-        self.last.as_ref()?.ir.block_at_line(line)
-    }
-
-    /// 页内点 → 宿主可持久化的 [`Locator`]（章 + 节点 + 字节偏移）。
-    pub fn locator_at(&self, page: u32, x: f32, y: f32) -> Option<Locator> {
-        let last = self.last.as_ref()?;
-        // 和 `hit` 用同一条路径：宿主拿到的 Locator 必须能换算回同一个
-        // 页/行/字节；`anchor_at` 是严格命中，落在行间空白时返回 None。
-        let location = last.reader().hit(page, PointF::new(x, y))?;
-        let line = last.ir.line(location.line)?;
-        let anchor = line.anchor.as_ref()?;
-        Some(Locator {
-            spine: anchor.spine,
-            node: line.node,
-            offset: anchor.offset.saturating_add(location.byte),
-        })
-    }
-
-    /// [`Locator`] → 当前排版里的页/行/字节位置。
-    pub fn locate_locator(&self, locator: &Locator) -> Option<Location> {
-        let last = self.last.as_ref()?;
-        if locator.spine as usize != last.spine {
-            return None;
-        }
-        let anchor = last.doc.anchor_of(locator.node)?;
-        last.ir.location_of(&anchor.with_offset(locator.offset))
-    }
-
-    /// 两个页内位置 → 稳定区间。端点落在行尾时夹到该行长度。
-    pub fn locator_range(&self, a: Location, b: Location) -> Option<LocatorRange> {
-        let last = self.last.as_ref()?;
-        let point = |location: Location| {
-            let line = last.ir.line(location.line)?;
-            let anchor = line.anchor.as_ref()?;
-            Some(Locator {
-                spine: anchor.spine,
-                node: line.node,
-                offset: anchor.offset.saturating_add(location.byte),
-            })
-        };
-        Some(LocatorRange {
-            start: point(a)?,
-            end: point(b)?,
-        })
-    }
-
-    /// [`Locator`] 所属的块节点；窗口排版的 `from`/`to` 可以直接用它。
-    pub fn block_of_locator(&self, locator: &Locator) -> Option<NodeId> {
-        let last = self.last.as_ref()?;
-        if locator.spine as usize != last.spine {
-            return None;
-        }
-        last.doc.block_of(locator.node)
-    }
-
     /// 前段缓存的命中/未命中次数。宿主可以据此观察「换页高」有没有真的省下断行。
     pub fn layout_cache_stats(&self) -> (u64, u64) {
         (self.break_cache.hits(), self.break_cache.misses())
@@ -1325,26 +1215,37 @@ impl Engine {
         }
     }
 
-    /// 当前章图片表。`image_id` 就是这里的下标；没排版时为空。
-    pub fn images(&self) -> &[ebook_ir::ImageMeta] {
-        self.last
+    /// 一章的图片表。`image_id` 就是这里的下标；不读「上次排了哪章」。
+    pub fn view_images(&mut self, spine: usize) -> Result<&[ebook_ir::ImageMeta], EngineError> {
+        let (viewport, style) = self.view_config()?;
+        let count = self.chapter_count();
+        if spine >= count {
+            return Err(EngineError::ChapterOutOfRange(spine as u32));
+        }
+        self.focus(spine, viewport, style)?;
+        Ok(self
+            .last
             .as_ref()
-            .map_or(&[], |layout| layout.doc.images.as_slice())
+            .map_or(&[], |layout| layout.doc.images.as_slice()))
     }
 
-    /// 全分辨率预览一张当前章图片。页面渲染走降采样缓存，这条路径给宿主
+    /// 全分辨率预览一章里的一张图。页面渲染走降采样缓存，这条路径给宿主
     /// 的“点击查看原图”用；两者缓存键不同，互不污染。
-    pub fn image_full(&mut self, id: ImageId) -> Option<Arc<ImageData>> {
-        let src = self
-            .last
-            .as_ref()?
-            .doc
-            .images
-            .get(id as usize)?
-            .src
-            .clone()?;
+    pub fn view_image_full(
+        &mut self,
+        spine: usize,
+        id: ImageId,
+    ) -> Result<Option<Arc<ImageData>>, EngineError> {
+        let src = match self
+            .view_images(spine)?
+            .get(id as usize)
+            .and_then(|img| img.src.clone())
+        {
+            Some(src) => src,
+            None => return Ok(None),
+        };
         if let Some(hit) = self.images.get(&src, 0, 0) {
-            return Some(hit);
+            return Ok(Some(hit));
         }
         let decoded = self
             .backend
@@ -1354,82 +1255,7 @@ impl Engine {
         let hit = decoded.clone();
         self.images
             .insert(src, 0, 0, decoded, self.limits.image_cache_bytes);
-        hit
-    }
-
-    /// 最近一次排版的 IR。适配层拿它编码成 postcard / 别的形状。
-    pub fn ir(&self) -> Option<&LayoutResult> {
-        self.last.as_ref().map(|last| &last.ir)
-    }
-
-    pub fn spine(&self) -> Option<usize> {
-        self.last.as_ref().map(|last| last.spine)
-    }
-
-    /// 最近一次排版结果的章内内容总高。统一视口用它，不必再调 `view_chapter`
-    /// 重排一遍。
-    pub fn content_height(&self) -> f32 {
-        self.last
-            .as_ref()
-            .map_or(0.0, |last| last.ir.content_height)
-    }
-
-    pub fn page_count(&self) -> u32 {
-        self.last
-            .as_ref()
-            .map(|last| last.ir.pages.len() as u32)
-            .unwrap_or(0)
-    }
-
-    /// 单独一页的元数据。等于 `pages()` 按下标取，但没有整表分配：
-    /// 翻页、画瓦片这类逐页调用不必扫全章。
-    pub fn page(&self, index: u32) -> Option<PageBox> {
-        let last = self.last.as_ref()?;
-        // `Page.index` 是唯一权威；下标对不上就是没有这页。
-        let page = last.ir.pages.get(index as usize)?;
-        if page.index != index {
-            return None;
-        }
-        Some(PageBox {
-            index: page.index,
-            start: page.origin.y,
-            width: page.size.w,
-            height: page.size.h,
-            inset: page.inset,
-            line_from: page.lines.start,
-            line_len: page.lines.len,
-            progress: last.reader().progress(Location {
-                page: page.index,
-                line: page.lines.start,
-                byte: 0,
-            }),
-        })
-    }
-
-    /// 页级元数据：几何、行区间、本章进度。宿主翻页/画进度条只需要这些。
-    pub fn pages(&self) -> Vec<PageBox> {
-        let Some(last) = self.last.as_ref() else {
-            return Vec::new();
-        };
-        let reader = last.reader();
-        last.ir
-            .pages
-            .iter()
-            .map(|page| PageBox {
-                index: page.index,
-                start: page.origin.y,
-                width: page.size.w,
-                height: page.size.h,
-                inset: page.inset,
-                line_from: page.lines.start,
-                line_len: page.lines.len,
-                progress: reader.progress(Location {
-                    page: page.index,
-                    line: page.lines.start,
-                    byte: 0,
-                }),
-            })
-            .collect()
+        Ok(hit)
     }
 
     // ------------------------------------------------------- 连续滚动
@@ -1781,6 +1607,16 @@ impl Engine {
             .as_ref()
             .and_then(|hit| line_y_of(&layout.ir, 0, hit.line))
             .unwrap_or(local_y);
+        let locator = hit.as_ref().and_then(|hit| {
+            locator_in(
+                &layout,
+                Location {
+                    page: 0,
+                    line: hit.line,
+                    byte: hit.byte,
+                },
+            )
+        });
         match slot {
             TileSlot::Full => self.last = Some(layout),
             TileSlot::Tile => self.tile = Some(layout),
@@ -1788,11 +1624,15 @@ impl Engine {
         let Some(hit) = hit else {
             return Ok(None);
         };
+        let Some(locator) = locator else {
+            return Ok(None);
+        };
         Ok(Some(ViewHit {
             spine: segment.spine as u32,
             line: hit.line,
             byte: hit.byte,
             y: line_y,
+            locator,
         }))
     }
 
@@ -1832,56 +1672,190 @@ impl Engine {
         Ok(href)
     }
 
-    /// 两个原文位置 → 选区（矩形在章内流坐标，不再按页）。
-    pub fn view_selection(
+    /// 稳定 locator → 当前排版里的行/字节位置。显式带 `spine`，不读 `last`。
+    pub fn view_locate(
+        &mut self,
+        spine: usize,
+        locator: &Locator,
+    ) -> Result<Option<Location>, EngineError> {
+        let layout = self.take_chapter_layout(spine)?;
+        let location = locate_in(&layout, locator);
+        self.put_chapter_layout(layout);
+        Ok(location)
+    }
+
+    /// 行号 + 行内字节 → 稳定 locator。显式带 `spine`，不读 `last`。
+    pub fn view_locator(
+        &mut self,
+        spine: usize,
+        line: u32,
+        byte: u32,
+    ) -> Result<Option<Locator>, EngineError> {
+        let layout = self.take_chapter_layout(spine)?;
+        let locator = locator_in(
+            &layout,
+            Location {
+                page: 0,
+                line,
+                byte,
+            },
+        );
+        self.put_chapter_layout(layout);
+        Ok(locator)
+    }
+
+    /// 两个行内位置 → 稳定区间。显式带 `spine`，不读 `last`。
+    pub fn view_locator_range(
         &mut self,
         spine: usize,
         a: Location,
         b: Location,
-    ) -> Result<Option<SelectionResult>, EngineError> {
+    ) -> Result<Option<LocatorRange>, EngineError> {
         let layout = self.take_chapter_layout(spine)?;
-        let selection = selection_in(&layout, a, b);
+        let start = locator_in(&layout, a);
+        let end = locator_in(&layout, b);
         self.put_chapter_layout(layout);
-        Ok(selection)
+        Ok(match (start, end) {
+            (Some(start), Some(end)) => Some(LocatorRange { start, end }),
+            _ => None,
+        })
     }
 
-    /// 两个稳定 locator → 选区。`a` / `b` 必须由同一章的 `locator_at` /
-    /// `locator_range` 产出；解析/换算失败返回 `None`。矩形仍是章内流坐标。
-    pub fn view_selection_locator(
+    /// 一行的原文。长按选词用它，显式带 `spine`，不读 `last`。
+    pub fn view_line_text(
         &mut self,
         spine: usize,
+        line: u32,
+    ) -> Result<Option<String>, EngineError> {
+        let layout = self.take_chapter_layout(spine)?;
+        let text = layout.ir.line(line).and_then(|item| {
+            selection_in(
+                &layout,
+                Location {
+                    page: 0,
+                    line,
+                    byte: 0,
+                },
+                Location {
+                    page: 0,
+                    line,
+                    byte: item.src.len,
+                },
+            )
+            .map(|selection| selection.text)
+            .filter(|text| !text.is_empty())
+        });
+        self.put_chapter_layout(layout);
+        Ok(text)
+    }
+
+    /// 两个稳定 locator → 选区。端点可以在不同章；每一章返回一段。
+    ///
+    /// 矩形是各章的**章内流坐标**，宿主按 `segment.spine` 贴到对应章。
+    /// 这是滚动模式跨章选择的唯一入口；不再要求“先排版某一章”。
+    pub fn view_select(
+        &mut self,
         a: &Locator,
         b: &Locator,
-    ) -> Result<Option<SelectionResult>, EngineError> {
-        let layout = self.take_chapter_layout(spine)?;
-        let locate = |locator: &Locator| -> Option<Location> {
-            if locator.spine as usize != layout.spine {
-                return None;
+    ) -> Result<Option<ViewSelection>, EngineError> {
+        let (start, end) = if (a.spine, a.node, a.offset) <= (b.spine, b.node, b.offset) {
+            (*a, *b)
+        } else {
+            (*b, *a)
+        };
+        let count = self.chapter_count();
+        if start.spine as usize >= count || end.spine as usize >= count {
+            return Ok(None);
+        }
+
+        let mut segments = Vec::new();
+        for spine in start.spine..=end.spine {
+            let layout = self.take_chapter_layout(spine as usize)?;
+            let first = Location {
+                page: 0,
+                line: 0,
+                byte: 0,
+            };
+            let last_line = layout.ir.runs.lines.len().saturating_sub(1);
+            let last_byte = layout
+                .ir
+                .line(last_line as u32)
+                .map_or(0, |line| line.src.len);
+            let last = Location {
+                page: 0,
+                line: last_line as u32,
+                byte: last_byte,
+            };
+            let a_loc = if spine == start.spine {
+                locate_in(&layout, &start)
+            } else {
+                Some(first)
+            };
+            let b_loc = if spine == end.spine {
+                locate_in(&layout, &end)
+            } else {
+                Some(last)
+            };
+            let segment = match (a_loc, b_loc) {
+                (Some(a_loc), Some(b_loc)) => {
+                    selection_in(&layout, a_loc, b_loc).and_then(|selection| {
+                        let start_fallback = (spine == start.spine).then_some(start);
+                        let end_fallback = (spine == end.spine).then_some(end);
+                        Some(SelectionSegment {
+                            spine,
+                            start: locator_in(&layout, selection.start).or(start_fallback)?,
+                            end: locator_in(&layout, selection.end).or(end_fallback)?,
+                            rects: selection.rects,
+                            text: selection.text,
+                        })
+                    })
+                }
+                _ => None,
+            };
+            self.put_chapter_layout(layout);
+            let Some(segment) = segment else {
+                return Ok(None);
+            };
+            if !segment.text.is_empty() || !segment.rects.is_empty() {
+                segments.push(segment);
             }
-            let anchor = layout.doc.anchor_of(locator.node)?;
-            layout.ir.location_of(&anchor.with_offset(locator.offset))
-        };
-        let selection = match (locate(a), locate(b)) {
-            (Some(a), Some(b)) => selection_in(&layout, a, b),
-            _ => None,
-        };
-        self.put_chapter_layout(layout);
-        Ok(selection)
+        }
+
+        let text = segments
+            .iter()
+            .map(|segment| segment.text.trim_end_matches('\n'))
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok(Some(ViewSelection {
+            start,
+            end,
+            segments,
+            text,
+        }))
     }
 
     /// 行号 → 位置（行盒顶边）。目录/链接跳转用它。
     pub fn view_line(&mut self, spine: usize, line: u32) -> Result<Option<ViewPos>, EngineError> {
-        let (viewport, style) = self.view_config()?;
-        let count = self.chapter_count();
-        if spine >= count {
-            return Err(EngineError::ChapterOutOfRange(spine as u32));
-        }
-        self.view_measure(spine)?;
-        self.focus(spine, viewport, style)?;
-        Ok(self.view_line_y(0, line).map(|y| ViewPos {
+        let layout = self.take_chapter_layout(spine)?;
+        let y = line_y_of(&layout.ir, 0, line);
+        self.put_chapter_layout(layout);
+        Ok(y.map(|y| ViewPos {
             spine: spine as u32,
             y,
         }))
+    }
+
+    /// `#fragment` 锚点 → 行号。这一章没有这个锚点时返回 `None`。
+    pub fn view_fragment_line(
+        &mut self,
+        spine: usize,
+        fragment: &str,
+    ) -> Result<Option<u32>, EngineError> {
+        let layout = self.take_chapter_layout(spine)?;
+        let line = fragment_line_in(&layout, fragment);
+        self.put_chapter_layout(layout);
+        Ok(line)
     }
 
     /// `#fragment` 锚点 → 位置（行盒顶边）。这一章没有这个锚点时返回 `None`。
@@ -1890,17 +1864,10 @@ impl Engine {
         spine: usize,
         fragment: &str,
     ) -> Result<Option<ViewPos>, EngineError> {
-        let (viewport, style) = self.view_config()?;
-        let count = self.chapter_count();
-        if spine >= count {
-            return Err(EngineError::ChapterOutOfRange(spine as u32));
-        }
-        self.view_measure(spine)?;
-        self.focus(spine, viewport, style)?;
-        let Some(line) = self.fragment_line(fragment) else {
-            return Ok(None);
-        };
-        Ok(self.view_line_y(0, line).map(|y| ViewPos {
+        let layout = self.take_chapter_layout(spine)?;
+        let y = fragment_line_in(&layout, fragment).and_then(|line| line_y_of(&layout.ir, 0, line));
+        self.put_chapter_layout(layout);
+        Ok(y.map(|y| ViewPos {
             spine: spine as u32,
             y,
         }))
@@ -1928,6 +1895,7 @@ impl Engine {
             .filter(|item| item.index == page)
             .map(|item| PageBox {
                 index: item.index,
+                count: layout.ir.pages.len() as u32,
                 start: item.origin.y,
                 width: item.size.w,
                 height: item.size.h,
@@ -2507,11 +2475,6 @@ impl Engine {
         index_key(self.fingerprint, viewport, style, self.font_rev)
     }
 
-    /// 行盒在**页内流坐标**里的顶边（不含章起点）。
-    fn view_line_y(&self, page: u32, line: u32) -> Option<f32> {
-        line_y_of(&self.last.as_ref()?.ir, page, line)
-    }
-
     /// 光栅化 `spine` 章的一页。按 `spine` 取/建排版，不读「上次排了哪章」。
     #[allow(clippy::too_many_arguments)]
     pub fn view_bitmap(
@@ -2541,90 +2504,17 @@ impl Engine {
         result
     }
 
-    /// 光栅化一页。`scale` 是设备像素比（1..4），`ink`/`paper` 是
-    /// `0xRRGGBBAA`：`ink` 为 0 表示不做墨色修正，`paper` 为 0 表示白纸。
-    pub fn bitmap(
+    /// 在 `spine` 章的上下文里解析书内链接。显式带章，不读 `last`。
+    pub fn view_resolve_link(
         &mut self,
-        page: u32,
-        scale: f32,
-        ink: u32,
-        paper: u32,
-        bold: bool,
-    ) -> Result<Bitmap, EngineError> {
-        let layout = self.last.take().ok_or(EngineError::NoLayout)?;
-        let result = render_bitmap(
-            &layout,
-            &mut self.font,
-            &self.backend,
-            &mut self.images,
-            self.limits,
-            page,
-            scale,
-            ink,
-            paper,
-            bold,
-            self.store.as_deref(),
-        );
-        self.last = Some(layout);
-        result
-    }
-
-    /// 页内点坐标 → 原文位置。
-    pub fn hit(&self, page: u32, x: f32, y: f32) -> Option<Location> {
-        let last = self.last.as_ref()?;
-        last.reader().hit(page, PointF::new(x, y))
-    }
-
-    /// 页内点坐标 → 链接地址（书内或外部）。
-    pub fn link_at(&self, page: u32, x: f32, y: f32) -> Option<&str> {
-        let last = self.last.as_ref()?;
-        // 借的是 `last.ir`，生命周期跟着 `&self`，不是 `Reader` 这个临时值。
-        let reader = Reader::new(&last.ir);
-        reader.link_at(page, PointF::new(x, y))
-    }
-
-    /// 两个位置 → 选区（规范化端点 + 页内矩形 + 原文）。
-    pub fn selection(&self, a: Location, b: Location) -> Option<SelectionResult> {
-        let last = self.last.as_ref()?;
-        let reader = last.reader();
-        let selection = reader.selection(a, b);
-        let (start, end) = selection.normalize();
-        Some(SelectionResult {
-            start,
-            end,
-            rects: reader.selection_rects(&selection),
-            text: reader.selection_text(&last.doc, &selection),
-        })
-    }
-
-    /// 本章进度 0..=1。
-    pub fn progress(&self, location: Location) -> Option<f32> {
-        Some(self.last.as_ref()?.reader().progress(location))
-    }
-
-    /// 本章里 `#fragment` 对应的行号；没有这个锚点时返回 `None`。
-    pub fn fragment_line(&self, fragment: &str) -> Option<u32> {
-        let last = self.last.as_ref()?;
-        let anchor = last
-            .anchors
-            .iter()
-            .find(|entry| entry.id == fragment)
-            .map(|entry| &entry.anchor)?;
-        if let Some(line) = line_of_anchor(&last.ir, anchor) {
-            return Some(line);
+        spine: usize,
+        href: &str,
+    ) -> Result<Option<LinkTarget>, EngineError> {
+        let count = self.chapter_count();
+        if spine >= count {
+            return Err(EngineError::ChapterOutOfRange(spine as u32));
         }
-        // 空的内联锚点（`<a id="m1"></a>`，Calibre 的脚注就是这样）自己不成
-        // 行：它的位置是它后面第一个文本节点。锚点在块尾、后面没有同一块里
-        // 的文本时，落在该块的最后一行。
-        if let Some(next) = next_text_after(&last.doc, anchor) {
-            let parent = &anchor.path[..anchor.path.len().saturating_sub(1)];
-            if next.path.starts_with(parent) {
-                if let Some(line) = line_of_anchor(&last.ir, next) {
-                    return Some(line);
-                }
-            }
-        }
-        last_line_in_block(&last.ir, anchor)
+        Ok(self.backend.resolve_link_from(spine, href))
     }
 
     /// 全书全文搜索。默认大小写不敏感、按 Unicode 小写比较；中文按子串，
@@ -2635,7 +2525,7 @@ impl Engine {
     /// 时用 `ebook_search::DEFAULT_MAX_HITS`。
     ///
     /// 命中是 `LocatorRange`，和字号、页高、滚动位置无关；宿主对目标章调用
-    /// [`Engine::layout`] 后再用 [`Engine::locate_locator`] 换算页/行。
+    /// [`Engine::view_begin`] + [`Engine::view_locate`] 换算行/字节。
     pub fn search(&mut self, query: &str, max_hits: u32) -> SearchResults {
         let count = self.chapter_count();
         let max_hits = if max_hits == 0 {
@@ -2714,12 +2604,6 @@ impl Engine {
             }
         }
         out
-    }
-
-    /// 在**当前章**上下文里解析书内链接。
-    pub fn resolve_link(&self, href: &str) -> Option<LinkTarget> {
-        let spine = self.spine()?;
-        self.backend.resolve_link_from(spine, href)
     }
 
     /// 注册一个字体（sfnt/woff/woff2）。
@@ -2951,6 +2835,28 @@ fn page_at_in(ir: &LayoutResult, y: f32) -> Option<u32> {
     }
     let next = ir.pages.partition_point(|page| page.origin.y <= y);
     Some(next.saturating_sub(1).min(last) as u32)
+}
+
+/// 章内 `Location` → 稳定 locator。行没有锚点（图片/替换元素）时返回 `None`。
+fn locator_in(layout: &LastLayout, location: Location) -> Option<Locator> {
+    let line = layout.ir.line(location.line)?;
+    let anchor = line.anchor.as_ref()?;
+    Some(Locator {
+        spine: layout.spine as u32,
+        node: line.node,
+        offset: anchor
+            .offset
+            .saturating_add(location.byte.min(line.src.len)),
+    })
+}
+
+/// `Locator` → 当前排版里的 `Location`。只认这一章的排版。
+fn locate_in(layout: &LastLayout, locator: &Locator) -> Option<Location> {
+    if locator.spine as usize != layout.spine {
+        return None;
+    }
+    let anchor = layout.doc.anchor_of(locator.node)?;
+    layout.ir.location_of(&anchor.with_offset(locator.offset))
 }
 
 /// 两个 `Location` → 选区。调用方已经拿着那一章的排版，所以这里不碰

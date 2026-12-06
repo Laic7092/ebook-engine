@@ -15,14 +15,10 @@ mod book;
 #[cfg(feature = "epub")]
 pub use book::*;
 
-#[cfg(not(feature = "epub"))]
 use ebook_ir::{codec, EdgesF};
-#[cfg(not(feature = "epub"))]
 use ebook_layout::{Layout, LayoutEnv, NoImageSizes, PageConstraint, StubMeasurer};
 
-/// 纯文本排版，不打开书、不注册字体。lean wasm 的 parity/contract 用它；
-/// 完整阅读路径用 [`book::layout_text`]（同一个 `Engine`）。
-#[cfg(not(feature = "epub"))]
+/// 纯文本排版，不打开书、不注册字体。lean wasm 的 parity/contract 用它。
 pub fn layout_text(text: &str, width: f32, height: f32, margin: f32) -> Vec<u8> {
     let doc = ebook_format::txt::build(text.as_bytes());
     let env = LayoutEnv {

@@ -166,6 +166,8 @@ fn scale_fonts(doc: &mut ebook_ir::StyledDoc, scale: f32) {
 #[derive(Clone, Copy, Debug)]
 pub struct PageBox {
     pub index: u32,
+    /// 本章总页数。宿主不必再单独问 `page_count`。
+    pub count: u32,
     /// 页顶在章内流坐标里的位置。宿主用 `(spine, start)` 表示分页位置。
     pub start: f32,
     pub width: f32,
@@ -179,8 +181,9 @@ pub struct PageBox {
 
 /// 连续滚动的位置：章 + 章内流坐标（点）。`y` 是视口顶边在这一章里的位置。
 ///
-/// 这是渲染、命中、锚点、书签唯一的位置类型。全书 `y` 只给滚动条/进度条，
-/// 不参与任何内容定位。
+/// 这是渲染/命中的临时位置，**不是**书签位置：换字号、换视口、换字体后
+/// 必须重算。持久化只存 [`Locator`]。全书 `y` 只给滚动条/进度条，不参与
+/// 任何内容定位。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ViewPos {
     pub spine: u32,
@@ -216,7 +219,7 @@ pub struct ViewMetrics {
 /// 不依赖页号、行号、像素或滚动值；重排/换字号后仍然指向同一段原文。
 /// 章节内容变化时用 `chapter_rev` 作废。`node` 是 `Anchor.path` 解析出的
 /// 文档节点 id，C ABI 也能直接携带。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Locator {
     pub spine: u32,
     pub node: u32,
@@ -230,7 +233,7 @@ pub struct LocatorRange {
     pub end: Locator,
 }
 
-/// 连续滚动的命中结果：章 + 章内位置。
+/// 连续滚动的命中结果：章 + 章内位置 + 稳定 locator。
 #[derive(Clone, Copy, Debug)]
 pub struct ViewHit {
     /// 落在哪个 spine 下标。
@@ -241,6 +244,8 @@ pub struct ViewHit {
     pub byte: u32,
     /// 该行行盒顶边在章内流坐标里的位置。
     pub y: f32,
+    /// 命中点对应的稳定位置；命中文本时一定存在。
+    pub locator: Locator,
 }
 
 /// 一张设备像素位图：`rgba` 是 `width * height * 4` 字节，行优先，非预乘。
@@ -271,9 +276,29 @@ pub struct SelectionResult {
     pub text: String,
 }
 
+/// 跨章选区的一段：一章内的矩形（章内流坐标）与原文。
+#[derive(Clone, Debug)]
+pub struct SelectionSegment {
+    pub spine: u32,
+    pub start: Locator,
+    pub end: Locator,
+    pub rects: Vec<SelectionRect>,
+    pub text: String,
+}
+
+/// 跨章选区：端点 locator + 每章一段。宿主按 `spine` 把每段贴到对应章。
+#[derive(Clone, Debug)]
+pub struct ViewSelection {
+    pub start: Locator,
+    pub end: Locator,
+    pub segments: Vec<SelectionSegment>,
+    /// 所有段的原文按章顺序用换行拼接。
+    pub text: String,
+}
+
 /// 全文搜索的一条命中。位置是稳定的 [`LocatorRange`]，与字号、页高无关；
-/// 宿主先排版目标章，再用 [`Engine::locate_locator`](crate::Engine::locate_locator)
-/// 换算成页/行。`before` / `text` / `after` 是已经做空白折叠的上下文，
+/// 宿主用 [`Engine::view_locate`](crate::Engine::view_locate) 按 `spine` 换算成
+/// 当前行/字节。`before` / `text` / `after` 是已经做空白折叠的上下文，
 /// 可以直接拼给 UI 高亮。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchHit {

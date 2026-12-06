@@ -2,7 +2,7 @@
 //! 回到原文的映射。
 //!
 //! 这一层只做纯文本处理：不排版、不碰 I/O、不知道书是哪一章。调用方按章
-//! `build`，命中后拿 `node + source_start` 去 `Engine::locate_locator` 换页/行。
+//! `build`，命中后拿 `node + source_start` 去 `Engine::view_locate` 换行/字节。
 //!
 //! 关键点：
 //! - 块级边界变成 `\n`，行内节点的文本直接拼接，所以 `hello <em>world</em>`
