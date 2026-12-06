@@ -2,6 +2,15 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.13.2] - 2026-12-06
+
+### Fixed
+
+- `eb_plain_view_chapter` 量完一章也把它设为「当前章」。此前「量过」不等于
+  「最后排版的那一章」：先量第 1 章，再问第 0 章的页，`page_*` 会按第 1 章
+  回答（`eb_plain_view_page_raw(0, page)` 画出的是第 1 章的页）。页、命中、
+  链接、选区都以 `view_chapter` 的章为准，宿主不必再自己猜。
+
 ## [0.13.1] - 2026-12-06
 
 **标量面补上统一视口的交互。** 0.13.0 的 `view_hit` / `view_link_at` /

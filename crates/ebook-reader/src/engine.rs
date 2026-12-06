@@ -1445,6 +1445,11 @@ impl Engine {
             return Err(EngineError::ChapterOutOfRange(index as u32));
         }
         self.view_measure(index)?;
+        // A measured chapter is not necessarily the focused one: another
+        // `view_chapter` may have run since. Page/hit/link/selection calls
+        // answer for `last`, so measuring a chapter also makes it current.
+        let (viewport, style) = self.view_config()?;
+        self.focus(index, viewport, style)?;
         self.flow
             .as_ref()
             .map(|flow| flow.chapter(index))

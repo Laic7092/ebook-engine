@@ -968,6 +968,70 @@ fn view_page_and_interactions_are_chapter_local() {
 }
 
 #[test]
+fn a_view_page_is_the_chapter_it_names_not_the_last_one() {
+    let _guard = serial();
+    let font = font();
+    if font.is_empty() {
+        eprintln!("没有中文字体，跳过 view page chapter 测试");
+        return;
+    }
+    let title = CString::new("两章").unwrap();
+    let engine = unsafe { eb_plain_new_book(title.as_ptr()) };
+    assert!(!engine.is_null());
+    let a = CString::new("第一章").unwrap();
+    let b = CString::new("第二章").unwrap();
+    let text_a = CString::new("第一章的正文，和第二章完全不一样。\n第二行。\n第三行。").unwrap();
+    let text_b = CString::new("第二章的文字更短。").unwrap();
+    assert_eq!(
+        eb_plain_append_chapter(engine, a.as_ptr(), text_a.as_ptr()),
+        1
+    );
+    assert_eq!(
+        eb_plain_append_chapter(engine, b.as_ptr(), text_b.as_ptr()),
+        2
+    );
+    assert!(unsafe { eb_plain_register_font(engine, font.as_ptr(), font.len()) } >= 0);
+    assert_eq!(
+        view_begin(engine, 400.0, 700.0, 0.0, 24.0, 0.0, 24.0, 1.0, 1.0, 0.0, 0.0, 0),
+        2
+    );
+
+    let render = |spine: u32, path: &str| {
+        let c = CString::new(path).unwrap();
+        assert_eq!(
+            eb_plain_view_page_raw(engine, spine, 0, 1.0, 0, 0, false, c.as_ptr()),
+            0
+        );
+        std::fs::read(path).unwrap()
+    };
+
+    // 先量第 1 章（last 变成第 1 章），再画第 0 章的第一页。
+    assert!(eb_plain_view_chapter(engine, 1).ok == 1);
+    let first = std::env::temp_dir().join("eb-view-page-a.eqp");
+    let after_b = render(0, first.to_str().unwrap());
+
+    // 把第 0 章量回来；同一页必须逐字节相同。
+    assert!(eb_plain_view_chapter(engine, 0).ok == 1);
+    let second = std::env::temp_dir().join("eb-view-page-b.eqp");
+    let focused = render(0, second.to_str().unwrap());
+    assert_eq!(after_b, focused, "页用了「上次排版的那一章」");
+    assert_ne!(after_b, render(1, first.to_str().unwrap()));
+
+    // view_hit 之后，跟随它的行文本/选区读到的也必须是这一章。
+    let _ = eb_plain_view_chapter(engine, 1);
+    let hit = eb_plain_view_hit(engine, EbViewPos { spine: 0, y: 1.0 }, 40.0, 10.0);
+    assert_eq!(hit.ok, 1);
+    assert_eq!(
+        eb_plain_page_count(engine),
+        eb_plain_view_page_count(engine, 0)
+    );
+
+    let _ = std::fs::remove_file(&first);
+    let _ = std::fs::remove_file(&second);
+    eb_plain_close(engine);
+}
+
+#[test]
 fn view_requires_a_handle_and_a_book() {
     let _guard = serial();
     let pos = EbViewPos { spine: 0, y: 0.0 };
