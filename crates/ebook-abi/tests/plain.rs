@@ -1,6 +1,6 @@
 //! 标量 C 面的往返测试：真实 `extern "C"` 入口，位图落到临时文件。
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 
 use ebook_abi::plain::*;
 use ebook_abi::EbEngine;
@@ -1260,4 +1260,371 @@ fn a_view_tile_can_be_written_text_first_and_cancelled() {
     let _ = std::fs::remove_file(&full_path);
     let _ = std::fs::remove_file(&again);
     eb_plain_close(engine);
+}
+
+fn fingerprint_text(engine: *mut EbEngine) -> String {
+    let ptr = eb_plain_view_fingerprint(engine);
+    assert!(!ptr.is_null());
+    unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned()
+}
+
+/// 指纹只由排版输入决定：同输入同串，改任何一个输入串都变。
+#[test]
+fn view_fingerprint_covers_every_layout_input() {
+    let _guard = serial();
+    let title = CString::new("指纹").unwrap();
+    let text = CString::new("一行正文，用来确保 view 有章节。\n第二行。").unwrap();
+
+    let base = EbLayoutOptions {
+        size: std::mem::size_of::<EbLayoutOptions>() as u32,
+        version: EB_LAYOUT_OPTIONS_VERSION,
+        spine: 0,
+        width: 400.0,
+        height: 700.0,
+        top: 10.0,
+        right: 24.0,
+        bottom: 12.0,
+        left: 24.0,
+        font_scale: 1.0,
+        line_scale: 1.2,
+        letter_px: 0.5,
+        word_px: 1.5,
+        align: 1,
+        text_rules: 0b01 | 0b01 << 2 | 0b01 << 4,
+        profile: 2,
+    };
+    // 还没 begin 时是空串。
+    let empty_engine = unsafe { eb_plain_new_book(c"空".as_ptr()) };
+    assert!(!empty_engine.is_null());
+    assert_eq!(fingerprint_text(empty_engine), "");
+    assert_eq!(fingerprint_text(std::ptr::null_mut()), "");
+    eb_plain_close(empty_engine);
+
+    let engine = unsafe { eb_plain_new_book(title.as_ptr()) };
+    assert_eq!(
+        eb_plain_append_chapter(engine, c"第一章".as_ptr(), text.as_ptr()),
+        1
+    );
+    let fingerprint = |options: &EbLayoutOptions| {
+        assert!(unsafe { eb_plain_view_begin(engine, options) } >= 1);
+        fingerprint_text(engine)
+    };
+    let first = fingerprint(&base);
+    assert_eq!(fingerprint(&base), first, "同一输入必须同串");
+    assert_eq!(fingerprint(&base), first, "重复 begin 不能改变指纹");
+
+    let mut changes: Vec<(&str, EbLayoutOptions)> = Vec::new();
+    let mut change = |name: &'static str, edit: &dyn Fn(&mut EbLayoutOptions)| {
+        let mut options = base;
+        edit(&mut options);
+        changes.push((name, options));
+    };
+    change("width", &|o| o.width = 401.0);
+    change("height", &|o| o.height = 701.0);
+    change("top", &|o| o.top = 11.0);
+    change("right", &|o| o.right = 25.0);
+    change("bottom", &|o| o.bottom = 13.0);
+    change("left", &|o| o.left = 25.0);
+    change("font_scale", &|o| o.font_scale = 1.1);
+    change("line_scale", &|o| o.line_scale = 1.3);
+    change("letter_px", &|o| o.letter_px = 0.6);
+    change("word_px", &|o| o.word_px = 1.6);
+    change("align", &|o| o.align = 4);
+    change("text_rules", &|o| o.text_rules = 0b10);
+    change("profile", &|o| o.profile = 1);
+    for (name, options) in changes {
+        assert_ne!(fingerprint(&options), first, "{name} 没有进入指纹");
+    }
+    assert_eq!(fingerprint(&base), first, "改回来应当回到同一个串");
+
+    // 字体集合（含内容摘要）也是输入。
+    if let Ok(font) = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/font/test.ttf"
+    )) {
+        let before = fingerprint(&base);
+        assert!(unsafe { eb_plain_register_font(engine, font.as_ptr(), font.len()) } >= 0);
+        assert_ne!(
+            fingerprint(&base),
+            before,
+            "换字体没有进入指纹（宿主会把旧页当成新页）"
+        );
+    }
+
+    eb_plain_close(engine);
+}
+
+/// 页下标与章内进度只认 `(spine, y)`：页边界归本页，章末归最后一页，
+/// 别的章量没量都不影响这一章的刻度。
+#[test]
+fn view_page_at_and_chapter_progress_are_chapter_local() {
+    let _guard = serial();
+    let Ok(font) = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/font/test.ttf"
+    )) else {
+        eprintln!("fixtures/font/test.ttf 不在，跳过");
+        return;
+    };
+    let engine = unsafe { eb_plain_new_book(c"分页".as_ptr()) };
+    assert!(!engine.is_null());
+    let mut text = String::new();
+    for index in 0..160 {
+        text.push_str(&format!(
+            "Paragraph {index} has enough words to fill several lines of the page, \
+             and the next paragraph keeps the chapter long. "
+        ));
+        text.push('\n');
+    }
+    let text = CString::new(text).unwrap();
+    assert_eq!(
+        eb_plain_append_chapter(engine, c"长章".as_ptr(), text.as_ptr()),
+        1
+    );
+    let short = CString::new("另一章只有一行。").unwrap();
+    assert_eq!(
+        eb_plain_append_chapter(engine, c"短章".as_ptr(), short.as_ptr()),
+        2
+    );
+    assert!(unsafe { eb_plain_register_font(engine, font.as_ptr(), font.len()) } >= 0);
+    assert_eq!(
+        view_begin(engine, 400.0, 700.0, 0.0, 24.0, 0.0, 24.0, 1.0, 1.0, 0.0, 0.0, 0),
+        2
+    );
+    let chapter = eb_plain_view_chapter(engine, 0);
+    assert_eq!(chapter.ok, 1);
+    let pages = eb_plain_view_page_count(engine, 0);
+    assert!(pages > 1, "长章应当有不止一页，实际 {pages}");
+
+    for page in 0..pages {
+        let info = eb_plain_view_page_info(engine, 0, page);
+        assert_eq!(info.ok, 1);
+        assert_eq!(
+            eb_plain_view_page_at(engine, 0, info.start),
+            page,
+            "页边界 start 应属于本页"
+        );
+        if page > 0 {
+            assert_eq!(
+                eb_plain_view_page_at(engine, 0, info.start - 0.5),
+                page - 1,
+                "start 前半个点应属于上一页"
+            );
+        }
+    }
+    assert_eq!(eb_plain_view_page_at(engine, 0, -10.0), 0);
+    assert_eq!(eb_plain_view_page_at(engine, 0, chapter.height), pages - 1);
+    assert_eq!(
+        eb_plain_view_page_at(engine, 0, chapter.height + 500.0),
+        pages - 1
+    );
+    assert_eq!(eb_plain_view_page_at(engine, 99, 0.0), u32::MAX);
+    assert_eq!(
+        eb_plain_view_page_at(std::ptr::null_mut(), 0, 0.0),
+        u32::MAX
+    );
+
+    let y = chapter.height * 0.37;
+    let before = eb_plain_view_chapter_progress(engine, 0, y);
+    assert!((0.0..=1.0).contains(&before));
+    assert!((eb_plain_view_chapter_progress(engine, 0, 0.0) - 0.0).abs() < 1.0e-6);
+    assert!((eb_plain_view_chapter_progress(engine, 0, chapter.height) - 1.0).abs() < 1.0e-6);
+
+    // 量别的章、甚至量整本书，也不能移动这一章同一 y 的刻度。
+    assert!(eb_plain_view_chapter(engine, 1).ok == 1);
+    assert_eq!(eb_plain_view_chapter_progress(engine, 0, y), before);
+    for spine in 0..eb_plain_view_chapter_count(engine) {
+        let _ = eb_plain_view_chapter(engine, spine);
+    }
+    assert_eq!(eb_plain_view_chapter_progress(engine, 0, y), before);
+    assert_eq!(eb_plain_view_chapter_progress(engine, 99, y), -1.0);
+    assert_eq!(
+        eb_plain_view_chapter_progress(std::ptr::null_mut(), 0, y),
+        -1.0
+    );
+
+    eb_plain_close(engine);
+}
+
+/// locator 直接做选区：结果必须与按 line/byte 调 `view_selection` 逐块相同。
+#[test]
+fn view_selection_from_locators_matches_line_byte_selection() {
+    let _guard = serial();
+    let Ok(bytes) = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/demo.epub"
+    )) else {
+        eprintln!("fixtures/demo.epub 不在，跳过");
+        return;
+    };
+    let engine = unsafe { eb_plain_open(bytes.as_ptr(), bytes.len(), c"demo.epub".as_ptr()) };
+    assert!(!engine.is_null());
+    assert_eq!(
+        view_begin(engine, 400.0, 700.0, 0.0, 24.0, 0.0, 24.0, 1.0, 1.0, 0.0, 0.0, 0),
+        2
+    );
+    assert!(eb_plain_view_chapter(engine, 1).ok == 1);
+
+    // 在两个不同的屏幕高度各取一个原文位置。
+    let mut points = Vec::new();
+    for viewport_y in [20.0f32, 80.0, 160.0, 240.0, 360.0] {
+        let hit = eb_plain_view_hit(engine, EbViewPos { spine: 1, y: 0.0 }, 60.0, viewport_y);
+        if hit.ok == 1 && !points.contains(&(hit.line, hit.byte)) {
+            points.push((hit.line, hit.byte));
+            if points.len() == 2 {
+                break;
+            }
+        }
+    }
+    assert!(points.len() == 2, "需要两个不同的原文位置");
+    let (a_line, a_byte) = points[0];
+    let (b_line, b_byte) = points[1];
+    let (a_line, a_byte, b_line, b_byte) = if (a_line, a_byte) <= (b_line, b_byte) {
+        (a_line, a_byte, b_line, b_byte)
+    } else {
+        (b_line, b_byte, a_line, a_byte)
+    };
+
+    assert!(eb_plain_view_chapter(engine, 1).ok == 1);
+    let range = eb_plain_locator_range(engine, 0, a_line, a_byte, 0, b_line, b_byte);
+    assert!(!range.is_null());
+    let range = unsafe { CStr::from_ptr(range) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let mut parts = range.split('|');
+    let a = parts.next().unwrap().to_owned();
+    let b = parts.next().unwrap().to_owned();
+    assert_eq!(parts.next(), None);
+
+    let a_c = CString::new(a).unwrap();
+    let b_c = CString::new(b).unwrap();
+    let from_locator =
+        unsafe { eb_plain_view_selection_locator(engine, 1, a_c.as_ptr(), b_c.as_ptr()) };
+    let direct = eb_plain_view_selection(engine, 1, a_line, a_byte, b_line, b_byte);
+    assert!(!from_locator.is_null(), "locator 选区为空");
+    assert!(!direct.is_null(), "按行选区为空");
+    let from_locator = unsafe { &*from_locator };
+    let direct = unsafe { &*direct };
+    assert_eq!(
+        (from_locator.start.line, from_locator.start.byte),
+        (direct.start.line, direct.start.byte)
+    );
+    assert_eq!(
+        (from_locator.end.line, from_locator.end.byte),
+        (direct.end.line, direct.end.byte)
+    );
+    assert_eq!(from_locator.rect_count, direct.rect_count);
+    for index in 0..from_locator.rect_count as usize {
+        let x = unsafe { &*from_locator.rects.add(index) };
+        let y = unsafe { &*direct.rects.add(index) };
+        assert_eq!(x.page, y.page);
+        assert_eq!((x.x, x.y, x.w, x.h), (y.x, y.y, y.w, y.h));
+    }
+    let text = |selection: &EbSelection| {
+        unsafe { CStr::from_ptr(selection.text) }
+            .to_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(text(from_locator), text(direct));
+
+    // 坏 locator：NULL，并把原因写进 last_error。
+    let bad = unsafe {
+        eb_plain_view_selection_locator(engine, 1, c"not-a-locator".as_ptr(), b_c.as_ptr())
+    };
+    assert!(bad.is_null());
+    let error = unsafe { CStr::from_ptr(eb_plain_last_error()) };
+    assert!(!error.to_bytes().is_empty(), "失败没有设置 last_error");
+
+    // 先释放快照；文本/矩形都归快照。
+    eb_plain_selection_free(from_locator as *const EbSelection as *mut EbSelection);
+    eb_plain_selection_free(direct as *const EbSelection as *mut EbSelection);
+    eb_plain_close(engine);
+}
+
+/// `view_prefetch` 是「先字后图」的第二步：把图解码进缓存，不画。
+#[test]
+fn view_prefetch_warms_the_pictures_without_drawing() {
+    let _guard = serial();
+    let Ok(bytes) = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/demo.epub"
+    )) else {
+        eprintln!("fixtures/demo.epub 不在，跳过");
+        return;
+    };
+    let engine = unsafe { eb_plain_open(bytes.as_ptr(), bytes.len(), c"demo.epub".as_ptr()) };
+    assert!(!engine.is_null());
+    assert_eq!(
+        view_begin(engine, 400.0, 700.0, 0.0, 24.0, 0.0, 24.0, 1.0, 1.0, 0.0, 0.0, 0),
+        2
+    );
+    let chapter = eb_plain_view_chapter(engine, 0);
+    assert_eq!(chapter.ok, 1);
+    assert!(
+        eb_plain_view_prefetch(engine, EbViewPos { spine: 0, y: 0.0 }, chapter.height, 1.0) >= 0,
+        "预热返回负值"
+    );
+    assert_eq!(
+        eb_plain_view_prefetch(
+            std::ptr::null_mut(),
+            EbViewPos { spine: 0, y: 0.0 },
+            100.0,
+            1.0
+        ),
+        -1
+    );
+    eb_plain_close(engine);
+}
+
+/// 开始 view 的约定是「整框 + 四边距」：引擎自己减 top/bottom。两个等价
+/// 的写法必须排出同一章、同一些页。
+#[test]
+fn view_begin_takes_the_full_box_and_its_margins() {
+    let _guard = serial();
+    let text = CString::new("第一段。\n第二段。\n第三段。\n第四段。\n第五段。").unwrap();
+    let open = || {
+        let engine = unsafe { eb_plain_new_book(c"整框".as_ptr()) };
+        assert!(!engine.is_null());
+        assert_eq!(
+            eb_plain_append_chapter(engine, c"第一章".as_ptr(), text.as_ptr()),
+            1
+        );
+        engine
+    };
+
+    let full = open();
+    assert_eq!(
+        view_begin(full, 400.0, 700.0, 50.0, 24.0, 70.0, 24.0, 1.0, 1.0, 0.0, 0.0, 0),
+        1
+    );
+    let reduced = open();
+    assert_eq!(
+        view_begin(reduced, 400.0, 580.0, 0.0, 24.0, 0.0, 24.0, 1.0, 1.0, 0.0, 0.0, 0),
+        1
+    );
+
+    let a = eb_plain_view_chapter(full, 0);
+    let b = eb_plain_view_chapter(reduced, 0);
+    assert_eq!(a.ok, 1);
+    assert_eq!(b.ok, 1);
+    assert!(
+        (a.height - b.height).abs() < 0.01,
+        "章高 {} vs {}",
+        a.height,
+        b.height
+    );
+    let a_pages = eb_plain_view_page_count(full, 0);
+    let b_pages = eb_plain_view_page_count(reduced, 0);
+    assert_eq!(a_pages, b_pages);
+    for page in 0..a_pages {
+        let a = eb_plain_view_page_info(full, 0, page);
+        let b = eb_plain_view_page_info(reduced, 0, page);
+        assert!((a.start - b.start).abs() < 0.01);
+        assert!((a.height - b.height).abs() < 0.01);
+    }
+
+    eb_plain_close(full);
+    eb_plain_close(reduced);
 }

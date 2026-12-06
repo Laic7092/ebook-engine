@@ -408,10 +408,18 @@ uint8_t *eb_plain_page_bytes(EbEngine *engine, uint32_t page, float scale, uint3
  *
  * 位置是 (spine, y) 的章内坐标，不是全书 y。全书总高只用于滚动条，且明确
  * 是估计值。开始后所有 view_* 调用都用 EbViewPos；宿主不再维护“章节 top 表”。
- * 上下留白会被置 0（滚动容器自己留），左右保留。 */
-/* 开始滚动会话；回章节数（>= 0），出错为负。 */
+ *
+ * 约定：width/height 是**整框**（滚动容器/页面的完整尺寸），top/right/
+ * bottom/left 是这个框里的四边距。引擎自己用 height - top - bottom 得到正文
+ * 高度；宿主不要把上下边距先减掉再把 top/bottom 传 0。左右边距始终是正文
+ * 栏宽的一部分。 */
+/* 开始滚动会话；回章节数（> 0），出错为负。 */
 int32_t eb_plain_view_begin(EbEngine *engine, const EbLayoutOptions *options);
 uint32_t eb_plain_view_chapter_count(EbEngine *engine);
+/* 这次 view 的排版输入指纹（字号/行距/字距/词距/对齐/禁则/档案、视口、
+ * 四边距、字体集合）。同输入同串，任何输入变了串就变。指针归句柄字符串池，
+ * eb_plain_close 前有效；还没 begin 时是空串。直接拼进页/带子文件名。 */
+const char *eb_plain_view_fingerprint(EbEngine *engine);
 /* 实测一章的内容高度。ok == 0 表示下标越界或这一章排不出来。 */
 EbViewChapter eb_plain_view_chapter(EbEngine *engine, uint32_t spine);
 /* 估计一章的高度；不排版。 */
@@ -426,8 +434,13 @@ EbViewPos eb_plain_view_line(EbEngine *engine, uint32_t spine, uint32_t line);
 EbViewPos eb_plain_view_anchor(EbEngine *engine, uint32_t spine, const char *fragment);
 /* 位置 + 视口内点 → 原文位置。 */
 EbViewHit eb_plain_view_hit(EbEngine *engine, EbViewPos pos, float x, float viewport_y);
-/* 位置 → 全书进度 0..1（估计；只用于进度条）。 */
+/* 位置 → 全书进度 0..1。这是**全书估计值**：依赖未量章的估计高度，只用于
+ * 进度条/滚动条。 */
 float eb_plain_view_progress(EbEngine *engine, EbViewPos pos);
+/* 章内进度 0..1：只依赖这一章的排版，别的章量没量都不影响。
+ * 只用于显示，不是可持久化的位置：排版/字号/边距一变它就会变；宿主保存
+ * 阅读位置仍然只存 locator。 */
+float eb_plain_view_chapter_progress(EbEngine *engine, uint32_t spine, float y);
 /* 位置 + 视口内点 → 链接地址（"" 没有）。分页与滚动共用。 */
 const char *eb_plain_view_link_at(EbEngine *engine, EbViewPos pos, float x,
                                   float viewport_y);
@@ -435,6 +448,9 @@ const char *eb_plain_view_link_at(EbEngine *engine, EbViewPos pos, float x,
 uint32_t eb_plain_view_page_count(EbEngine *engine, uint32_t spine);
 /* 一章里一页的元数据（start 是页顶在章内流坐标里的位置）。 */
 EbPageInfo eb_plain_view_page_info(EbEngine *engine, uint32_t spine, uint32_t page);
+/* 章内流坐标 y 落在哪一页；y < 0 当 0，y >= 章高当最后一页，页边界
+ * （y == start）属于该页。无章/失败返回 UINT32_MAX。 */
+uint32_t eb_plain_view_page_at(EbEngine *engine, uint32_t spine, float y);
 /* 一章里一页的位图，同 eb_plain_page_raw。 */
 int32_t eb_plain_view_page_raw(EbEngine *engine, uint32_t spine, uint32_t page,
                                float scale, uint32_t ink, uint32_t paper, bool bold,
@@ -444,6 +460,11 @@ int32_t eb_plain_view_page_raw(EbEngine *engine, uint32_t spine, uint32_t page,
 EbSelection *eb_plain_view_selection(EbEngine *engine, uint32_t spine,
                                      uint32_t a_line, uint32_t a_byte,
                                      uint32_t b_line, uint32_t b_byte);
+/* 两个引擎产出的 locator（spine:node:offset）→ 选区；矩形仍是章内流坐标。
+ * 解析失败/不属于这一章返回 NULL，原因见 eb_plain_last_error。
+ * 快照由 eb_plain_view_selection_locator 分配，用完 eb_plain_selection_free。 */
+EbSelection *eb_plain_view_selection_locator(EbEngine *engine, uint32_t spine,
+                                             const char *a, const char *b);
 /* 画一屏 view，写成 EQP1。回 0 成功，-1 句柄/路径错，-2 画不出来，
  * EB_VIEW_CANCELLED 被取消（未落盘）。
  *
@@ -457,8 +478,12 @@ uint8_t *eb_plain_view_tile_bytes(EbEngine *engine, const EbViewTileOptions *opt
 /* 画面换代：正在画的那一块在解下一张图之前停下。不取引擎锁。 */
 void eb_plain_view_cancel(EbEngine *engine);
 
-/* 预热这一块里的图片：解码进缓存，不画。回这次真解了几张，-1 句柄/参数错。
- * 先 skip_images 画字，再在读者走到之前把图解掉，走到时那块只剩 blit。 */
+/* 预热这一块里的图片：按与 tile 相同的窗口解码进图片缓存，一个像素都不画。
+ * 回这次真解了几张（没有图的块返回 0），-1 句柄/参数错。
+ *
+ * 宿主用它把「图」从「字」里分出来：先 skip_images 画字（几毫秒），再在
+ * 读者走到之前调用这里把图解码好，走到时那块只剩 blit。可以重复调用；
+ * 已经在缓存里的图不重复解码，返回 0。 */
 int32_t eb_plain_view_prefetch(EbEngine *engine, EbViewPos pos, float height, float scale);
 
 /* ---- 位置与交互 ---- */

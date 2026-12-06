@@ -832,6 +832,48 @@ impl Engine {
         Ok(())
     }
 
+    /// 按 `spine` 取一份整章排版：`last` 只当缓存，只有它正好是这一章才
+    /// 直接复用；否则去跨章缓存找，最后才重新排。页、进度、选区、位图都
+    /// 走这里，所以调用顺序不影响结果——先量了哪一章、上次画了哪一章都不
+    /// 参与判断。
+    ///
+    /// 调用方拿到的是拥有值；读完用 [`Self::put_chapter_layout`] 放回 `last`。
+    fn take_chapter_layout(&mut self, spine: usize) -> Result<LastLayout, EngineError> {
+        self.view_check()?;
+        let count = self.chapter_count();
+        if spine >= count {
+            return Err(EngineError::ChapterOutOfRange(spine as u32));
+        }
+        let (viewport, style) = self.view_config()?;
+        let font_rev = self.font_rev;
+        let limits = self.limits;
+        let matches =
+            |layout: &LastLayout| layout.matches(spine, viewport, style, font_rev, limits, None);
+        let layout = if self.last.as_ref().is_some_and(&matches) {
+            self.last.take().expect("checked above")
+        } else if let Some(index) = self.chapters.iter().position(&matches) {
+            self.chapters.remove(index)
+        } else {
+            self.build_layout(spine, viewport, style, None, None)?
+        };
+        // 页/选区查询以前经 `view_chapter` 顺带量了这一章；保留这个副作用，
+        // 否则问过页之后 `view_total_estimate` 仍把这一章当估计值。
+        if let Some(flow) = self.flow.as_mut() {
+            if !flow.heights.is_measured(spine) {
+                flow.heights.set_measured(spine, layout.ir.content_height);
+            }
+        }
+        Ok(layout)
+    }
+
+    /// 把 [`Self::take_chapter_layout`] 拿走的整章排版放回 `last`，并让旧的
+    /// 那一章进跨章缓存。只负责缓存，不改变这一章已经量过的高度。
+    fn put_chapter_layout(&mut self, layout: LastLayout) {
+        if let Some(previous) = self.last.replace(layout) {
+            self.remember(previous);
+        }
+    }
+
     /// 首屏专用：只排到流坐标 `need` 为止。
     ///
     /// 与 [`Self::focus`] 的区别是它接受**前缀**：长章的首帧不必等整章排完。
@@ -1395,8 +1437,11 @@ impl Engine {
     /// 设置 flow 的视口/样式并建立高度估计。**不排版任何章，也不保存位置**。
     ///
     /// 位置由宿主保存为 [`ViewPos`]。这里只做两件事：记住 viewport/style，
-    /// 为每章算一个估计高度（只给滚动条）。上下 inset 置 0：滚动容器的上下
-    /// 留白由宿主负责，左右留白仍留在章里。
+    /// 为每章算一个估计高度（只给滚动条）。
+    ///
+    /// `viewport` 是**整框**：`width`/`height` 是滚动容器的完整尺寸，
+    /// `insets` 是这个框里的四边距。引擎自己用 `height - top - bottom` 得到
+    /// 正文高度；宿主不要把上下边距先减掉再把 `top`/`bottom` 传 0。
     ///
     /// 同样的视口/样式/字体再调一次不会丢失已实测的高度；字体换了会把实测值
     /// 退回估计值（旧高度属于旧字体），但保留配置。
@@ -1794,30 +1839,34 @@ impl Engine {
         a: Location,
         b: Location,
     ) -> Result<Option<SelectionResult>, EngineError> {
-        self.view_check()?;
-        let count = self.chapter_count();
-        if spine >= count {
-            return Err(EngineError::ChapterOutOfRange(spine as u32));
-        }
-        self.view_measure(spine)?;
-        let (viewport, style) = self.view_config()?;
-        self.focus(spine, viewport, style)?;
-        let Some(last) = self.last.as_ref() else {
-            return Ok(None);
+        let layout = self.take_chapter_layout(spine)?;
+        let selection = selection_in(&layout, a, b);
+        self.put_chapter_layout(layout);
+        Ok(selection)
+    }
+
+    /// 两个稳定 locator → 选区。`a` / `b` 必须由同一章的 `locator_at` /
+    /// `locator_range` 产出；解析/换算失败返回 `None`。矩形仍是章内流坐标。
+    pub fn view_selection_locator(
+        &mut self,
+        spine: usize,
+        a: &Locator,
+        b: &Locator,
+    ) -> Result<Option<SelectionResult>, EngineError> {
+        let layout = self.take_chapter_layout(spine)?;
+        let locate = |locator: &Locator| -> Option<Location> {
+            if locator.spine as usize != layout.spine {
+                return None;
+            }
+            let anchor = layout.doc.anchor_of(locator.node)?;
+            layout.ir.location_of(&anchor.with_offset(locator.offset))
         };
-        let reader = last.reader();
-        let selection = reader.selection(a, b);
-        let (start, end) = selection.normalize();
-        Ok(Some(SelectionResult {
-            start,
-            end,
-            rects: reader
-                .selection_flow_rects(&selection)
-                .into_iter()
-                .map(|rect| ebook_layout::SelectionRect { page: 0, rect })
-                .collect(),
-            text: reader.selection_text(&last.doc, &selection),
-        }))
+        let selection = match (locate(a), locate(b)) {
+            (Some(a), Some(b)) => selection_in(&layout, a, b),
+            _ => None,
+        };
+        self.put_chapter_layout(layout);
+        Ok(selection)
     }
 
     /// 行号 → 位置（行盒顶边）。目录/链接跳转用它。
@@ -1857,7 +1906,73 @@ impl Engine {
         }))
     }
 
-    /// 位置 → 全书进度 0..=1。用当前高度索引，不触发全书排版；只用于进度条。
+    /// 一章的页数。按 `spine` 取/建排版，不看 `last` 是哪一章。
+    pub fn view_page_count(&mut self, spine: usize) -> Result<u32, EngineError> {
+        let layout = self.take_chapter_layout(spine)?;
+        let count = layout.ir.pages.len() as u32;
+        self.put_chapter_layout(layout);
+        Ok(count)
+    }
+
+    /// 一章里一页的元数据。页号越界或没有这一章时 `None`。
+    pub fn view_page_info(
+        &mut self,
+        spine: usize,
+        page: u32,
+    ) -> Result<Option<PageBox>, EngineError> {
+        let layout = self.take_chapter_layout(spine)?;
+        let info = layout
+            .ir
+            .pages
+            .get(page as usize)
+            .filter(|item| item.index == page)
+            .map(|item| PageBox {
+                index: item.index,
+                start: item.origin.y,
+                width: item.size.w,
+                height: item.size.h,
+                inset: item.inset,
+                line_from: item.lines.start,
+                line_len: item.lines.len,
+                progress: layout.reader().progress(Location {
+                    page: item.index,
+                    line: item.lines.start,
+                    byte: 0,
+                }),
+            });
+        self.put_chapter_layout(layout);
+        Ok(info)
+    }
+
+    /// 章内流坐标 `y` 落在哪一页。`y < 0` 当 0；`y >= 章高` 当最后一页。
+    /// 页边界（`y == start`）属于该页。没有这一章或没有页时 `None`。
+    pub fn view_page_at(&mut self, spine: usize, y: f32) -> Result<Option<u32>, EngineError> {
+        let layout = self.take_chapter_layout(spine)?;
+        let page = page_at_in(&layout.ir, y);
+        self.put_chapter_layout(layout);
+        Ok(page)
+    }
+
+    /// 章内进度 0..=1：只看这一章自己的排版，不依赖其它章量过没有。
+    ///
+    /// **只用于显示**，不是可持久化的位置：排版、字号、边距一变它就会变。
+    /// 宿主保存阅读位置仍然只存 locator。
+    pub fn view_chapter_progress(&mut self, spine: usize, y: f32) -> Result<f32, EngineError> {
+        let layout = self.take_chapter_layout(spine)?;
+        let height = layout.ir.content_height;
+        let progress = if height > 0.0 && height.is_finite() {
+            let y = if y.is_finite() { y } else { 0.0 };
+            (y / height).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.put_chapter_layout(layout);
+        Ok(progress)
+    }
+
+    /// 位置 → 全书进度 0..=1。这是**全书估计值**：分子/分母都来自高度索引，
+    /// 未量过的章还是估计高度。只给进度条/滚动条；章内刻度和页定位用
+    /// [`Self::view_chapter_progress`] / [`Self::view_page_at`]。
     pub fn view_progress(&mut self, pos: ViewPos) -> Result<f32, EngineError> {
         let pos = self.view_normalize(pos)?;
         self.view_check()?;
@@ -1873,6 +1988,17 @@ impl Engine {
         }
         let offset = flow.heights.top(pos.spine as usize) + pos.y;
         Ok((offset / total).clamp(0.0, 1.0))
+    }
+
+    /// 一屏的时间顺序由这一章的排版决定；`view_fingerprint` 把这些输入压成
+    /// 一个短串，宿主可以直接拼进页/带子的文件名。
+    pub fn view_fingerprint(&self) -> Option<String> {
+        let flow = self.flow.as_ref()?;
+        let font = self.font.as_ref().map(FontBook::fingerprint).unwrap_or(0);
+        Some(format!(
+            "v1-{:016x}",
+            view_fingerprint_hash(flow.viewport, flow.style, font)
+        ))
     }
 
     /// 画一屏。`pos` 是视口顶边，`height` 是视口高（点）。
@@ -2386,6 +2512,35 @@ impl Engine {
         line_y_of(&self.last.as_ref()?.ir, page, line)
     }
 
+    /// 光栅化 `spine` 章的一页。按 `spine` 取/建排版，不读「上次排了哪章」。
+    #[allow(clippy::too_many_arguments)]
+    pub fn view_bitmap(
+        &mut self,
+        spine: usize,
+        page: u32,
+        scale: f32,
+        ink: u32,
+        paper: u32,
+        bold: bool,
+    ) -> Result<Bitmap, EngineError> {
+        let layout = self.take_chapter_layout(spine)?;
+        let result = render_bitmap(
+            &layout,
+            &mut self.font,
+            &self.backend,
+            &mut self.images,
+            self.limits,
+            page,
+            scale,
+            ink,
+            paper,
+            bold,
+            self.store.as_deref(),
+        );
+        self.put_chapter_layout(layout);
+        result
+    }
+
     /// 光栅化一页。`scale` 是设备像素比（1..4），`ink`/`paper` 是
     /// `0xRRGGBBAA`：`ink` 为 0 表示不做墨色修正，`paper` 为 0 表示白纸。
     pub fn bitmap(
@@ -2785,6 +2940,73 @@ fn render_bitmap(
         height,
         rgba: surface.into_rgba(),
     })
+}
+
+/// 章内流坐标 → 页下标。页按 `origin.y` 递增；边界属于它开始的那一页。
+fn page_at_in(ir: &LayoutResult, y: f32) -> Option<u32> {
+    let last = ir.pages.len().checked_sub(1)?;
+    let y = if y.is_finite() { y.max(0.0) } else { 0.0 };
+    if y >= ir.content_height {
+        return Some(last as u32);
+    }
+    let next = ir.pages.partition_point(|page| page.origin.y <= y);
+    Some(next.saturating_sub(1).min(last) as u32)
+}
+
+/// 两个 `Location` → 选区。调用方已经拿着那一章的排版，所以这里不碰
+/// `self.last`，也不依赖是哪一章被量过。
+fn selection_in(layout: &LastLayout, a: Location, b: Location) -> Option<SelectionResult> {
+    let reader = layout.reader();
+    let selection = reader.selection(a, b);
+    let (start, end) = selection.normalize();
+    Some(SelectionResult {
+        start,
+        end,
+        rects: reader
+            .selection_flow_rects(&selection)
+            .into_iter()
+            .map(|rect| ebook_layout::SelectionRect { page: 0, rect })
+            .collect(),
+        text: reader.selection_text(&layout.doc, &selection),
+    })
+}
+
+/// view 的排版输入指纹。所有浮点按 bit 入哈希，`-0.0`/`0.0` 也分开；
+/// 字体用 `FontBook::fingerprint`（face 摘要 + 描述），不是字体 id。
+fn view_fingerprint_hash(viewport: Viewport, style: Style, font: u64) -> u64 {
+    fn mix(hash: &mut u64, value: u64) {
+        *hash ^= value;
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    fn text(hash: &mut u64, value: &str) {
+        for &byte in value.as_bytes() {
+            mix(hash, byte as u64);
+        }
+    }
+    fn f32_bits(hash: &mut u64, value: f32) {
+        mix(hash, value.to_bits() as u64);
+    }
+
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    text(&mut hash, "ebook-view-fingerprint-v1");
+    mix(&mut hash, POLICY_REV as u64);
+    mix(&mut hash, IR_VERSION.major as u64);
+    mix(&mut hash, IR_VERSION.minor as u64);
+    mix(&mut hash, font);
+    f32_bits(&mut hash, viewport.width);
+    f32_bits(&mut hash, viewport.height);
+    f32_bits(&mut hash, viewport.insets.top);
+    f32_bits(&mut hash, viewport.insets.right);
+    f32_bits(&mut hash, viewport.insets.bottom);
+    f32_bits(&mut hash, viewport.insets.left);
+    f32_bits(&mut hash, style.font_scale);
+    f32_bits(&mut hash, style.line_scale);
+    f32_bits(&mut hash, style.letter_px);
+    f32_bits(&mut hash, style.word_px);
+    mix(&mut hash, style.align as u64);
+    mix(&mut hash, style.text_rules as u64);
+    mix(&mut hash, style.profile as u64);
+    hash
 }
 
 /// 页内行号 → 流坐标（行盒顶边）。首屏前缀和整章共用这一份换算。

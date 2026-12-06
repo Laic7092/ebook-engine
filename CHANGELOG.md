@@ -2,6 +2,56 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.13.3] - 2026-12-06
+
+**把宿主还在自己算的几何收回引擎。** 只做加法与内部重构：没有删导出、没有
+改既有 `repr(C)` 结构，`EB_ABI_VERSION` 仍是 6。
+
+### Added
+
+- `eb_plain_view_fingerprint(engine)`：这次 view 的排版输入指纹（字号/行距/
+  字距/词距/对齐/禁则/档案、视口宽高、四边距、字体集合含内容摘要）。同输入
+  同串，任一输入变了串就变；宿主可以直接拼进页/带子的文件名。
+- `eb_plain_view_page_at(engine, spine, y)`：章内流坐标 → 页下标。`y < 0`
+  当 0，`y >= 章高` 当最后一页，`y == page.start` 属于该页，无章返回
+  `UINT32_MAX`。宿主不再维护 `pageStarts` 或自己线性扫页。
+- `eb_plain_view_chapter_progress(engine, spine, y)`：章内进度 0..1，只依赖
+  这一章的排版；别的章量没量、量得准不准都不影响。它只用于显示，不是
+  可持久化位置（排版/字号/边距一变就变）；持久化仍用 locator。
+- `eb_plain_view_selection_locator(engine, spine, a, b)`：两个引擎产出的
+  `spine:node:offset` locator 直接做选区，矩形仍是章内流坐标。解析失败返回
+  NULL 并设置 `eb_plain_last_error`。
+- 页、选区、链接查询改为按 `spine` 取/建排版，不再先 `view_chapter` 聚焦
+  再读 `last`。`view_chapter` 仍会量这一章并把它设为当前章（现有宿主依赖
+  这个副作用），但其它按 `spine` 命名的入口不再依赖「上次排了哪章」。
+- `eb_plain_view_prefetch` 的头文件注释写清了用途与返回码，并补了测试。
+
+### Changed
+
+- `eb_plain_view_progress` 明确为**全书估计值**（依赖未量章的估计高度），
+  只给总进度条/滚动条；章内刻度用 `eb_plain_view_chapter_progress`。
+- `eb_plain_view_begin` 的约定写死为「整框 + 四边距」：`width`/`height` 是
+  完整视口，`top`/`right`/`bottom`/`left` 是四边距，引擎自己扣掉上下边距。
+  宿主不要再先把高度减掉再把 `top`/`bottom` 传 0。
+- 0.13.3 撤回了「marks 进入 tile/page 绘制」的改动：内容位图（L0）仍然只有
+  文字、图片和链接下划线；笔记/搜索/选区标记（L1/L2）继续由宿主叠加。
+  `EbViewTileOptions` 和页面位图入口没有新增字段。
+
+### 宿主现在可以删掉
+
+- `layoutTag()` / `fileTag()` 里手写的字号、行距、边距、字距、词距、对齐、
+  文本政策、档案和字体键：改用 `eb_plain_view_fingerprint` 拼文件名。
+- `pageStarts` 数组、`pageStartsOf()` 与 `pageAt()` 线性扫：改用
+  `eb_plain_view_page_at(engine, spine, y)`。
+- 滚动/分页里自己算的 `local / chapterHeight` 显示刻度：改用
+  `eb_plain_view_chapter_progress(engine, spine, y)`；保存位置仍存 locator。
+- 笔记/搜索/选区里自己拆 `spine:node:byte`、调 `locate` 再调 `viewSelect`
+  的那一段：改用 `eb_plain_view_selection_locator(engine, spine, a, b)`。
+- 页/带子绘制前为了拿到正确章而做的 `view_chapter` 预热：页、选区、链接
+  入口已经按 `spine` 自己取/建排版。
+- 保留 `FlowMark` 与页/带子两套 `highlightsFor`：本次**没有**把用户标记
+  并入内容位图，裁剪/上色/alpha 混合仍在宿主做。
+
 ## [0.13.2] - 2026-12-06
 
 ### Fixed
