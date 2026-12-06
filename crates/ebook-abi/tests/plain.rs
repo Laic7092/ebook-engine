@@ -399,6 +399,13 @@ fn view_session_is_cross_chapter_and_tile_rendering_works() {
     let bad = unsafe { eb_plain_view_anchor(engine, 99, c"note".as_ptr()) };
     assert_eq!(bad.spine, u32::MAX);
 
+    // The exact line, not a point that a hit test has to round back to one.
+    let fragment_line = unsafe { eb_plain_view_fragment_line(engine, 0, c"note".as_ptr()) };
+    assert!(fragment_line >= 0);
+    assert_eq!(eb_plain_view_line(engine, 0, fragment_line as u32).spine, 0);
+    let no_line = unsafe { eb_plain_view_fragment_line(engine, 0, c"nope".as_ptr()) };
+    assert_eq!(no_line, -1);
+
     // 进度：书首 0，书尾 1。
     assert!(eb_plain_view_progress(engine, origin).abs() < 1.0e-6);
     let end = eb_plain_view_progress(

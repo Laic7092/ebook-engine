@@ -422,6 +422,9 @@ EbViewPos eb_plain_view_advance(EbEngine *engine, EbViewPos pos, float dy);
 EbViewPos eb_plain_view_line(EbEngine *engine, uint32_t spine, uint32_t line);
 /* "#fragment" → 位置；spine == UINT32_MAX 表示没有。 */
 EbViewPos eb_plain_view_anchor(EbEngine *engine, uint32_t spine, const char *fragment);
+/* "#fragment" → 行号；-1 表示没有这个锚点或行。 */
+int32_t eb_plain_view_fragment_line(EbEngine *engine, uint32_t spine,
+                                    const char *fragment);
 /* 位置 + 视口内点 → 原文位置。 */
 EbViewHit eb_plain_view_hit(EbEngine *engine, EbViewPos pos, float x, float viewport_y);
 /* 位置 → 全书进度 0..1。这是**全书估计值**：依赖未量章的估计高度，只用于

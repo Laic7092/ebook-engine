@@ -61,6 +61,15 @@ pub fn paint(
         page.size.w + page.inset.horizontal(),
         page.size.h + page.inset.vertical(),
     ));
+    // A page owns the flow from its own top to the next page's top, not the
+    // whole of its content box: a page that ends early (a paragraph or forced
+    // break) leaves the rest of `size.h` blank, and geometry alone cannot tell
+    // those blank points from the next page's first lines. The page starts are
+    // the layout's own partition, so they are the only correct boundary.
+    let next = ir
+        .pages
+        .get(page.index as usize + 1)
+        .map(|next| next.origin.y);
     paint_ops(
         ir,
         &ir.display.ops,
@@ -69,7 +78,7 @@ pub fn paint(
         origin,
         Some(Band {
             top: page.origin.y,
-            bottom: page.origin.y + page.size.h,
+            bottom: next.unwrap_or(page.origin.y + page.size.h),
         }),
         WindowOptions::default(),
         Some(page.index),

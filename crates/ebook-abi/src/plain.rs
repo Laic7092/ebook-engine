@@ -1139,6 +1139,27 @@ pub unsafe extern "C" fn eb_plain_view_anchor(
         })
 }
 
+/// `#fragment` 锚点 → 行号；没有这个锚点或行时返回 -1。
+///
+/// # Safety
+/// `fragment` 必须是 NUL 结尾的可读字符串。
+#[no_mangle]
+pub unsafe extern "C" fn eb_plain_view_fragment_line(
+    engine: *mut EbEngine,
+    spine: u32,
+    fragment: *const c_char,
+) -> i32 {
+    let Some(fragment) = c_path(fragment) else {
+        return -1;
+    };
+    with_engine(engine, |core| {
+        core.view_fragment_line(spine as usize, &fragment)
+    })
+    .and_then(Result::ok)
+    .flatten()
+    .map_or(-1, |line| line as i32)
+}
+
 /// 位置 + 视口内点 → 原文位置。
 #[no_mangle]
 pub extern "C" fn eb_plain_view_hit(

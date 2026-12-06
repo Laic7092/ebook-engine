@@ -90,9 +90,11 @@ fn line_of_anchor(ir: &LayoutResult, anchor: &Anchor) -> Option<u32> {
     fallback
 }
 
-/// The first text node after `anchor` in document order: nodes are pushed in
-/// that order, so the node with the anchor's path, then the next text, is it.
-fn next_text_after<'a>(doc: &'a StyledDoc, anchor: &Anchor) -> Option<&'a Anchor> {
+/// The first text node with words after `anchor` in document order: nodes are
+/// pushed in that order, so the node with the anchor's path, then the next
+/// text, is it. Whitespace between blocks is a text node too, and is skipped:
+/// it has no line to land on.
+fn next_text_after(doc: &StyledDoc, anchor: &Anchor) -> Option<u32> {
     let mut seen = false;
     for node in &doc.nodes {
         let Some(src) = node.src.as_ref() else {
@@ -107,11 +109,55 @@ fn next_text_after<'a>(doc: &'a StyledDoc, anchor: &Anchor) -> Option<&'a Anchor
             }
             continue;
         }
-        if node.kind.is_text() {
-            return Some(src);
+        if let ebook_ir::NodeKind::Text(span) = node.kind {
+            // The newline between two block elements is a text node too. It
+            // is not the text the anchor names, and it has no line to land on.
+            if !doc.text_of(span).trim().is_empty() {
+                return Some(span.start);
+            }
         }
     }
     None
+}
+
+/// The absolute source offset of the first text with words inside a node.
+///
+/// An id often sits on an inline element (`<a id="noteref_1">[1]</a>`): that
+/// element has no line of its own, but the text inside it does.
+fn text_position(doc: &StyledDoc, id: NodeId) -> Option<u32> {
+    let node = doc.node(id);
+    if let ebook_ir::NodeKind::Text(span) = node.kind {
+        if doc.text_of(span).trim().is_empty() {
+            return None;
+        }
+        return Some(span.start);
+    }
+    for &child in doc.kids(id) {
+        if let Some(position) = text_position(doc, child) {
+            return Some(position);
+        }
+    }
+    None
+}
+
+/// The line whose source range contains `position`.
+///
+/// Line boxes store their source as an absolute byte range, so this works for
+/// an anchor inside inline text, where the line starts at an earlier sibling
+/// and no line anchor has the anchor's path.
+fn line_at_source(ir: &LayoutResult, position: u32) -> Option<u32> {
+    let mut before: Option<(u32, u32)> = None;
+    for (index, line) in ir.runs.lines.iter().enumerate() {
+        let start = line.src.start;
+        let end = start.saturating_add(line.src.len);
+        if position >= start && position < end {
+            return Some(index as u32);
+        }
+        if start <= position && before.is_none_or(|(best, _)| start > best) {
+            before = Some((start, index as u32));
+        }
+    }
+    before.map(|(_, index)| index)
 }
 
 /// The last line of the block an empty anchor sits in: its parent's lines.
@@ -141,15 +187,22 @@ fn fragment_line_in(layout: &LastLayout, fragment: &str) -> Option<u32> {
     if let Some(line) = line_of_anchor(&layout.ir, anchor) {
         return Some(line);
     }
-    // 空的内联锚点（`<a id="m1"></a>`，Calibre 的脚注就是这样）自己不成
-    // 行：它的位置是它后面第一个文本节点。锚点在块尾、后面没有同一块里
-    // 的文本时，落在该块的最后一行。
-    if let Some(next) = next_text_after(&layout.doc, anchor) {
-        let parent = &anchor.path[..anchor.path.len().saturating_sub(1)];
-        if next.path.starts_with(parent) {
-            if let Some(line) = line_of_anchor(&layout.ir, next) {
+    // 锚点自己带字（`<a id="noteref_1">[1]</a>`）：它没有独立行，行锚点在
+    // 同一行更早的文本节点上，路径前缀匹配不到；按原文位置找所在行。
+    if let Some(id) = layout.doc.node_by_path(&anchor.path) {
+        if let Some(position) = text_position(&layout.doc, id) {
+            if let Some(line) = line_at_source(&layout.ir, position) {
                 return Some(line);
             }
+        }
+    }
+    // 空的内联锚点（`<a id="m1"></a>`，Calibre 的脚注就是这样）自己不成
+    // 行：它的位置是它后面第一个文本节点。锚点在块尾时，后面那块的第一行
+    // 才是它命名的位置——退回本块最后一行会把读者放在脚注引用那一行，
+    // 分页时常常正好差一页。只有这一章后面再没有字时，才退回本块末行。
+    if let Some(position) = next_text_after(&layout.doc, anchor) {
+        if let Some(line) = line_at_source(&layout.ir, position) {
+            return Some(line);
         }
     }
     last_line_in_block(&layout.ir, anchor)
@@ -3111,5 +3164,71 @@ pub fn insets(top: f32, right: f32, bottom: f32, left: f32) -> EdgesF {
         right,
         bottom,
         left,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ebook_format::xhtml::{build_document, NoAssets};
+    use ebook_layout::{Layout, LayoutEnv, NoImageSizes, PageConstraint, StubMeasurer};
+
+    fn layout_of(xml: &str) -> LastLayout {
+        let mut assets = NoAssets;
+        let built = build_document(xml, 0, &mut assets).expect("xhtml");
+        let env = LayoutEnv {
+            measurer: &StubMeasurer,
+            resources: &NoImageSizes,
+        };
+        let constraint = PageConstraint::new(400.0, 700.0).with_margin(EdgesF::all(8.0));
+        let ir = Layout::new().layout(&built.doc, &env, &constraint);
+        LastLayout {
+            spine: 0,
+            viewport: Viewport::new(400.0, 700.0),
+            style: Style::default(),
+            font_rev: 0,
+            limits: Limits::default(),
+            ir,
+            doc: built.doc,
+            text_color: Rgba8::BLACK,
+            anchors: built.anchors,
+            window: None,
+            covered: f32::INFINITY,
+        }
+    }
+
+    fn line_text(layout: &LastLayout, line: u32) -> &str {
+        layout.doc.text_of(layout.ir.line(line).expect("line").src)
+    }
+
+    #[test]
+    fn an_empty_anchor_at_a_block_end_names_the_next_block() {
+        // A footnote marker after the last word of a paragraph: the target is
+        // the note below it, not the paragraph line the marker sits on.
+        let layout = layout_of(concat!(
+            "<html><body style=\"margin:0\">",
+            "<p>reference paragraph<a id=\"n1\"></a></p>",
+            "<p>footnote body</p>",
+            "</body></html>"
+        ));
+        let line = fragment_line_in(&layout, "n1").expect("n1 anchor");
+        let text = line_text(&layout, line);
+        assert!(text.contains("footnote body"), "anchor line: {text}");
+    }
+
+    #[test]
+    fn an_anchor_inside_inline_text_names_its_own_line() {
+        // The reverse link of a footnote (`<a id="noteref_1">[1]</a>`) sits in
+        // the middle of a line. Its line anchor starts at an earlier sibling,
+        // so matching the anchor path alone finds nothing.
+        let layout = layout_of(concat!(
+            "<html><body style=\"margin:0\">",
+            "<p>the marker <a id=\"m1\">[1]</a> is on this line</p>",
+            "<p>the note below it</p>",
+            "</body></html>"
+        ));
+        let line = fragment_line_in(&layout, "m1").expect("m1 anchor");
+        let text = line_text(&layout, line);
+        assert!(text.contains("the marker"), "anchor line: {text}");
     }
 }

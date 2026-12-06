@@ -6,6 +6,7 @@ use ebook_ir::{
 };
 use ebook_layout::{layout, LayoutEnv, NoImageSizes, PageConstraint, StubMeasurer};
 use ebook_raster::RgbaSurface;
+use ebook_render::{paint, SvgSurface};
 
 struct FixedResources {
     glyph: GlyphBitmap,
@@ -622,6 +623,39 @@ fn color_switch_preserves_draw_order() {
     let red_on_ink = red_on_ink.expect("pixel");
     assert!(ink_on_red.r < red_on_ink.r, "墨压红时红色更少");
     assert!(ink_on_red.g < red_on_ink.g, "墨压红时红色更少");
+}
+
+#[test]
+fn a_page_that_ends_early_does_not_paint_the_next_page() {
+    // A forced break leaves most of page 0 blank. Its blank area belongs to no
+    // page, so the words heading page 1 must not be painted there.
+    let html = "<html><head><style>body{margin:0}\
+        p{margin:0;font-size:16px;line-height:24px}\
+        h2{margin:0;font-size:16px;line-height:24px;break-before:page}\
+        </style></head><body><p>FIRST PAGE ONLY</p>\
+        <h2>SECOND PAGE MARK</h2><p>SECOND PAGE BODY</p></body></html>";
+    let doc: StyledDoc = build(html, 0, &mut NoAssets).expect("xhtml");
+    let env = LayoutEnv {
+        measurer: &StubMeasurer,
+        resources: &NoImageSizes,
+    };
+    let constraint = PageConstraint::new(200.0, 200.0);
+    let ir = layout(&doc, &env, &constraint);
+    assert!(ir.pages.len() >= 2, "the forced break makes two pages");
+
+    let mut res = FixedResources::new();
+    let mut first = SvgSurface::new(ir.page(0).expect("page 0").box_size());
+    paint(&ir, 0, &mut first, &mut res).expect("paint page 0");
+    let first = first.finish();
+    assert!(first.contains("FIRST PAGE ONLY"));
+    assert!(!first.contains("SECOND PAGE MARK"), "page 0: {first}");
+    assert!(!first.contains("SECOND PAGE BODY"), "page 0: {first}");
+
+    let mut second = SvgSurface::new(ir.page(1).expect("page 1").box_size());
+    paint(&ir, 1, &mut second, &mut res).expect("paint page 1");
+    let second = second.finish();
+    assert!(second.contains("SECOND PAGE MARK"), "page 1: {second}");
+    assert!(second.contains("SECOND PAGE BODY"), "page 1: {second}");
 }
 
 #[test]
