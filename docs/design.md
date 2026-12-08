@@ -67,6 +67,30 @@ ebook-format ──> ebook-ir <── ebook-layout <── ebook-font
 - 排版层只调用 `TextMeasurer`，不读字体文件、不写缓存。
 - native 与 wasm 用同一份字体字节，度量与光栅化来自同一个 `FontBook`。
 
+### 块级流水线：工作集与 wire 是两个类型
+
+`flow` 的产出不是 `LayoutResult`，而是 [`Flow`](../crates/ebook-layout/src/flow.rs)：
+一个按 `rect.y` 排好的 `BlockLayout` 列表。每个块自带 items / glyphs / 装饰，
+**坐标相对自己的 `rect.y`**，字形 `Span` 只在本块内有效。于是“重排一个块”
+和“重排一章”是同一个函数，块可以整体平移、缓存、替换。
+
+`LayoutResult` 是投影，不是工作集：
+
+```
+Flow(blocks) ──flatten──> Flat(全局下标) ──assemble──> LayoutResult
+```
+
+`flatten` 是唯一知道“块内局部下标 → IR 全局下标”的地方，`assemble` 是唯一
+组装页/行/op 的地方。改命中、选区、缓存或块内算法，都不需要改 wire 类型，
+也不会因为 `golden` 的逐字节约束而被迫保持行为不变。
+
+块的**外边距结算不在块里**。[`stack`](../crates/ebook-layout/src/stack.rs) 的
+`Edges` 只读样式与树，就能算出子树对兄弟堆叠贡献的 `top` / `bottom`，以及
+“空块上下边距穿透”的 `through`。父块在放下一个块之前先查一次 `Edges`，把
+折叠后的缝算进 `Stack`；`block()` 只接收“边框盒上边”这个位置，不再需要
+上一个兄弟的 margin。于是 `block()` 只依赖 `(子树, 宽度)`，块级缓存与窗口
+排版都不必带上兄弟上下文。
+
 ---
 
 ## 2. 不变量清单

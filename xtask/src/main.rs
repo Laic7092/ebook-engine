@@ -28,7 +28,9 @@ static GLOBAL_ALLOC: bench::Allocator = bench::Allocator;
 // Web 上真干活（引擎自己解 JPEG、自己解 woff2），做条件编译会掉功能，换不来
 // 1% 的体积，所以这里抬高预算而不是加 feature。
 // 顺带记录已排除的调参项：opt-level="s" 反而 +33 KB；wasm-opt -Oz 只 -0.3% gzip。
-const GZIP_BUDGET: usize = 720 * 1024;
+// 块级 `Flow` + `project` 投影把组装从 `lib.rs` 拆成独立模块，边界不再内联，
+// gzip +0.4 KB；预算 720 → 724 KiB。
+const GZIP_BUDGET: usize = 724 * 1024;
 fn target_dir() -> PathBuf {
     std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)

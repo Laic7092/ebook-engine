@@ -20,6 +20,7 @@ mod linebreak;
 mod linebreak_table;
 mod measure;
 mod paginate;
+mod project;
 mod punct;
 // 测试里总是编进来（`cargo test -p ebook-layout` 不开 feature 也能测到）；
 // wasm 宿主不需要，所以发布构建仍然由 feature 挡住。
@@ -28,15 +29,15 @@ pub mod quality;
 mod resolve;
 pub mod select;
 mod shape;
+mod stack;
 mod typography;
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use ebook_ir::{
-    DisplayList, EdgesF, FontId, FontSpec, GlyphRun, ImageId, Issue, IssueCode, LayoutResult,
-    Limits, LineBox, NodeId, NodeKind, Op, RectF, RunMap, SizeF, StyledDoc, Unresolved,
-    UnresolvedReason, WritingMode, IR_VERSION,
+    DisplayList, EdgesF, FontId, FontSpec, ImageId, Issue, IssueCode, LayoutResult, Limits, NodeId,
+    NodeKind, RunMap, SizeF, StyledDoc, WritingMode, IR_VERSION,
 };
 
 pub use cache::BreakCache;
@@ -284,7 +285,7 @@ impl Layout {
         // 键只含「断行真正依赖的东西」：调用方版本号、可用宽度、行数预算。
         // 页高与 `Mode` 刻意不进键——它们只影响分页。
         // 窗口结果是独立坐标（已归一化到 0 附近），不能写进整章 BreakCache。
-        let mut built = {
+        let built = {
             let _flow = ebook_ir::perf::scope(ebook_ir::perf::Phase::Flow);
             if let Some(window) = opts.window {
                 flow::flow(
@@ -351,6 +352,9 @@ impl Layout {
         // （`text_capped`）。两者都只覆盖到账本上写的高度。
         let flow_partial = built.partial || built.text_capped;
 
+        // 块级工作集 → wire 投影：字形下标在这里从块内局部换成全局。
+        let built = project::flatten(built);
+
         // 分页本身按行串行（页起点依赖上一页终点），但把每个 item 换成分页
         // 单元的映射是纯函数，可以按任务切。任务只写自己的下标，拼回时顺序固定。
         let units = {
@@ -380,277 +384,22 @@ impl Layout {
             );
             (line_h, fit_h, plan)
         };
-        let pages_truncated = plan.truncated;
-
-        let max_lines = limits.max_lines as usize;
-        let max_image_pixels = limits.max_image_pixels as u64;
-        let mut image_pixels = 0u64;
-        let mut image_nodes: Option<Vec<NodeId>> = None;
-
-        // 背景/边框不再按页切片：内容只有一份，分页视图靠窗口裁剪画同一份
-        // op。跨页边框在每一页各画一次，被页盒裁剪，像素结果与逐页切段相同。
-        let decoration_bounds: Vec<(f32, f32)> =
-            built.decorations.iter().map(paginate::op_bounds).collect();
-        // 章高沿用旧的「分页单元 + 装饰」口径：它和行盒高一致，不会因为
-        // 字形降部/升部的光栅余量把章缝推歪。截断时下面再按真实产出收敛。
-        let mut flow_height = units.iter().map(|unit| unit.y + unit.h).fold(0.0, f32::max);
-        for (y, h) in &decoration_bounds {
-            flow_height = flow_height.max(y + h);
-        }
-        let mut ops: Vec<Op> = built.decorations;
-        let mut lines: Vec<LineBox> = Vec::new();
-        let mut issues: Vec<Issue> = Vec::new();
-        let mut truncated = flow_truncated || flow_partial;
-        if flow_truncated {
-            issues.push(Issue {
-                node: doc.root,
-                code: IssueCode::LimitExceeded,
-                detail: Some(String::from("max_lines")),
-            });
-        }
-        if plan.truncated {
-            issues.push(Issue {
-                node: doc.root,
-                code: IssueCode::LimitExceeded,
-                detail: Some(String::from("max_pages")),
-            });
-        }
-
-        // 页底齐平：每页的拉伸比例。它是**页视图变换**，不写回内容坐标。
-        // 有背景/边框的页不拉伸：装饰 op 跟不上逐行位移，宁可这一页不齐。
-        let mut flush = if typo.page.flush_bottom {
-            paginate::flush_scale(&units, &plan.starts, fit_h, line_h)
-        } else {
-            Vec::new()
-        };
-        for (page, start) in plan.starts.iter().enumerate() {
-            if page >= flush.len() {
-                break;
-            }
-            let top = start.y;
-            let bottom = top + content.h + start.extra;
-            if decoration_bounds
-                .iter()
-                .any(|(y, h)| *y < bottom && y + h > top)
-            {
-                flush[page] = 0.0;
-            }
-        }
-
-        let page_count = plan.starts.len();
-        let mut page_line_from = alloc::vec![u32::MAX; page_count];
-        let mut page_line_len = alloc::vec![0u32; page_count];
-        let mut page_anchor: Vec<Option<ebook_ir::Anchor>> = alloc::vec![None; page_count];
-        let mut page_has = alloc::vec![false; page_count];
-        let mut page_shift_start = alloc::vec![0usize; page_count];
-        let mut page_shift_len = alloc::vec![0u32; page_count];
-        let mut shifts: Vec<ebook_ir::PageShift> = Vec::new();
-
-        let mut shift = 0.0f32;
-        let mut shift_page = u32::MAX;
-        for (index, item) in built.items.drain(..).enumerate() {
-            // 断行在 flow 里已经发生；这里在组装侧“停止再产”，已产出的行保留。
-            if lines.len() >= max_lines {
-                truncated = true;
-                if !flow_truncated {
-                    issues.push(Issue {
-                        node: doc.root,
-                        code: IssueCode::LimitExceeded,
-                        detail: Some(String::from("max_lines")),
-                    });
-                }
-                break;
-            }
-            let page = match plan.cut {
-                Some(cut) if index >= cut => u32::MAX,
-                _ => paginate::page_of(&plan.starts, index),
-            };
-            if page != shift_page {
-                shift_page = page;
-                shift = 0.0;
-                if (page as usize) < page_count {
-                    page_shift_start[page as usize] = shifts.len();
-                }
-            } else if (page as usize) < page_count {
-                if let Some(scale) = flush.get(page as usize).copied() {
-                    if scale > 0.0 && index > 0 {
-                        let gap = units[index].y - (units[index - 1].y + units[index - 1].h);
-                        if gap > 0.5 {
-                            shift += gap * scale;
-                        }
-                    }
-                }
-            }
-            if (page as usize) < page_count {
-                let page_index = page as usize;
-                page_has[page_index] = true;
-                if page_line_from[page_index] == u32::MAX {
-                    page_line_from[page_index] = lines.len() as u32;
-                }
-                if shift != 0.0 {
-                    let start = page_shift_start[page_index];
-                    let record =
-                        shifts.last().map(|shift| shift.dy) != Some(shift) || shifts.len() == start;
-                    if record {
-                        shifts.push(ebook_ir::PageShift {
-                            y: units[index].y,
-                            dy: shift,
-                        });
-                    }
-                    page_shift_len[page_index] = (shifts.len() - start) as u32;
-                }
-            }
-            match item {
-                flow::Item::Line(line) => {
-                    if (page as usize) < page_count {
-                        let page_index = page as usize;
-                        page_line_len[page_index] += 1;
-                        if page_anchor[page_index].is_none() {
-                            page_anchor[page_index] = line.anchor.clone();
-                        }
-                    }
-                    for run in line.runs {
-                        ops.push(Op::GlyphRun(GlyphRun {
-                            font: run.font,
-                            size: run.size,
-                            color: run.color,
-                            origin: run.origin,
-                            glyphs: run.glyphs,
-                            text: run.text,
-                            dir: run.dir,
-                            rotate: run.rotate,
-                            weight: run.weight,
-                            style: run.style,
-                            underline: run.underline,
-                        }));
-                    }
-                    for op in line.unresolved {
-                        if let Op::Unresolved(unresolved) = &op {
-                            issues.push(issue_of(unresolved));
-                        }
-                        ops.push(op);
-                    }
-                    if let Some(href) = line.link {
-                        ops.push(Op::Link {
-                            rect: RectF::new(line.x, line.y, line.w, line.h),
-                            href,
-                        });
-                    }
-                    lines.push(LineBox {
-                        rect: RectF::new(line.x, line.y, line.w, line.h),
-                        baseline: line.baseline,
-                        dir: line.dir,
-                        src: line.src,
-                        anchor: line.anchor,
-                        glyphs: line.glyphs,
-                        node: line.node,
-                    });
-                }
-                flow::Item::Op(Op::Image { id, rect, fit }) => {
-                    // 图片像素预算：按资源给出的固有尺寸累加，超限的图降级成
-                    // `SizeFromContent`，交给宿主决定怎么办，而不是让排版去猜。
-                    let size = env
-                        .resources
-                        .image_size(id)
-                        .unwrap_or(SizeF::new(rect.w, rect.h));
-                    let pixels = (size.w.max(0.0) as u64).saturating_mul(size.h.max(0.0) as u64);
-                    if image_pixels.saturating_add(pixels) > max_image_pixels {
-                        let node = image_node(doc, &mut image_nodes, id);
-                        issues.push(Issue {
-                            node,
-                            code: IssueCode::LimitExceeded,
-                            detail: Some(String::from("max_image_pixels")),
-                        });
-                        ops.push(Op::Unresolved(Unresolved {
-                            node,
-                            rect,
-                            reason: UnresolvedReason::SizeFromContent,
-                        }));
-                        truncated = true;
-                    } else {
-                        image_pixels += pixels;
-                        ops.push(Op::Clip {
-                            rect,
-                            ops: alloc::vec![Op::Image { id, rect, fit }],
-                        });
-                    }
-                }
-                flow::Item::Op(op) => {
-                    if let Op::Unresolved(unresolved) = &op {
-                        issues.push(issue_of(unresolved));
-                    }
-                    ops.push(op);
-                }
-            }
-        }
-
-        // 连续流的高度只由真正产出的 op/行决定：前缀、`max_lines` 截断都在
-        // 这里自然收敛，宿主拿到的是一个可以滚到底的真实高度。
-        let content_height = if truncated {
-            // 前缀/截断只按真正排出的行算覆盖高度：装饰 op 可能伸到行下面，
-            // 拿它算“已经盖住”会让一份其实没排到下一行的前缀被当成够用。
-            lines
-                .iter()
-                .map(|line| line.rect.bottom())
-                .fold(0.0f32, f32::max)
-        } else {
-            flow_height
-        };
-
-        let mut pages = Vec::new();
-        for (index, start) in plan.starts.iter().enumerate() {
-            if !page_has[index] {
-                continue;
-            }
-            let from = page_line_from[index];
-            let len = page_line_len[index];
-            pages.push(ebook_ir::Page {
-                index: pages.len() as u32,
-                origin: ebook_ir::PointF::new(0.0, start.y),
-                size: SizeF::new(content.w, content.h + start.extra),
-                inset: c.margin,
-                lines: ebook_ir::Span::new(from, len),
-                shifts: ebook_ir::Span::new(page_shift_start[index] as u32, page_shift_len[index]),
-                anchor: page_anchor[index].take(),
-            });
-        }
-
-        // 截断后丢弃尾部不再被行/op 引用的字形，保证 IR 里没有悬空区间。
-        if truncated {
-            let run_end = ops
-                .iter()
-                .filter_map(|op| match op {
-                    Op::GlyphRun(run) => Some(run.glyphs.end()),
-                    _ => None,
-                })
-                .max()
-                .unwrap_or(0);
-            let glyph_end = lines
-                .iter()
-                .map(|line| line.glyphs.end())
-                .max()
-                .unwrap_or(0)
-                .max(run_end);
-            built.glyphs.truncate(glyph_end as usize);
-        }
-
-        LayoutResult {
-            version: IR_VERSION,
-            spine: doc.meta.spine,
-            content_height,
-            pages,
-            shifts,
-            pages_truncated,
-            display: DisplayList {
-                ops,
-                glyphs: built.glyphs,
-            },
-            runs: RunMap { lines },
-            blocks: built.blocks,
-            dirty: built.dirty,
-            issues,
-            truncated,
-        }
+        project::assemble(project::Assembly {
+            doc,
+            env,
+            c,
+            content,
+            flat: built,
+            units: &units,
+            plan: &plan,
+            fit_h,
+            line_h,
+            flow_truncated,
+            flow_partial,
+            flush_bottom: typo.page.flush_bottom,
+            max_lines: limits.max_lines as usize,
+            max_image_pixels: limits.max_image_pixels as u64,
+        })
     }
 }
 
@@ -660,20 +409,6 @@ fn initial_text_cap(budget: f32) -> usize {
         return 4096;
     }
     (budget * 4.0).max(4096.0) as usize
-}
-
-/// 未解析占位 → 诊断条目。
-fn issue_of(unresolved: &Unresolved) -> Issue {
-    let code = match unresolved.reason {
-        UnresolvedReason::ImagePending => IssueCode::MissingImage,
-        UnresolvedReason::FontMissing => IssueCode::MissingGlyph,
-        UnresolvedReason::SizeFromContent => IssueCode::SizeFromContent,
-    };
-    Issue {
-        node: unresolved.node,
-        code,
-        detail: None,
-    }
 }
 
 /// 限额触发的空结果。空结果是合法 IR：没有页也就没有页覆盖问题。
@@ -753,7 +488,7 @@ fn doc_depth(doc: &StyledDoc) -> u32 {
 }
 
 /// 按图片 id 找到声明它的节点，供限额降级时填 `Issue.node`。
-fn image_node(doc: &StyledDoc, cache: &mut Option<Vec<NodeId>>, id: ImageId) -> NodeId {
+pub(crate) fn image_node(doc: &StyledDoc, cache: &mut Option<Vec<NodeId>>, id: ImageId) -> NodeId {
     let map = cache.get_or_insert_with(|| {
         let mut owners = alloc::vec![doc.root; doc.images.len()];
         for (index, node) in doc.nodes.iter().enumerate() {

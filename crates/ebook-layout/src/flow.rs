@@ -2,13 +2,14 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use ebook_ir::{
-    Anchor, BlockBox, BorderBox, Break, ComputedStyle, Dir, DirtyBlock, Display, Fit, FontId,
-    Glyph, ImageId, ListStyle, NodeId, NodeKind, Op, PointF, RectF, Rotate, Span, TextAlign,
-    TextTransform, Unresolved, UnresolvedReason, VerticalAlign, WhiteSpace,
+    Anchor, BorderBox, Break, ComputedStyle, Dir, DirtyBlock, Display, Fit, FontId, Glyph, ImageId,
+    ListStyle, NodeId, NodeKind, Op, PointF, RectF, Rotate, Span, TextAlign, TextTransform,
+    Unresolved, UnresolvedReason, VerticalAlign, WhiteSpace,
 };
 
 use crate::resolve;
 use crate::shape::{Cluster, ShapeGlyph};
+use crate::stack::{CollapsedMargin, Edges, Stack};
 use crate::{LayoutEnv, PageConstraint};
 
 #[derive(Clone, Debug)]
@@ -69,21 +70,15 @@ pub(crate) enum Item {
     Op(Op),
 }
 
-/// 盒树 + 断行 + 整形的结果。`Clone` 只为 [`BreakCache`](crate::BreakCache)
-/// 的命中路径服务：命中时把缓存的那一份拷出来交给分页，缓存本身留着下次用。
+/// 一章的块级排版结果。
+///
+/// 这是引擎的**工作集**，不是 wire 格式：`project` 才把它压成 `LayoutResult`。
+/// 章 = 一组按 `rect.y` 排好的块；块自带 items / glyphs / 装饰，块与块之间
+/// 只通过高度和顺序相关。于是「重排一个块」和「重排一章」是同一个函数。
 #[derive(Clone, Default)]
 pub(crate) struct Flow {
-    pub(crate) items: Vec<Item>,
-    pub(crate) glyphs: Vec<Glyph>,
-    pub(crate) dirty: Vec<DirtyBlock>,
-    /// 块级背景/边框，按流顺序排（父块在前、子块在后）。
-    ///
-    /// 它们单独放，不混进 `items`：分页单元只应该由真实内容（行、图片）
-    /// 组成，否则一个跨页的背景会被当成“超高的一行”，既左右分页，又只能
-    /// 落在起始页。组装侧再按页把它们切成段，放到每页内容之前。
-    pub(crate) decorations: Vec<Op>,
-    /// 已经产出的行数。`max_lines` 预算靠它提前停，而不是排完整章再截断。
-    pub(crate) lines: u32,
+    /// 块级排版单元，按 `rect.y` 排序（同 y 父块在前）。
+    pub(crate) blocks: Vec<BlockLayout>,
     /// 是否因为 `max_lines` 在断行阶段就停了。组装侧据此只记一条诊断，
     /// 不重复报同一个超限。
     pub(crate) truncated: bool,
@@ -95,35 +90,65 @@ pub(crate) struct Flow {
     /// 是否在整形前就把超长段落截到了字符上限。`partial` 由高度判定，
     /// 这个由输入长度判定：两者都意味着“这不是整章”。
     pub(crate) text_capped: bool,
-    /// 块级排版单元；父块在子块之后入表，最后由 `flow` 按 y 排序。
-    pub(crate) blocks: Vec<BlockBox>,
+}
+
+/// 一个块的排版结果。
+///
+/// 坐标仍是章内流坐标；glyphs 的 `Span` 只在本块的 `glyphs` 里有效，
+/// `project` 拼接时统一加上基址。这是「块」能独立缓存、独立替换的前提。
+#[derive(Clone, Default)]
+pub(crate) struct BlockLayout {
+    pub(crate) node: NodeId,
+    pub(crate) rect: RectF,
+    pub(crate) anchor: Option<Anchor>,
+    /// 这个块子树里排出的行数。
+    pub(crate) lines: u32,
+    pub(crate) depth: u16,
+    pub(crate) items: Vec<Item>,
+    pub(crate) glyphs: Vec<Glyph>,
+    /// 块级背景/边框，按流顺序排（父块在前、子块在后）。
+    pub(crate) decorations: Vec<Op>,
+    pub(crate) dirty: Vec<DirtyBlock>,
+}
+
+/// 当前正在排的块的工作缓冲。`block()` 进出时与 `FlowCtx` 交换，
+/// 所以子块的行/字形不会混进父块的缓冲。
+#[derive(Default)]
+struct BlockBuf {
+    items: Vec<Item>,
+    glyphs: Vec<Glyph>,
+    decorations: Vec<Op>,
+    dirty: Vec<DirtyBlock>,
+    lines: u32,
 }
 
 impl Flow {
     /// 近似堆占用，只给内存诊断/缓存预算用。
     pub(crate) fn approx_bytes(&self) -> usize {
         use core::mem::size_of;
-        let mut bytes = size_of::<Self>()
-            + self.glyphs.len() * size_of::<Glyph>()
-            + self.dirty.len() * size_of::<DirtyBlock>()
-            + self.blocks.len() * size_of::<BlockBox>();
-        for item in &self.items {
-            bytes += size_of::<Item>();
-            if let Item::Line(line) = item {
-                bytes += line.runs.len() * size_of::<LaidRun>()
-                    + line.stretch.len() * size_of::<StretchSlot>()
-                    + line.link.as_ref().map_or(0, String::len)
-                    + line
-                        .anchor
-                        .as_ref()
-                        .map_or(0, |anchor| anchor.path.len() * size_of::<u16>())
-                    + op_heap_bytes(&line.unresolved);
-                for run in &line.runs {
-                    bytes += run.text.len();
+        let mut bytes = size_of::<Self>() + self.blocks.len() * size_of::<BlockLayout>();
+        for block in &self.blocks {
+            bytes += block.glyphs.len() * size_of::<Glyph>()
+                + block.dirty.len() * size_of::<DirtyBlock>()
+                + op_heap_bytes(&block.decorations);
+            for item in &block.items {
+                bytes += size_of::<Item>();
+                if let Item::Line(line) = item {
+                    bytes += line.runs.len() * size_of::<LaidRun>()
+                        + line.stretch.len() * size_of::<StretchSlot>()
+                        + line.link.as_ref().map_or(0, String::len)
+                        + line
+                            .anchor
+                            .as_ref()
+                            .map_or(0, |anchor| anchor.path.len() * size_of::<u16>())
+                        + op_heap_bytes(&line.unresolved);
+                    for run in &line.runs {
+                        bytes += run.text.len();
+                    }
                 }
             }
         }
-        bytes + op_heap_bytes(&self.decorations)
+        bytes
     }
 }
 
@@ -247,50 +272,12 @@ struct Shaped {
     starts: Vec<u32>,
 }
 
-#[derive(Clone, Copy, Default)]
-struct CollapsedMargin {
-    positive: f32,
-    negative: f32,
-}
-
-impl CollapsedMargin {
-    const ZERO: Self = Self {
-        positive: 0.0,
-        negative: 0.0,
-    };
-
-    fn new(value: f32) -> Self {
-        Self {
-            positive: value.max(0.0),
-            negative: value.min(0.0),
-        }
-    }
-
-    fn add(self, value: f32) -> Self {
-        Self {
-            positive: self.positive.max(value.max(0.0)),
-            negative: self.negative.min(value.min(0.0)),
-        }
-    }
-
-    fn merge(self, other: Self) -> Self {
-        Self {
-            positive: self.positive.max(other.positive),
-            negative: self.negative.min(other.negative),
-        }
-    }
-
-    fn value(self) -> f32 {
-        self.positive + self.negative
-    }
-}
-
 #[derive(Clone, Copy)]
 struct BlockFlow {
-    margin: CollapsedMargin,
+    /// 边框盒下方的外边距，交给父级继续折叠。
+    bottom: CollapsedMargin,
     empty: bool,
-    /// 非空块的边框盒上边（流坐标）。父块在 `deferred_top` 时用它校准
-    /// 自己的背景/边框起点，避免用尚未应用的折叠外边距。
+    /// 非空块的边框盒上边（流坐标）。父块用它校准自己的背景/边框起点。
     top: f32,
 }
 
@@ -309,7 +296,12 @@ struct FlowCtx<'a> {
     /// 版式档案：断行与标点几何只查这张表，不在这里写任何具体语言。
     typo: &'static crate::typography::Typography,
     content_w: f32,
+    /// 章级结果：块列表 + 三个截断标记。
     flow: Flow,
+    /// 当前块的缓冲；`block()` 进出时与它交换。
+    cur: BlockBuf,
+    /// 本章已经产出的行数（跨块累计），`max_lines` 预算只看它。
+    total_lines: u32,
     depth: u32,
     next_block: u32,
     /// 本次排版最多产多少行。0 视为不限（默认 `Limits` 已把 0 换成默认值，
@@ -367,6 +359,8 @@ pub(crate) fn flow(
         typo,
         content_w: content.w.max(1.0),
         flow: Flow::default(),
+        cur: BlockBuf::default(),
+        total_lines: 0,
         depth: 0,
         next_block: 0,
         line_limit: if max_lines == 0 { u32::MAX } else { max_lines },
@@ -383,7 +377,10 @@ pub(crate) fn flow(
     };
     let mut y = 0.0;
     let root_w = ctx.content_w;
-    let _ = ctx.block(doc.root, 0.0, &mut y, root_w, CollapsedMargin::ZERO, None);
+    // 根块没有兄弟，它的外边距由这里直接结算。
+    let root = ctx.edges(doc.root, root_w);
+    y += root.top.value();
+    let _ = ctx.block(doc.root, 0.0, &mut y, root_w, None);
     if ctx.window.is_some() {
         normalize_window(&mut ctx.flow);
     }
@@ -398,38 +395,38 @@ pub(crate) fn flow(
 fn normalize_window(flow: &mut Flow) {
     let mut base = f32::INFINITY;
     for block in &flow.blocks {
-        base = base.min(block.rect.y);
-    }
-    for item in &flow.items {
-        match item {
-            Item::Line(line) => {
-                base = base.min(line.y);
-                for run in &line.runs {
-                    base = base.min(run.origin.y);
-                }
-            }
-            Item::Op(op) => base = base.min(op_y(op)),
+        let top = block.rect.y;
+        base = base.min(top);
+        for item in &block.items {
+            base = base.min(top + item_y(item));
         }
-    }
-    for op in &flow.decorations {
-        base = base.min(op_y(op));
+        for op in &block.decorations {
+            base = base.min(top + op_y(op));
+        }
+        for dirty in &block.dirty {
+            base = base.min(dirty.rect.y);
+        }
     }
     if !base.is_finite() || base == 0.0 {
         return;
     }
-    shift_items(&mut flow.items, -base);
-    for op in &mut flow.decorations {
-        shift_op(op, -base);
-    }
+    // 块内坐标是相对 `rect.y` 的，只平移块本身；items/decorations 不动。
     for block in &mut flow.blocks {
-        block.rect.y += -base;
-    }
-    for dirty in &mut flow.dirty {
-        dirty.rect.y += -base;
+        block.rect.y -= base;
+        for dirty in &mut block.dirty {
+            dirty.rect.y -= base;
+        }
     }
 }
 
-fn shift_items(items: &mut [Item], dy: f32) {
+fn item_y(item: &Item) -> f32 {
+    match item {
+        Item::Line(line) => line.y,
+        Item::Op(op) => op_y(op),
+    }
+}
+
+pub(crate) fn shift_items(items: &mut [Item], dy: f32) {
     for item in items {
         match item {
             Item::Line(line) => {
@@ -447,7 +444,7 @@ fn shift_items(items: &mut [Item], dy: f32) {
     }
 }
 
-fn shift_op(op: &mut Op, dy: f32) {
+pub(crate) fn shift_op(op: &mut Op, dy: f32) {
     match op {
         Op::GlyphRun(run) => run.origin.y += dy,
         Op::Rect { rect, .. }
@@ -464,7 +461,7 @@ fn shift_op(op: &mut Op, dy: f32) {
     }
 }
 
-fn op_y(op: &Op) -> f32 {
+pub(crate) fn op_y(op: &Op) -> f32 {
     match op {
         Op::GlyphRun(run) => run.origin.y,
         Op::Rect { rect, .. }
@@ -567,17 +564,118 @@ impl<'a> FlowCtx<'a> {
             .all(|c| matches!(c, ' ' | '\n' | '\r' | '\t'))
     }
 
-    fn first_child_is_block(&self, id: NodeId) -> bool {
-        let node = self.doc.node(id);
-        for index in 0..node.child_len {
-            let kid = self.doc.children[(node.first_child + index) as usize];
-            let style = self.doc.node(kid).style;
-            if style.display == Display::None || self.text_is_collapsible_blank(kid) {
-                continue;
-            }
-            return matches!(style.display, Display::Block | Display::ListItem);
+    /// 只读样式与树，算出一个块对兄弟堆叠贡献的外边距。
+    ///
+    /// 和排版走同一套折叠规则，但不整形、不产出任何东西，所以父块可以在
+    /// 放下一个块之前调用它。`block()` 因此不再接收上一个兄弟的 margin。
+    fn edges(&self, id: NodeId, avail_w: f32) -> Edges {
+        self.edges_at(id, avail_w, 0)
+    }
+
+    fn edges_at(&self, id: NodeId, avail_w: f32, depth: u32) -> Edges {
+        // 和 `block()` 的深度上限保持一致：过深的子树不会被排版，这里也
+        // 不再往下走，避免样式遍历比排版本身还深。
+        if depth > 128 {
+            return Edges {
+                top: CollapsedMargin::ZERO,
+                bottom: CollapsedMargin::ZERO,
+                through: true,
+            };
         }
-        false
+        let node = self.doc.node(id);
+        let style = node.style;
+        let em = style.font.size;
+        let margin = resolve::margins(&style.margin, avail_w, em);
+        let padding = resolve::sides(&style.padding, avail_w, em);
+        let border = resolve::sides(&style.border.width, avail_w, em);
+        let can_top = border.top <= 0.0 && padding.top <= 0.0;
+        let can_bottom = border.bottom <= 0.0 && padding.bottom <= 0.0 && style.height.is_auto();
+        let inner_w = match style.width.resolve(avail_w, em) {
+            Some(w) => w.max(0.0),
+            None => (avail_w - margin.horizontal() - border.horizontal() - padding.horizontal())
+                .max(0.0),
+        };
+
+        let own_bottom = CollapsedMargin::new(margin.bottom);
+        let mut top = CollapsedMargin::new(margin.top);
+        let mut pending = CollapsedMargin::ZERO;
+        let mut any = false;
+        let mut first = true;
+
+        match &node.kind {
+            NodeKind::Element(_) => {
+                for index in 0..node.child_len {
+                    let kid = self.doc.children[(node.first_child + index) as usize];
+                    let kid_node = self.doc.node(kid);
+                    if kid_node.style.display == Display::None {
+                        continue;
+                    }
+                    if self.is_inline_node(kid) {
+                        if self.text_is_collapsible_blank(kid)
+                            || matches!(kid_node.kind, NodeKind::LineBreak)
+                        {
+                            continue;
+                        }
+                        if first && can_top {
+                            top = top.merge(pending);
+                        }
+                        pending = CollapsedMargin::ZERO;
+                        any = true;
+                        first = false;
+                        continue;
+                    }
+                    let e = self.edges_at(kid, inner_w, depth + 1);
+                    if e.through {
+                        pending = pending.merge(e.top);
+                        continue;
+                    }
+                    if first && can_top {
+                        top = top.merge(pending).merge(e.top);
+                    }
+                    pending = e.bottom;
+                    any = true;
+                    first = false;
+                }
+            }
+            NodeKind::Text(_) => any = !self.text_is_collapsible_blank(id),
+            NodeKind::Image(_) | NodeKind::Ruby { .. } => any = true,
+            NodeKind::LineBreak => {}
+        }
+
+        if !any {
+            if can_top {
+                top = top.merge(pending);
+                pending = CollapsedMargin::ZERO;
+            }
+            let bottom = if can_bottom {
+                pending.merge(own_bottom)
+            } else {
+                own_bottom
+            };
+            if can_top && can_bottom {
+                let group = top.merge(bottom);
+                return Edges {
+                    top: group,
+                    bottom: group,
+                    through: true,
+                };
+            }
+            return Edges {
+                top,
+                bottom,
+                through: false,
+            };
+        }
+        let bottom = if can_bottom {
+            pending.merge(own_bottom)
+        } else {
+            own_bottom
+        };
+        Edges {
+            top,
+            bottom,
+            through: false,
+        }
     }
 
     fn block(
@@ -586,7 +684,6 @@ impl<'a> FlowCtx<'a> {
         x: f32,
         y: &mut f32,
         avail_w: f32,
-        prev_mb: CollapsedMargin,
         list_pos: Option<u16>,
     ) -> BlockFlow {
         // 窗口外的块不排版、不推进 y、不产生装饰。祖先块仍会进入，因为
@@ -594,34 +691,34 @@ impl<'a> FlowCtx<'a> {
         if let Some(order) = &self.order {
             if order.before(id) || order.after(id) {
                 return BlockFlow {
-                    margin: CollapsedMargin::ZERO,
+                    bottom: CollapsedMargin::ZERO,
                     empty: true,
                     top: *y,
                 };
             }
         }
-        let block_lines = self.flow.lines;
         self.depth += 1;
         if self.depth > 128 {
             self.depth -= 1;
             return BlockFlow {
-                margin: CollapsedMargin::ZERO,
+                bottom: CollapsedMargin::ZERO,
                 empty: true,
                 top: *y,
             };
         }
         // 行数/首屏预算用尽：不再往下排，也不改动 `y`；返回空块让上层收尾。
-        // 先减回 depth，保持 `block` 的增减配对。
         if self.stopped() {
             self.depth -= 1;
             return BlockFlow {
-                margin: CollapsedMargin::ZERO,
+                bottom: CollapsedMargin::ZERO,
                 empty: true,
                 top: *y,
             };
         }
-
         let node = self.doc.node(id);
+        // 本块的工作缓冲与父块隔离：进出时交换，子块的行/字形不会混进这里。
+        let outer = core::mem::take(&mut self.cur);
+        let blocks_before = self.flow.blocks.len();
         let style = node.style;
         let kind = node.kind.clone();
         let em = style.font.size;
@@ -631,18 +728,9 @@ impl<'a> FlowCtx<'a> {
         let can_collapse_top = border.top <= 0.0 && padding.top <= 0.0;
         let can_collapse_bottom =
             border.bottom <= 0.0 && padding.bottom <= 0.0 && style.height.is_auto();
-        let deferred_top = can_collapse_top && self.first_child_is_block(id);
-        let mut last_mb;
-        let mut applied_top = CollapsedMargin::ZERO;
-        if deferred_top {
-            last_mb = prev_mb.add(margin.top);
-        } else {
-            applied_top = prev_mb.add(margin.top);
-            *y += applied_top.value();
-            last_mb = CollapsedMargin::ZERO;
-        }
-
-        let mut cy = *y + border.top + padding.top;
+        // `y` 进来时已经是边框盒上边：外边距由父级的 `Stack` 结算过了。
+        let mut box_top = *y;
+        let mut stack = Stack::new(*y + border.top + padding.top);
         let inner_x = x + margin.left + border.left + padding.left;
         let inner_w = match style.width.resolve(avail_w, em) {
             Some(w) => w.max(0.0),
@@ -650,12 +738,11 @@ impl<'a> FlowCtx<'a> {
                 .max(0.0),
         };
         let mut content_empty = true;
-        let mut box_top = *y;
         // 先把装饰占位放进 `decorations`，保持父块在前、子块在后；块结束后
         // 才知道边框盒的实际高度，再回填同一批下标。
-        let decoration_start = self.flow.decorations.len();
+        let decoration_start = self.cur.decorations.len();
         if let Some(color) = style.background {
-            self.flow.decorations.push(Op::Rect {
+            self.cur.decorations.push(Op::Rect {
                 rect: RectF::ZERO,
                 color,
             });
@@ -663,37 +750,28 @@ impl<'a> FlowCtx<'a> {
         let has_border =
             border.top > 0.0 || border.right > 0.0 || border.bottom > 0.0 || border.left > 0.0;
         if has_border {
-            self.flow.decorations.push(Op::Border(BorderBox {
+            self.cur.decorations.push(Op::Border(BorderBox {
                 rect: RectF::ZERO,
                 width: border,
                 color: style.border.color,
             }));
         }
 
-        let items_before = self.flow.items.len();
+        let items_before = self.cur.items.len();
         match kind {
             NodeKind::Text(_) => {
-                if content_empty && deferred_top {
-                    box_top = cy;
-                }
-                let before = self.flow.items.len();
-                self.inline_from(&[id], inner_x, &mut cy, inner_w, style);
-                if self.flow.items.len() > before {
+                let before = self.cur.items.len();
+                self.inline_from(&[id], inner_x, &mut stack.y, inner_w, style);
+                if self.cur.items.len() > before {
                     content_empty = false;
                 }
             }
             NodeKind::LineBreak => {}
             NodeKind::Image(img) => {
-                if content_empty && deferred_top {
-                    box_top = cy;
-                }
-                self.image(id, img, style, inner_x, &mut cy, inner_w);
+                self.image(id, img, style, inner_x, &mut stack.y, inner_w);
                 content_empty = false;
             }
             NodeKind::Ruby { base, rt } => {
-                if content_empty && deferred_top {
-                    box_top = cy;
-                }
                 let mut pieces = Vec::new();
                 pieces.push(Piece {
                     style,
@@ -701,9 +779,9 @@ impl<'a> FlowCtx<'a> {
                     node: id,
                     kind: PieceKind::Ruby { rt },
                 });
-                let before = self.flow.items.len();
-                self.break_lines(&pieces, inner_x, &mut cy, inner_w, style);
-                if self.flow.items.len() > before {
+                let before = self.cur.items.len();
+                self.break_lines(&pieces, inner_x, &mut stack.y, inner_w, style);
+                if self.cur.items.len() > before {
                     content_empty = false;
                 }
             }
@@ -712,6 +790,7 @@ impl<'a> FlowCtx<'a> {
                 let first_child = node.first_child;
                 let mut buf: Vec<NodeId> = Vec::new();
                 let mut list_seen = 0u16;
+                let mut first = true;
                 for index in 0..child_len {
                     if self.stopped() {
                         break;
@@ -734,45 +813,63 @@ impl<'a> FlowCtx<'a> {
                         None
                     };
                     if !buf.is_empty() {
-                        let pending = last_mb;
-                        cy += pending.value();
-                        last_mb = CollapsedMargin::ZERO;
-                        if content_empty && deferred_top {
-                            box_top = cy;
-                        }
-                        let before = self.flow.items.len();
-                        self.inline_from(&buf, inner_x, &mut cy, inner_w, style);
-                        if self.flow.items.len() > before {
+                        let saved = stack.pending;
+                        let dy = stack.settle();
+                        let before = self.cur.items.len();
+                        self.inline_from(&buf, inner_x, &mut stack.y, inner_w, style);
+                        if self.cur.items.len() > before {
                             content_empty = false;
+                            first = false;
                         } else {
-                            cy -= pending.value();
-                            last_mb = pending;
+                            stack.undo(dy, saved);
                         }
                         buf.clear();
                     }
-                    let child = self.block(kid, inner_x, &mut cy, inner_w, last_mb, list_pos);
-                    last_mb = child.margin;
-                    if !child.empty {
+                    let e = self.edges(kid, inner_w);
+                    if e.through {
+                        // 没有边框盒，上下外边距直接折进待结算组。首个子块
+                        // 的上边距已经算在本块边框盒外，不再重复。
+                        if !(first && can_collapse_top) {
+                            stack.pending = stack.pending.merge(e.top);
+                        }
+                        continue;
+                    }
+                    let saved = stack.pending;
+                    let gap = if first && can_collapse_top {
+                        // 首个子块的上边距和本块的上边距一起折到边框盒外，
+                        // 边框盒已经由父级放在那里，这里不再留缝。
+                        CollapsedMargin::ZERO
+                    } else {
+                        saved.merge(e.top)
+                    };
+                    stack.pending = CollapsedMargin::ZERO;
+                    stack.y += gap.value();
+                    let mut pos = stack.y;
+                    let child = self.block(kid, inner_x, &mut pos, inner_w, list_pos);
+                    if child.empty {
+                        // 预算/窗口把这一块整棵跳过了：游标退回，外边距并回
+                        // 待结算组，交给下一个兄弟。
+                        stack.y -= gap.value();
+                        stack.pending = saved.merge(e.top).merge(child.bottom);
+                    } else {
+                        stack.y = pos;
+                        stack.pending = child.bottom;
                         if content_empty {
                             box_top = child.top;
                         }
                         content_empty = false;
+                        first = false;
                     }
                 }
                 if !buf.is_empty() && !self.stopped() {
-                    let pending = last_mb;
-                    cy += pending.value();
-                    last_mb = CollapsedMargin::ZERO;
-                    if content_empty && deferred_top {
-                        box_top = cy;
-                    }
-                    let before = self.flow.items.len();
-                    self.inline_from(&buf, inner_x, &mut cy, inner_w, style);
-                    if self.flow.items.len() > before {
+                    let saved = stack.pending;
+                    let dy = stack.settle();
+                    let before = self.cur.items.len();
+                    self.inline_from(&buf, inner_x, &mut stack.y, inner_w, style);
+                    if self.cur.items.len() > before {
                         content_empty = false;
                     } else {
-                        cy -= pending.value();
-                        last_mb = pending;
+                        stack.undo(dy, saved);
                     }
                 }
             }
@@ -787,30 +884,27 @@ impl<'a> FlowCtx<'a> {
         let empty =
             content_empty && can_collapse_top && can_collapse_bottom && style.height.is_auto();
         if empty {
-            if !deferred_top {
-                *y -= applied_top.value();
-            }
-            self.flow.decorations.truncate(decoration_start);
-            let carried = if deferred_top {
-                last_mb
-            } else {
-                prev_mb.add(margin.top).merge(last_mb)
-            };
+            self.cur.decorations.truncate(decoration_start);
+            // `y` 不动：空块没有边框盒，父级不会推进游标。
+            let carried = CollapsedMargin::new(margin.top)
+                .merge(stack.pending)
+                .add(margin.bottom);
             self.depth -= 1;
+            self.cur = outer;
             return BlockFlow {
-                margin: carried.add(margin.bottom),
+                bottom: carried,
                 empty: true,
                 top: box_top,
             };
         }
 
-        let margin_bottom = if can_collapse_bottom {
-            last_mb.add(margin.bottom)
+        let bottom = if can_collapse_bottom {
+            stack.pending.add(margin.bottom)
         } else {
-            cy += last_mb.value();
+            stack.settle();
             CollapsedMargin::new(margin.bottom)
         };
-        *y = cy + border.bottom + padding.bottom;
+        *y = stack.y + border.bottom + padding.bottom;
 
         // 边框盒 = 内容区 + padding + border；背景按 CSS 默认的
         // `background-clip: border-box` 铺满整个边框盒。
@@ -822,36 +916,62 @@ impl<'a> FlowCtx<'a> {
         );
         let mut next = decoration_start;
         if style.background.is_some() {
-            if let Some(Op::Rect { rect, .. }) = self.flow.decorations.get_mut(next) {
+            if let Some(Op::Rect { rect, .. }) = self.cur.decorations.get_mut(next) {
                 *rect = border_rect;
             }
             next += 1;
         }
         if has_border {
-            if let Some(Op::Border(border_box)) = self.flow.decorations.get_mut(next) {
+            if let Some(Op::Border(border_box)) = self.cur.decorations.get_mut(next) {
                 border_box.rect = border_rect;
             }
         }
 
-        let first_anchor = node.src.clone().or_else(|| {
-            self.flow.items[items_before..]
-                .iter()
-                .find_map(|item| match item {
-                    Item::Line(line) => line.anchor.clone(),
-                    Item::Op(_) => None,
-                })
-        });
-        self.flow.blocks.push(BlockBox {
+        let first_anchor = node
+            .src
+            .clone()
+            .or_else(|| {
+                self.cur.items[items_before..]
+                    .iter()
+                    .find_map(|item| match item {
+                        Item::Line(line) => line.anchor.clone(),
+                        Item::Op(_) => None,
+                    })
+            })
+            .or_else(|| {
+                self.flow.blocks[blocks_before..]
+                    .iter()
+                    .find(|block| block.depth as u32 == self.depth + 1)
+                    .and_then(|block| block.anchor.clone())
+            });
+        let depth = self.depth.min(u16::MAX as u32) as u16;
+        let mut mine = core::mem::replace(&mut self.cur, outer);
+        // 块内坐标改为相对 `box_top`：这样同一个块可以放到任意 y，
+        // 缓存/复用只需要平移 `rect.y`，不必重排。
+        shift_items(&mut mine.items, -box_top);
+        for op in &mut mine.decorations {
+            shift_op(op, -box_top);
+        }
+        let child_lines: u32 = self.flow.blocks[blocks_before..]
+            .iter()
+            .filter(|block| block.depth == depth + 1)
+            .map(|block| block.lines)
+            .sum();
+        self.flow.blocks.push(BlockLayout {
             node: id,
             rect: border_rect,
             anchor: first_anchor,
-            lines: self.flow.lines.saturating_sub(block_lines),
-            depth: self.depth.min(u16::MAX as u32) as u16,
+            lines: mine.lines.saturating_add(child_lines),
+            depth,
+            items: mine.items,
+            glyphs: mine.glyphs,
+            decorations: mine.decorations,
+            dirty: mine.dirty,
         });
 
         self.depth -= 1;
         BlockFlow {
-            margin: margin_bottom,
+            bottom,
             empty: false,
             top: box_top,
         }
@@ -863,14 +983,14 @@ impl<'a> FlowCtx<'a> {
     /// 选区、复制、命中都不会把序号当成正文。宽度用同一套 `shape` 量，字体
     /// 缺 `•` 时退到 `·` / `*` / `-`，再缺就干脆不画。
     fn list_marker(&mut self, from: usize, ordinal: u16, list: ListStyle, style: ComputedStyle) {
-        let Some(index) = self.flow.items[from..]
+        let Some(index) = self.cur.items[from..]
             .iter()
             .position(|item| matches!(item, Item::Line(_)))
             .map(|offset| from + offset)
         else {
             return;
         };
-        let (line_x, line_w, baseline, dir) = match &self.flow.items[index] {
+        let (line_x, line_w, baseline, dir) = match &self.cur.items[index] {
             Item::Line(line) => (line.x, line.w, line.baseline, line.dir),
             _ => return,
         };
@@ -913,9 +1033,9 @@ impl<'a> FlowCtx<'a> {
         } else {
             line_x - gap - advance
         };
-        let glyph_start = self.flow.glyphs.len() as u32;
+        let glyph_start = self.cur.glyphs.len() as u32;
         for glyph in shaped {
-            self.flow.glyphs.push(Glyph {
+            self.cur.glyphs.push(Glyph {
                 gid: glyph.gid,
                 dx: glyph.dx,
                 // marker 不在原文里，`ch` 没有意义；不出现在 `LineBox.glyphs` 区间。
@@ -930,13 +1050,13 @@ impl<'a> FlowCtx<'a> {
             dir: Dir::Ltr,
             rotate: Rotate::None,
             origin: PointF::new(origin_x, baseline),
-            glyphs: Span::new(glyph_start, self.flow.glyphs.len() as u32 - glyph_start),
+            glyphs: Span::new(glyph_start, self.cur.glyphs.len() as u32 - glyph_start),
             text,
             weight: style.font.weight,
             style: style.font.style,
             underline: false,
         };
-        if let Item::Line(line) = &mut self.flow.items[index] {
+        if let Item::Line(line) = &mut self.cur.items[index] {
             // 先画 marker，再画正文：marker 永远在内容外侧。
             line.runs.insert(0, run);
         }
@@ -965,18 +1085,18 @@ impl<'a> FlowCtx<'a> {
             None => RectF::new(x + margin.left, *y, avail_w.max(1.0), em * 1.5),
         };
         match size {
-            Some(_) => self.flow.items.push(Item::Op(Op::Image {
+            Some(_) => self.cur.items.push(Item::Op(Op::Image {
                 id: img,
                 rect,
                 fit: Fit::Contain,
             })),
             None => {
-                self.flow.items.push(Item::Op(Op::Unresolved(Unresolved {
+                self.cur.items.push(Item::Op(Op::Unresolved(Unresolved {
                     node,
                     rect,
                     reason: UnresolvedReason::ImagePending,
                 })));
-                self.flow.dirty.push(DirtyBlock {
+                self.cur.dirty.push(DirtyBlock {
                     node,
                     rect,
                     reason: UnresolvedReason::ImagePending,
@@ -1565,7 +1685,7 @@ impl<'a> FlowCtx<'a> {
 
         let block = self.next_block;
         self.next_block += 1;
-        let item_start = self.flow.items.len();
+        let item_start = self.cur.items.len();
         let mut order: u16 = 0;
 
         // 块上没有显式对齐方式时用档案给的初始值（中文正文 = 两端对齐）。
@@ -1933,7 +2053,7 @@ impl<'a> FlowCtx<'a> {
             );
         }
 
-        let count = self.flow.items[item_start..]
+        let count = self.cur.items[item_start..]
             .iter()
             .filter(|item| matches!(item, Item::Line(_)))
             .count()
@@ -1941,13 +2061,13 @@ impl<'a> FlowCtx<'a> {
         if count == 0 {
             return;
         }
-        for item in &mut self.flow.items[item_start..] {
+        for item in &mut self.cur.items[item_start..] {
             if let Item::Line(line) = item {
                 line.len = count;
             }
         }
         if !self.stopped() {
-            if let Some(Item::Line(line)) = self.flow.items[item_start..]
+            if let Some(Item::Line(line)) = self.cur.items[item_start..]
                 .iter_mut()
                 .rev()
                 .find(|item| matches!(item, Item::Line(_)))
@@ -1956,8 +2076,8 @@ impl<'a> FlowCtx<'a> {
             }
         }
         if base_style.text.align == TextAlign::Justify {
-            let lines: Vec<usize> = (item_start..self.flow.items.len())
-                .filter(|&index| matches!(self.flow.items[index], Item::Line(_)))
+            let lines: Vec<usize> = (item_start..self.cur.items.len())
+                .filter(|&index| matches!(self.cur.items[index], Item::Line(_)))
                 .collect();
             // 被 `max_lines` 截断时，最后一条只是“本块内最后一条”，
             // 原文后面还有内容；它仍然要按两端对齐撑开，否则同一前缀
@@ -2268,7 +2388,7 @@ impl<'a> FlowCtx<'a> {
             );
             // 计划里允许「收一点才放得下」的行（CLREQ §6.2.2.3 的压缩侧）：
             // 断行时算过容量，这里真把它收进去。收不动就留着（极少）。
-            let index = self.flow.items.len() - 1;
+            let index = self.cur.items.len() - 1;
             self.shrink_line(index, x0, w, em);
             prev = (a, a_at == 0);
             a_at = b_at;
@@ -2321,7 +2441,7 @@ impl<'a> FlowCtx<'a> {
                 .map(|ch| shaped.clusters[ch.cluster as usize].advance)
                 .sum()
         };
-        let last_bounds = match self.flow.items.last() {
+        let last_bounds = match self.cur.items.last() {
             // 回滚到这一行字形的**起点**：它现在是字形数组的最后一段（行末连字符
             // 还会再往后一两个），所以 `end` 是数组末尾，截到那里等于什么都没删。
             Some(Item::Line(line)) => Some((line.glyphs.start, line.y, line.w)),
@@ -2343,9 +2463,10 @@ impl<'a> FlowCtx<'a> {
                 continue;
             }
             // 回滚上一行（行、字形、计数、顺序号、y）再按新的断点重排。
-            self.flow.items.pop();
-            self.flow.glyphs.truncate(glyph_start as usize);
-            self.flow.lines = self.flow.lines.saturating_sub(1);
+            self.cur.items.pop();
+            self.cur.glyphs.truncate(glyph_start as usize);
+            self.cur.lines = self.cur.lines.saturating_sub(1);
+            self.total_lines = self.total_lines.saturating_sub(1);
             *order = order.saturating_sub(1);
             *y = back_y;
             let pad = if prev_first { indent } else { 0.0 };
@@ -2362,7 +2483,7 @@ impl<'a> FlowCtx<'a> {
                 block,
                 order,
             );
-            return Some((at, Some(self.flow.items.len() - 1)));
+            return Some((at, Some(self.cur.items.len() - 1)));
         }
 
         // 2. 压行：整个末行收进上一行。先算够不够，够才动。
@@ -2377,9 +2498,10 @@ impl<'a> FlowCtx<'a> {
         if need <= 0.0 || need > capacity {
             return None;
         }
-        self.flow.items.pop();
-        self.flow.glyphs.truncate(glyph_start as usize);
-        self.flow.lines = self.flow.lines.saturating_sub(1);
+        self.cur.items.pop();
+        self.cur.glyphs.truncate(glyph_start as usize);
+        self.cur.lines = self.cur.lines.saturating_sub(1);
+        self.total_lines = self.total_lines.saturating_sub(1);
         *order = order.saturating_sub(1);
         let pad = if prev_first { indent } else { 0.0 };
         self.emit_line(
@@ -2397,7 +2519,7 @@ impl<'a> FlowCtx<'a> {
         );
         // emit_line 会把 y 推到下一行，可这里行数没变（一行换一行），推回去。
         *y = back_y;
-        let merged_index = self.flow.items.len() - 1;
+        let merged_index = self.cur.items.len() - 1;
         self.shrink_line(merged_index, x0, w, base_style.font.size);
         Some((tail_end, None))
     }
@@ -2408,7 +2530,7 @@ impl<'a> FlowCtx<'a> {
     /// 剩下的余量给字间隙均摊（均排）。只有西文、且词距已经封顶时，才把
     /// 余量全部压到最后一处词距上——宁可拉开，也不在行尾留缺口。
     fn justify_line(&mut self, index: usize, x0: f32, w: f32, em: f32) {
-        let (line_x, line_w, slots) = match &self.flow.items[index] {
+        let (line_x, line_w, slots) = match &self.cur.items[index] {
             Item::Line(line) => (line.x, line.w, line.stretch.clone()),
             _ => return,
         };
@@ -2479,7 +2601,7 @@ impl<'a> FlowCtx<'a> {
     ///
     /// 一个字形的位移会带动它后面所有字形（行是连续的），所以要累加。
     fn shift_line(&mut self, index: usize, deltas: &[f32], width: f32) {
-        let (runs, slots) = match &self.flow.items[index] {
+        let (runs, slots) = match &self.cur.items[index] {
             Item::Line(line) => (line.runs.clone(), line.stretch.clone()),
             _ => return,
         };
@@ -2491,13 +2613,13 @@ impl<'a> FlowCtx<'a> {
             for glyph in run.glyphs.as_range() {
                 if next < slots.len() && slots[next].glyph == glyph as u32 {
                     let delta = deltas[next];
-                    self.flow.glyphs[glyph].dx += delta;
+                    self.cur.glyphs[glyph].dx += delta;
                     shift += delta;
                     next += 1;
                 }
             }
         }
-        if let Item::Line(line) = &mut self.flow.items[index] {
+        if let Item::Line(line) = &mut self.cur.items[index] {
             for (run, origin) in line.runs.iter_mut().zip(origins) {
                 run.origin.x = origin;
             }
@@ -2511,7 +2633,7 @@ impl<'a> FlowCtx<'a> {
     /// 要不要走这条方案。容量按档案给的字缝/词距上限算，所以能收多少是数据
     /// 说了算，不是这里拍的。
     fn shrink_line(&mut self, index: usize, x0: f32, w: f32, em: f32) -> bool {
-        let (line_x, line_w, slots) = match &self.flow.items[index] {
+        let (line_x, line_w, slots) = match &self.cur.items[index] {
             Item::Line(line) => (line.x, line.w, line.stretch.clone()),
             _ => return false,
         };
@@ -2816,7 +2938,7 @@ impl<'a> FlowCtx<'a> {
         if heads.is_empty() {
             return None;
         }
-        let glyph_start = self.flow.glyphs.len() as u32;
+        let glyph_start = self.cur.glyphs.len() as u32;
         let mut count = 0u32;
         for (index, (ch, advance)) in heads.iter().enumerate() {
             let lo = index * rt_chars.len() / heads.len();
@@ -2830,7 +2952,7 @@ impl<'a> FlowCtx<'a> {
                 if !self.env.measurer.covers(c, font) {
                     continue;
                 }
-                self.flow.glyphs.push(Glyph {
+                self.cur.glyphs.push(Glyph {
                     gid: self.env.measurer.glyph_id(c, font),
                     dx: each,
                     dy: -size,
@@ -2875,11 +2997,12 @@ impl<'a> FlowCtx<'a> {
             return;
         }
         // 行数预算：在断行阶段就停，而不是排完整章再在组装侧截断。
-        if self.flow.lines >= self.line_limit {
+        if self.total_lines >= self.line_limit {
             self.flow.truncated = true;
             return;
         }
-        self.flow.lines += 1;
+        self.total_lines += 1;
+        self.cur.lines += 1;
         let index = *order;
         *order = index.saturating_add(1);
         let brk = base_style.brk;
@@ -2994,7 +3117,7 @@ impl<'a> FlowCtx<'a> {
                 .map_or(last.c.len_utf8(), char::len_utf8);
             last_piece.span.start + last.off + len as u32
         };
-        let glyph_start_all = self.flow.glyphs.len() as u32;
+        let glyph_start_all = self.cur.glyphs.len() as u32;
 
         let visual = self.visual_order(line);
         let mut k = 0usize;
@@ -3035,7 +3158,7 @@ impl<'a> FlowCtx<'a> {
                             rect,
                             reason: UnresolvedReason::SizeFromContent,
                         }));
-                        self.flow.dirty.push(DirtyBlock {
+                        self.cur.dirty.push(DirtyBlock {
                             node: piece.node,
                             rect,
                             reason: UnresolvedReason::SizeFromContent,
@@ -3049,7 +3172,7 @@ impl<'a> FlowCtx<'a> {
             let font = self.font_for(&line[at], pieces);
             let covered = self.env.measurer.covers(line[at].c, font);
             let rtl = line[at].level % 2 == 1;
-            let glyph_start = self.flow.glyphs.len() as u32;
+            let glyph_start = self.cur.glyphs.len() as u32;
             let run_x = cx;
             let mut logical: Vec<usize> = Vec::new();
             while k < visual.len() {
@@ -3076,7 +3199,7 @@ impl<'a> FlowCtx<'a> {
                         let start = cluster.glyph_start as usize;
                         let end = start + cluster.glyph_len as usize;
                         for glyph in &shaped.glyphs[start..end] {
-                            self.flow.glyphs.push(Glyph {
+                            self.cur.glyphs.push(Glyph {
                                 gid: glyph.gid,
                                 dx: glyph.dx,
                                 dy: glyph.dy,
@@ -3084,9 +3207,9 @@ impl<'a> FlowCtx<'a> {
                             });
                         }
                         if cluster.glyph_len > 0 {
-                            ends.push((self.flow.glyphs.len() as u32 - 1, line[current].c == ' '));
+                            ends.push((self.cur.glyphs.len() as u32 - 1, line[current].c == ' '));
                             if cut != 0.0 {
-                                if let Some(last) = self.flow.glyphs.last_mut() {
+                                if let Some(last) = self.cur.glyphs.last_mut() {
                                     last.dx -= cut;
                                 }
                             }
@@ -3110,7 +3233,7 @@ impl<'a> FlowCtx<'a> {
                     dir: if rtl { Dir::Rtl } else { Dir::Ltr },
                     rotate: Rotate::None,
                     origin: PointF::new(run_x, run_baseline),
-                    glyphs: Span::new(glyph_start, self.flow.glyphs.len() as u32 - glyph_start),
+                    glyphs: Span::new(glyph_start, self.cur.glyphs.len() as u32 - glyph_start),
                     text,
                     weight: style.font.weight,
                     style: style.font.style,
@@ -3152,10 +3275,10 @@ impl<'a> FlowCtx<'a> {
             let run_x = cx;
             let covered = self.env.measurer.covers('-', hyphen_font);
             if covered {
-                let glyph_start = self.flow.glyphs.len() as u32;
+                let glyph_start = self.cur.glyphs.len() as u32;
                 // 连字符不属于原文：`ch` 停在行末最后一个字符上，选区不会越界。
                 let ch = (src_end - src_start).saturating_sub(1);
-                self.flow.glyphs.push(Glyph {
+                self.cur.glyphs.push(Glyph {
                     gid: self.env.measurer.glyph_id('-', hyphen_font),
                     dx: hyphen_advance,
                     dy: 0.0,
@@ -3192,7 +3315,7 @@ impl<'a> FlowCtx<'a> {
             .map(|a| a.with_offset(src_start));
         let glyphs = Span::new(
             glyph_start_all,
-            self.flow.glyphs.len() as u32 - glyph_start_all,
+            self.cur.glyphs.len() as u32 - glyph_start_all,
         );
         let link = self.line_link(pieces, line);
 
@@ -3203,7 +3326,7 @@ impl<'a> FlowCtx<'a> {
                 rect,
                 reason: UnresolvedReason::FontMissing,
             }));
-            self.flow.dirty.push(DirtyBlock {
+            self.cur.dirty.push(DirtyBlock {
                 node,
                 rect,
                 reason: UnresolvedReason::FontMissing,
@@ -3224,7 +3347,7 @@ impl<'a> FlowCtx<'a> {
             })
             .collect();
 
-        self.flow.items.push(Item::Line(LaidLine {
+        self.cur.items.push(Item::Line(LaidLine {
             y: top,
             x: start_x,
             w: cx - start_x,
