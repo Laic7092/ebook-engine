@@ -21,3 +21,8 @@ rm -rf web/pkg
 wasm-bindgen --target web --out-dir web/pkg "$TARGET_DIR/wasm32-unknown-unknown/release/ebook_web.wasm"
 # 生产用的拉丁回退字体；示例书与 demo.txt 不再进部署包。
 cp fixtures/font/test.ttf web/latin.ttf
+# 中文字体是生成物（`scripts/generate.sh` 下载）。缺了它，没有内嵌字体的
+# 中文书会整页留白——引擎不会退回浏览器系统字体，否则跨端分页会不一致。
+if [ ! -s web/cjk.woff2 ]; then
+	echo "警告: web/cjk.woff2 缺失。中文书会画白页；先跑 scripts/generate.sh。" >&2
+fi
