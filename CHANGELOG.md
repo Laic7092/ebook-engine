@@ -2,6 +2,31 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.14.2] - 2026-12-08
+
+**排版工作集改成块级，顺手修掉中文页尾缺行。** 对外的 IR、ABI 与分页结果
+逐字节不变；变的是引擎内部“一块怎么排、怎么投影成 wire”的边界。
+
+### Changed
+
+- `Flow` 从“整章 items/glyphs”改成 `Vec<BlockLayout>`：每个块自带 items、
+  glyphs、装饰，坐标相对自己的 `rect.y`，字形 `Span` 只在块内有效。
+  `LayoutResult` 降级为投影产物，由 `project::flatten` / `assemble` 生成。
+- 相邻外边距折叠从 `block()` 外提到 `stack` 模块：`stack::Edges` 只读样式
+  与树，就能算出子树贡献的上下外边距和“空块穿透”。`block()` 不再接收
+  上一个兄弟的 margin，只依赖 `(子树, 宽度)`，为块级缓存/窗口排版留出接口。
+- gzip 预算 720 → 724 KiB：模块边界不再内联，多 0.4 KB。
+
+### Fixed
+
+- 中文档案的页底齐平（`Page.shifts`）把最后一行推过下一页起点时，该行在
+  本页因“平移后基线越过页底”被跳过、在下一页又因“未平移基线在页顶之前”
+  被跳过，整行消失。渲染器现在用**未平移**基线判断页归属，平移只负责视觉
+  位置；新增 `paint::tests::flush_shift_does_not_drop_the_last_line_of_a_page`。
+- web 的 `CACHE_NAME` 升到 `ebook-v19`，避免 wasm 重建后仍命中旧缓存；
+  `web/build.sh` 在缺 `web/cjk.woff2` 时直接警告——没有内嵌字体的中文书
+  会整页留白。
+
 ## [0.14.1] - 2026-12-06
 
 **修好三处“引擎已经知道位置，宿主却拿不到”的地方。** 只新增一个 C ABI 函数，
