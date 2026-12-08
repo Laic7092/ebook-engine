@@ -358,12 +358,16 @@ fn paint_ops(
                     let (band_top, band_bottom) = run_band(run);
                     // 分页视图按“这一行属于哪一页”判断（用基线）；流视图按几何
                     // 相交判断（用 run 的上下界），窗口底边上露出的半行也要画。
+                    //
+                    // 分页视图用**未平移**的基线：页底齐平（`Page.shifts`）会把
+                    // 行往下推，但归属哪一页仍由未平移的切点决定。用平移后的
+                    // 基线判断，页尾被推过下一页起点的行会两边都不画。
                     let top = if page.is_some() {
                         run.origin.y
                     } else {
                         band_top
                     };
-                    if !visible(band, top + shift, band_bottom + shift, page.is_some()) {
+                    if !visible(band, top, band_bottom, page.is_some()) {
                         continue;
                     }
                 }
@@ -379,7 +383,7 @@ fn paint_ops(
             }
             Op::Rect { rect, color } => {
                 if let Some(band) = band {
-                    if !band.intersects(rect.y + shift, rect.bottom() + shift) {
+                    if !band.intersects(rect.y, rect.bottom()) {
                         continue;
                     }
                 }
@@ -389,7 +393,7 @@ fn paint_ops(
             Op::Border(border) => {
                 if let Some(band) = band {
                     let rect = border.rect;
-                    if !band.intersects(rect.y + shift, rect.bottom() + shift) {
+                    if !band.intersects(rect.y, rect.bottom()) {
                         continue;
                     }
                 }
@@ -400,7 +404,7 @@ fn paint_ops(
             }
             Op::Image { id, rect, fit } => {
                 if let Some(band) = band {
-                    if !visible(band, rect.y + shift, rect.bottom() + shift, page.is_some()) {
+                    if !visible(band, rect.y, rect.bottom(), page.is_some()) {
                         continue;
                     }
                 }
@@ -414,12 +418,7 @@ fn paint_ops(
             }
             Op::Unresolved(u) => {
                 if let Some(band) = band {
-                    if !visible(
-                        band,
-                        u.rect.y + shift,
-                        u.rect.bottom() + shift,
-                        page.is_some(),
-                    ) {
+                    if !visible(band, u.rect.y, u.rect.bottom(), page.is_some()) {
                         continue;
                     }
                 }
@@ -428,16 +427,15 @@ fn paint_ops(
                 surface.unresolved(&moved);
             }
             Op::Clip { rect, ops } => {
-                let shifted = rect.shifted(0.0, shift);
                 let inner = match band {
                     Some(band) => {
                         if page.is_some() {
-                            if !visible(band, shifted.y, shifted.bottom(), true) {
+                            if !visible(band, rect.y, rect.bottom(), true) {
                                 continue;
                             }
                             Some(band)
                         } else {
-                            match band.intersect(shifted) {
+                            match band.intersect(*rect) {
                                 Some(narrowed) => Some(narrowed),
                                 // 整个裁剪块都在窗口外：连 push/pop 都不必做。
                                 None => continue,
@@ -462,12 +460,114 @@ fn paint_ops(
             }
             Op::Link { rect, href } => {
                 if let Some(band) = band {
-                    if !visible(band, rect.y + shift, rect.bottom() + shift, page.is_some()) {
+                    if !visible(band, rect.y, rect.bottom(), page.is_some()) {
                         continue;
                     }
                 }
                 surface.link(rect.shifted(-draw_origin.x, -draw_origin.y), href);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::String;
+    use alloc::vec;
+    use ebook_ir::{
+        BorderBox, Dir, DisplayList, EdgesF, Fit, FontId, GlyphRun, ImageId, LineBox, NoResources,
+        Page, PageShift, RectF, Rgba8, Rotate, RunMap, SizeF, Span, IR_VERSION,
+    };
+
+    struct Recorder {
+        runs: usize,
+        size: SizeF,
+    }
+
+    impl Surface for Recorder {
+        fn size(&self) -> SizeF {
+            self.size
+        }
+        fn glyph_run(&mut self, _: &GlyphRun, _: &[ebook_ir::Glyph], _: &mut dyn Resources) {
+            self.runs += 1;
+        }
+        fn rect(&mut self, _: RectF, _: Rgba8) {}
+        fn border(&mut self, _: &BorderBox) {}
+        fn image(&mut self, _: ImageId, _: RectF, _: Fit, _: &mut dyn Resources) {}
+        fn unresolved(&mut self, _: &ebook_ir::Unresolved) {}
+    }
+
+    fn page(index: u32, origin_y: f32, lines: Span, shifts: Span) -> Page {
+        Page {
+            index,
+            origin: PointF::new(0.0, origin_y),
+            size: SizeF::new(100.0, 120.0),
+            inset: EdgesF::all(0.0),
+            lines,
+            shifts,
+            anchor: None,
+        }
+    }
+
+    /// 页底齐平把最后一行往下推过下一页起点时，它仍应画在本页。
+    ///
+    /// 回归：渲染器曾用平移后的基线判断行属于哪一页，推过 `next.origin.y`
+    /// 的行在本页被跳过、在下一页又因未平移基线在带外被跳过，整行消失。
+    #[test]
+    fn flush_shift_does_not_drop_the_last_line_of_a_page() {
+        let run = GlyphRun {
+            font: FontId::NONE,
+            size: 10.0,
+            color: Rgba8::BLACK,
+            origin: PointF::new(0.0, 95.0),
+            glyphs: Span::EMPTY,
+            text: String::new(),
+            dir: Dir::Ltr,
+            rotate: Rotate::None,
+            weight: 400,
+            style: Default::default(),
+            underline: false,
+        };
+        let line = LineBox {
+            rect: RectF::new(0.0, 90.0, 100.0, 10.0),
+            baseline: 95.0,
+            dir: Dir::Ltr,
+            src: Span::EMPTY,
+            anchor: None,
+            glyphs: Span::EMPTY,
+            node: 0,
+        };
+        let ir = LayoutResult {
+            version: IR_VERSION,
+            spine: 0,
+            content_height: 200.0,
+            pages: vec![
+                page(0, 0.0, Span::new(0, 1), Span::new(0, 1)),
+                page(1, 100.0, Span::new(1, 0), Span::new(1, 0)),
+            ],
+            // 下一行起点是 100，最后一行基线 95，下移 10 → 105。
+            shifts: vec![PageShift { y: 0.0, dy: 10.0 }],
+            pages_truncated: false,
+            display: DisplayList {
+                ops: vec![Op::GlyphRun(run)],
+                glyphs: vec![],
+            },
+            runs: RunMap { lines: vec![line] },
+            blocks: vec![],
+            dirty: vec![],
+            issues: vec![],
+            truncated: false,
+        };
+        let mut surface = Recorder {
+            runs: 0,
+            size: SizeF::new(100.0, 120.0),
+        };
+        let mut res = NoResources;
+        paint(&ir, 0, &mut surface, &mut res).expect("paint");
+        assert_eq!(
+            surface.runs, 1,
+            "flush shift pushed the last line out of the page band"
+        );
     }
 }
