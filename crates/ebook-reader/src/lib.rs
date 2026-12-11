@@ -10,10 +10,12 @@
 
 mod engine;
 mod heights;
+mod session;
 mod tile_cache;
 mod types;
 
 pub use engine::{insets, Engine};
+pub use session::{Frame, FrameOptions, FrameTile, ViewSession};
 pub use types::{
     Bitmap, EngineError, Limits, Locator, LocatorRange, MemoryUsage, PageBox, SearchHit,
     SearchResults, SelectionResult, SelectionSegment, Style, Tile, ViewChapter, ViewHit,

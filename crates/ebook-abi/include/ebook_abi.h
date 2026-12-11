@@ -101,6 +101,10 @@ void eb_free(uint8_t *ptr, size_t len);
 /* 不透明句柄，内部是 `Mutex<Engine>`。 */
 typedef struct EbEngine EbEngine;
 
+/* 窗口会话：列 + 帧缓存。不拥有书；每个调用把 EbEngine * 一起传进来。
+ * 用 eb_plain_session_new 建，eb_plain_session_free 释放。 */
+typedef struct EbSession EbSession;
+
 /* 打开一本书（EPUB 或纯文本，按魔数识别）。失败返回 NULL，原因见
  * eb_last_error。`name` 可以为 NULL。 */
 EbEngine *eb_open(const uint8_t *bytes, size_t len, const char *name);
@@ -175,6 +179,31 @@ typedef struct EbViewChapter {
   float height;
   int32_t estimated;   /* 1 估计值，0 实测值 */
 } EbViewChapter;
+
+/* 会话帧里的一块瓦片。rgba 指向会话缓存中的像素，只在这一帧 free 之前有效。 */
+typedef struct EbSessionTile {
+  uint64_t key;           /* 像素身份；换主题/字号/视口/正文后变 */
+  uint32_t spine;
+  uint32_t width;         /* 像素宽 */
+  uint32_t height;        /* 像素高 */
+  float y;                /* 章内坐标 */
+  float top;              /* 列坐标 */
+  float points_height;    /* 点高 */
+  const uint8_t *rgba;    /* width * height * 4 字节 RGBA8 */
+  size_t len;
+} EbSessionTile;
+
+/* 一帧：视口顶边、列总高、瓦片数组。由 eb_plain_session_frame 分配，
+ * 用完 eb_plain_session_frame_free。 */
+typedef struct EbSessionFrame {
+  float offset;           /* 扩列后可能比请求的大；宿主以它为准 */
+  float content_height;   /* 已挂载窗口的总高 */
+  float viewport_height;
+  uint64_t generation;    /* 每帧加一，丢掉晚到的旧帧 */
+  uint64_t revision;      /* 像素身份版本 */
+  uint32_t tile_count;
+  const EbSessionTile *tiles;
+} EbSessionFrame;
 
 /* 稳定位置：章 + 文本节点 + 节点内字节偏移。 */
 typedef struct EbLocator {
@@ -450,6 +479,18 @@ uint32_t eb_plain_view_page_at(EbEngine *engine, uint32_t spine, float y);
 int32_t eb_plain_view_page_raw(EbEngine *engine, uint32_t spine, uint32_t page,
                                float scale, uint32_t ink, uint32_t paper, bool bold,
                                const char *path);
+typedef struct EbPagePixels {
+  int32_t ok;
+  uint32_t width;
+  uint32_t height;
+} EbPagePixels;
+
+EbPagePixels eb_plain_view_page_size(EbEngine *engine, uint32_t spine, uint32_t page,
+                                     float scale);
+int32_t eb_plain_view_page_into(EbEngine *engine, uint32_t spine, uint32_t page,
+                               float scale, uint32_t ink, uint32_t paper, bool bold,
+                               uint8_t *out, size_t out_len,
+                               uint32_t *out_width, uint32_t *out_height);
 /* 行号 + 行内字节 → 稳定 locator；spine == UINT32_MAX 表示没有。 */
 EbLocator eb_plain_view_locator(EbEngine *engine, uint32_t spine, uint32_t line,
                                 uint32_t byte);
@@ -485,6 +526,37 @@ void eb_plain_view_cancel(EbEngine *engine);
  * 读者走到之前调用这里把图解码好，走到时那块只剩 blit。可以重复调用；
  * 已经在缓存里的图不重复解码，返回 0。 */
 int32_t eb_plain_view_prefetch(EbEngine *engine, EbViewPos pos, float height, float scale);
+
+/* ---- 窗口会话 ----
+ *
+ * 宿主只保留滚动位置和手势：列（挂哪些章、章顶、总高）、帧缓存和向上扩列
+ * 的偏移校正都在会话里。远跳用 open 重开一列；平常滚动用 scroll_to/scroll_by。
+ * 帧里的像素在会话缓存里，只在这一帧 free 之前有效。
+ */
+EbSession *eb_plain_session_new(const EbLayoutOptions *options);
+void eb_plain_session_free(EbSession *session);
+int32_t eb_plain_session_open(EbSession *session, EbEngine *engine, EbViewPos pos);
+int32_t eb_plain_session_scroll_to(EbSession *session, EbEngine *engine, float offset);
+int32_t eb_plain_session_scroll_by(EbSession *session, EbEngine *engine, float dy);
+int32_t eb_plain_session_content_changed(EbSession *session, EbEngine *engine);
+int32_t eb_plain_session_set_view(EbSession *session, EbEngine *engine,
+                                  const EbLayoutOptions *options);
+int32_t eb_plain_session_set_theme(EbSession *session, uint32_t ink, uint32_t paper,
+                                   bool bold);
+int32_t eb_plain_session_set_scale(EbSession *session, float scale);
+int32_t eb_plain_session_set_tile_height(EbSession *session, float height);
+int32_t eb_plain_session_set_cache_limit(EbSession *session, size_t bytes);
+/* 视口顶边的章内位置；spine == UINT32_MAX 表示还没有位置。 */
+EbViewPos eb_plain_session_position(EbSession *session);
+float eb_plain_session_offset(EbSession *session);
+float eb_plain_session_content_height(EbSession *session);
+float eb_plain_session_viewport_height(EbSession *session);
+float eb_plain_session_chapter_top(EbSession *session, uint32_t spine);
+float eb_plain_session_chapter_height(EbSession *session, uint32_t spine);
+uint32_t eb_plain_session_last_spine(EbSession *session);
+EbSessionFrame *eb_plain_session_frame(EbSession *session, EbEngine *engine,
+                                       bool skip_images);
+void eb_plain_session_frame_free(EbSessionFrame *frame);
 
 /* 资源上限：单页像素与书级图片缓存（解码后的 RGBA 字节数）。
  * 默认 4096×4096 / 24 MiB。0 好，-1 句柄无效。 */

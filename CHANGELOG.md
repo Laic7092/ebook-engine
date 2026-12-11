@@ -2,6 +2,34 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.15.0] - 2026-12-11
+
+**阅读窗口（列 + 帧）进入引擎。** `ViewSession` 把“挂哪些章、章顶、列高、
+`(spine, y)` 位置、扩列偏移、像素帧缓存”从宿主搬进 `ebook-reader`；宿主只剩
+视口、滚动位置、手势和外壳。分页和滚动仍然共用同一套排版，ABI 仍是 v8，
+只做加法。
+
+### Added
+
+- `ebook_reader::ViewSession`：列（`Span` / 挂载窗口 / 总高）、`TileStore`
+  （按 `key` 复用的 RGBA 帧缓存）、`Frame` / `FrameTile`，以及
+  `open` / `scroll_to_offset` / `scroll_by` / `frame` / `frame_with` /
+  `set_view` / `set_theme` / `set_scale` / `set_tile_height` /
+  `content_changed` / `replace_chapter`。
+- C ABI `eb_plain_session_new/free/open/scroll_to/scroll_by/set_view/set_theme/
+  set_scale/set_tile_height/set_cache_limit/position/offset/content_height/
+  viewport_height/chapter_top/chapter_height/last_spine/content_changed`，
+  以及 `eb_plain_session_frame` / `_frame_free` 和 `EbSessionTile` /
+  `EbSessionFrame`。帧里的像素只在 free 前有效，宿主自己拷走。
+- `eb_plain_view_page_size`：一页的设备像素尺寸（含四边距）；配合已有的
+  `eb_plain_view_page_into`，宿主不用再猜页宽高。
+
+### Changed
+
+- 一页的 RGBA 可以直接写进调用方缓冲（`eb_plain_view_page_into`），不必先
+  落成 `.eqp` 文件；旧的 `eb_plain_view_tile*` / 文件入口保留给 CLI 和
+  基准，不是阅读器的第二条路。
+
 ## [0.14.2] - 2026-12-08
 
 **排版工作集改成块级，顺手修掉中文页尾缺行。** 对外的 IR、ABI 与分页结果

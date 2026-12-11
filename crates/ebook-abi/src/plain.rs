@@ -301,7 +301,7 @@ fn empty_c_str() -> *const c_char {
 }
 
 /// 上手柄：空指针、panic 都在这里变成 none / 负数。
-fn with_engine<T>(
+pub(crate) fn with_engine<T>(
     engine: *mut EbEngine,
     f: impl FnOnce(&mut ebook_reader::Engine) -> T,
 ) -> Option<T> {
@@ -365,7 +365,7 @@ fn c_path(path: *const c_char) -> Option<String> {
 }
 
 /// 跑一段可能 panic 的代码，失败 → -1。
-fn guard(f: impl FnOnce() -> i32) -> i32 {
+pub(crate) fn guard(f: impl FnOnce() -> i32) -> i32 {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| {
         crate::set_last_error("内部 panic");
         -1
@@ -373,7 +373,7 @@ fn guard(f: impl FnOnce() -> i32) -> i32 {
 }
 
 /// 返回指针的入口用这个：panic 变成 null。
-fn guard_ptr<T>(f: impl FnOnce() -> *mut T) -> *mut T {
+pub(crate) fn guard_ptr<T>(f: impl FnOnce() -> *mut T) -> *mut T {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| {
         crate::set_last_error("内部 panic");
         std::ptr::null_mut()
@@ -939,7 +939,7 @@ pub extern "C" fn eb_plain_font_count(engine: *mut EbEngine) -> u32 {
 
 // ---------------------------------------------------------------- 连续滚动
 
-fn layout_options<'a>(options: *const EbLayoutOptions) -> Option<&'a EbLayoutOptions> {
+pub(crate) fn layout_options<'a>(options: *const EbLayoutOptions) -> Option<&'a EbLayoutOptions> {
     if options.is_null() {
         crate::set_last_error("layout options 为空");
         return None;
@@ -966,7 +966,7 @@ fn style_of(options: &EbLayoutOptions) -> Style {
     }
 }
 
-fn viewport_style(options: &EbLayoutOptions) -> (Viewport, Style) {
+pub(crate) fn viewport_style(options: &EbLayoutOptions) -> (Viewport, Style) {
     let mut viewport = Viewport::new(options.width, options.height);
     viewport.insets = EdgesF {
         top: options.top,
@@ -1297,6 +1297,96 @@ pub extern "C" fn eb_plain_view_page_raw(
             None => return -1,
         };
         write_raw(&path, &bitmap)
+    })
+}
+
+/// 一章一页的像素尺寸；`ok == 0` 表示没有这一页。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct EbPagePixels {
+    pub ok: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 不画像素，只算一页占多少设备像素。`EbPageInfo` 给的是内容盒，这里把
+/// 四边距加回去，和 `eb_plain_view_page_into` 的缓冲尺寸完全一致。
+#[no_mangle]
+pub extern "C" fn eb_plain_view_page_size(
+    engine: *mut EbEngine,
+    spine: u32,
+    page: u32,
+    scale: f32,
+) -> EbPagePixels {
+    let none = EbPagePixels {
+        ok: 0,
+        width: 0,
+        height: 0,
+    };
+    with_engine(engine, |core| core.view_page_info(spine as usize, page))
+        .and_then(Result::ok)
+        .flatten()
+        .map_or(none, |info| {
+            let scale = if scale.is_finite() && scale > 0.0 {
+                scale.clamp(0.25, 4.0)
+            } else {
+                1.0
+            };
+            let width = (info.width + info.inset.left + info.inset.right) * scale;
+            let height = (info.height + info.inset.top + info.inset.bottom) * scale;
+            EbPagePixels {
+                ok: 1,
+                width: width.round().max(1.0) as u32,
+                height: height.round().max(1.0) as u32,
+            }
+        })
+}
+
+/// 一章一页的 RGBA 直接写进宿主的缓冲。`out_len` 是容量；成功时
+/// `out_width`/`out_height` 是像素尺寸。返回 0 好，-1 句柄，-2 画不出来，
+/// -3 缓冲太小。
+///
+/// # Safety
+/// `out` 必须可写至少 `out_len` 字节；`out_width`/`out_height` 可写。
+#[no_mangle]
+pub unsafe extern "C" fn eb_plain_view_page_into(
+    engine: *mut EbEngine,
+    spine: u32,
+    page: u32,
+    scale: f32,
+    ink: u32,
+    paper: u32,
+    bold: bool,
+    out: *mut u8,
+    out_len: usize,
+    out_width: *mut u32,
+    out_height: *mut u32,
+) -> i32 {
+    guard(|| {
+        if out.is_null() || out_width.is_null() || out_height.is_null() {
+            crate::set_last_error("page buffer 为空");
+            return -1;
+        }
+        let bitmap = match with_engine(engine, |core| {
+            core.view_bitmap(spine as usize, page, scale, ink, paper, bold)
+        }) {
+            Some(Ok(bitmap)) => bitmap,
+            Some(Err(error)) => {
+                crate::set_last_error(format!("{error:?}"));
+                return -2;
+            }
+            None => return -1,
+        };
+        if bitmap.rgba.len() > out_len {
+            crate::set_last_error("page buffer 太小");
+            return -3;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bitmap.rgba.as_ptr(), out, bitmap.rgba.len());
+            *out_width = bitmap.width;
+            *out_height = bitmap.height;
+        }
+        0
     })
 }
 

@@ -14,6 +14,7 @@
 
 pub mod plain;
 pub mod protocol;
+pub mod session;
 
 use std::collections::HashMap;
 use std::ffi::{c_char, CStr, CString};

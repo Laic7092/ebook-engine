@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 const HEADER: &str = include_str!("../include/ebook_abi.h");
 
 /// 头文件里声明可以出现的返回类型（声明行以它们开头）。
-const RETURN_TYPES: [&str; 21] = [
+const RETURN_TYPES: [&str; 24] = [
     "const char",
     "const uint8_t",
     "uint8_t",
@@ -34,6 +34,9 @@ const RETURN_TYPES: [&str; 21] = [
     "EbLocator",
     "EbLocatorRange",
     "EbViewSelection",
+    "EbSession",
+    "EbSessionFrame",
+    "EbPagePixels",
 ];
 
 fn rust_symbols() -> BTreeSet<String> {
@@ -41,6 +44,7 @@ fn rust_symbols() -> BTreeSet<String> {
     for source in [
         include_str!("../src/lib.rs"),
         include_str!("../src/plain.rs"),
+        include_str!("../src/session.rs"),
     ] {
         for line in source.lines() {
             let Some(rest) = line.split(r#"extern "C" fn "#).nth(1) else {
@@ -96,6 +100,7 @@ fn every_c_export_is_no_mangle() {
     for (file, source) in [
         ("src/lib.rs", include_str!("../src/lib.rs")),
         ("src/plain.rs", include_str!("../src/plain.rs")),
+        ("src/session.rs", include_str!("../src/session.rs")),
     ] {
         let lines: Vec<&str> = source.lines().collect();
         for (i, line) in lines.iter().enumerate() {
