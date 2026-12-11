@@ -238,3 +238,30 @@ fn replacing_the_body_reopens_at_the_same_chapter() {
         frame.content_height
     );
 }
+
+#[test]
+fn prefetching_ahead_draws_bands_without_moving_the_reader() {
+    let (mut engine, mut view) = session();
+    view.open_spine(&mut engine, 0).expect("open");
+    let _ = view.frame(&mut engine).expect("frame");
+    let place = view.offset();
+    let ahead = place + view.viewport_height() + 400.0;
+
+    let prefetched = view
+        .frame_at(&mut engine, ahead, FrameOptions::default())
+        .expect("prefetch");
+    assert!(prefetched.misses > 0, "the prefetch drew nothing");
+    assert!(
+        (view.offset() - place).abs() < 0.01,
+        "prefetch moved the reader: {} -> {}",
+        place,
+        view.offset()
+    );
+
+    // 走到那里时，那些块已经在缓存里：一帧全是命中，不再栅格。
+    let target = prefetched.offset;
+    view.scroll_to_offset(&mut engine, target).expect("scroll");
+    let frame = view.frame(&mut engine).expect("frame");
+    assert_eq!(frame.misses, 0, "prefetched bands were drawn again");
+    assert!((frame.offset - target).abs() < 0.01);
+}

@@ -359,6 +359,35 @@ pub unsafe extern "C" fn eb_plain_session_frame(
     })
 }
 
+/// 画一眼 `offset` 处的帧，不动会话的位置：宿主拿它预取手指还没走到的块。
+/// 返回的帧和 `eb_plain_session_frame` 的一样，用 `eb_plain_session_frame_free`
+/// 释放；`offset` 只是这次的临时位置，列可能为此挂上新的章。
+#[no_mangle]
+pub unsafe extern "C" fn eb_plain_session_frame_at(
+    session: *mut EbSession,
+    engine: *mut EbEngine,
+    offset: f32,
+    skip_images: bool,
+) -> *mut EbSessionFrame {
+    guard_ptr(|| {
+        let frame = with_session_engine(session, engine, |view, core| {
+            view.frame_at(core, offset, FrameOptions { skip_images })
+        });
+        let frame = match frame {
+            Some(Ok(frame)) => frame,
+            Some(Err(error)) => {
+                crate::set_last_error(format!("{error:?}"));
+                return std::ptr::null_mut();
+            }
+            None => {
+                crate::set_last_error("窗口或引擎为空");
+                return std::ptr::null_mut();
+            }
+        };
+        frame_owner(frame)
+    })
+}
+
 fn frame_owner(frame: ebook_reader::Frame) -> *mut EbSessionFrame {
     let tiles: Vec<EbSessionTile> = frame.tiles.iter().map(tile_meta).collect();
     let pixels: Vec<Arc<Bitmap>> = frame.tiles.iter().map(|tile| tile.bitmap.clone()).collect();

@@ -556,6 +556,10 @@ float eb_plain_session_chapter_height(EbSession *session, uint32_t spine);
 uint32_t eb_plain_session_last_spine(EbSession *session);
 EbSessionFrame *eb_plain_session_frame(EbSession *session, EbEngine *engine,
                                        bool skip_images);
+/* 画一眼 `offset` 处的帧，不动会话的位置：宿主拿它预取手指还没走到的块。
+ * 帧的形状和 eb_plain_session_frame 一样；列可能为此挂上新的章。 */
+EbSessionFrame *eb_plain_session_frame_at(EbSession *session, EbEngine *engine,
+                                          float offset, bool skip_images);
 void eb_plain_session_frame_free(EbSessionFrame *frame);
 
 /* 资源上限：单页像素与书级图片缓存（解码后的 RGBA 字节数）。

@@ -453,6 +453,33 @@ impl ViewSession {
         self.frame_with(engine, FrameOptions::default())
     }
 
+    /// 画一帧给另一个位置看：宿主用它把手指还没走到的块先画进缓存。
+    /// 当前位置不动（结束后 `offset()` 还是原来的坐标）；为画到 `offset`
+    /// 可能往后挂章，列因此变长，也可能往前挂章——那时列顶下移，当前
+    /// 位置跟着下移同样多，屏幕上的字不动，宿主用 `offset()` 的差值
+    /// 校正滚动坐标。
+    pub fn frame_at(
+        &mut self,
+        engine: &mut Engine,
+        offset: f32,
+        options: FrameOptions,
+    ) -> Result<Frame, EngineError> {
+        self.sync_begin(engine)?;
+        self.ensure_open(engine)?;
+        let saved = self.offset;
+        let top_before = self.column.first().map_or(0.0, |span| span.top);
+        self.offset = if offset.is_finite() {
+            offset.max(0.0)
+        } else {
+            saved
+        };
+        let frame = self.frame_with(engine, options);
+        let top_after = self.column.first().map_or(0.0, |span| span.top);
+        self.offset = (saved + (top_after - top_before)).max(0.0);
+        self.clamp_offset();
+        frame
+    }
+
     pub fn frame_with(
         &mut self,
         engine: &mut Engine,

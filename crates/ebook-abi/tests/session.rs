@@ -8,9 +8,10 @@ use ebook_abi::plain::{
     EB_LAYOUT_OPTIONS_VERSION,
 };
 use ebook_abi::session::{
-    eb_plain_session_content_height, eb_plain_session_frame, eb_plain_session_frame_free,
-    eb_plain_session_free, eb_plain_session_new, eb_plain_session_offset, eb_plain_session_open,
-    eb_plain_session_position, eb_plain_session_scroll_to, eb_plain_session_set_theme,
+    eb_plain_session_content_height, eb_plain_session_frame, eb_plain_session_frame_at,
+    eb_plain_session_frame_free, eb_plain_session_free, eb_plain_session_new,
+    eb_plain_session_offset, eb_plain_session_open, eb_plain_session_position,
+    eb_plain_session_scroll_to, eb_plain_session_set_theme,
 };
 use ebook_abi::EbEngine;
 
@@ -144,6 +145,56 @@ fn theme_change_changes_tile_keys() {
         let second_key = (*second).tiles.as_ref().unwrap().key;
         assert_ne!(first_key, second_key, "theme did not invalidate pixels");
         eb_plain_session_frame_free(second);
+        eb_plain_session_free(session);
+        ebook_abi::eb_close(engine);
+    }
+}
+
+#[test]
+fn a_prefetch_frame_leaves_the_position_alone() {
+    unsafe {
+        let engine = engine();
+        let opts = options();
+        let session = eb_plain_session_new(&opts);
+        assert!(!session.is_null());
+        assert_eq!(
+            eb_plain_session_open(
+                session,
+                engine,
+                ebook_abi::plain::EbViewPos { spine: 0, y: 0.0 }
+            ),
+            0
+        );
+        let first = eb_plain_session_frame(session, engine, false);
+        assert!(!first.is_null());
+        let before = eb_plain_session_offset(session);
+        let ahead = before + 900.0;
+        eb_plain_session_frame_free(first);
+
+        let prefetched = eb_plain_session_frame_at(session, engine, ahead, false);
+        assert!(!prefetched.is_null(), "prefetch: {}", {
+            std::ffi::CStr::from_ptr(eb_plain_last_error()).to_string_lossy()
+        });
+        assert!((*prefetched).tile_count > 0, "the prefetch drew nothing");
+        let after = eb_plain_session_offset(session);
+        assert!(
+            (after - before).abs() < 0.01,
+            "prefetch moved {before} -> {after}"
+        );
+
+        // 走到预取过的地方：帧还是同一批像素（键不变）。
+        let wanted = (*prefetched).offset;
+        let key = (*prefetched).tiles.as_ref().unwrap().key;
+        eb_plain_session_frame_free(prefetched);
+        assert_eq!(eb_plain_session_scroll_to(session, engine, wanted), 0);
+        let frame = eb_plain_session_frame(session, engine, false);
+        assert!(!frame.is_null());
+        let same = (0..(*frame).tile_count).any(|i| {
+            let tile = (*frame).tiles.add(i as usize);
+            (*tile).key == key
+        });
+        assert!(same, "the prefetched band is not the one the frame got");
+        eb_plain_session_frame_free(frame);
         eb_plain_session_free(session);
         ebook_abi::eb_close(engine);
     }
