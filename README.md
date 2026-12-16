@@ -13,7 +13,9 @@
 **只有排版是核心。** 格式层与渲染层是适配器，可拆、可替换、可 mock。
 
 接口契约见 [docs/api.md](docs/api.md)，设计论证与不变量见
-[docs/design.md](docs/design.md)，限额与默认值见 [docs/limits.md](docs/limits.md)，
+[docs/design.md](docs/design.md)，分页/滚动/会话的阅读路径见
+[docs/reading-flow.md](docs/reading-flow.md)，限额与默认值见
+[docs/limits.md](docs/limits.md)，
 中文文本政策见 [docs/text-rules.md](docs/text-rules.md)。
 
 ```

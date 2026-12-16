@@ -6,6 +6,15 @@
 use ebook_ir::{EdgesF, Location};
 use ebook_layout::SelectionRect;
 
+/// 设备像素比的唯一收口：非有限/非正退回 1，其余夹到 0.25..=4。
+pub(crate) fn clamp_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.25, 4.0)
+    } else {
+        1.0
+    }
+}
+
 /// 排版视口：页面区域（点）+ 四边内边距。
 ///
 /// 内边距是"正文避开工具栏"用的，与页边距叠加；它不改变页面几何，

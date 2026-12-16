@@ -265,3 +265,31 @@ fn prefetching_ahead_draws_bands_without_moving_the_reader() {
     assert_eq!(frame.misses, 0, "prefetched bands were drawn again");
     assert!((frame.offset - target).abs() < 0.01);
 }
+
+#[test]
+fn prefetching_behind_mounts_earlier_chapters_without_moving_the_reader() {
+    let (mut engine, mut view) = session();
+    // 打开在第 3 章：视口上方只挂到第 2 章，第 1、0 章还没进列。
+    view.open_spine(&mut engine, 2).expect("open chapter 2");
+    let _ = view.frame(&mut engine).expect("frame");
+    let before_pos = view.position().expect("position");
+    let before_offset = view.offset();
+    assert_eq!(before_pos.spine, 2);
+
+    // 往回调一屏：为了画它，列首会挂上更早的章；旧坐标整体下移，
+    // 但读者仍在第 3 章同一位置，而不是被退回第 2 章。
+    let prefetched = view
+        .frame_at(&mut engine, 0.0, FrameOptions::default())
+        .expect("prefetch behind");
+    assert!(prefetched.misses > 0, "the backward prefetch drew nothing");
+
+    let after_pos = view.position().expect("position");
+    assert_eq!(after_pos.spine, before_pos.spine);
+    assert!((after_pos.y - before_pos.y).abs() < 0.01);
+    assert!(
+        (view.offset() - (before_offset + view.chapter_height(0).unwrap())).abs() < 0.01,
+        "offset should shift by the chapters prepended above: {} -> {}",
+        before_offset,
+        view.offset()
+    );
+}

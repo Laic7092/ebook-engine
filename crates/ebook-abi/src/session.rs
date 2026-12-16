@@ -122,6 +122,50 @@ fn report(error: &ebook_reader::EngineError) -> i32 {
     -1
 }
 
+/// 会改状态的调用翻成 C 返回码：空指针 / 错误都是 -1，错误写进 last_error。
+fn call(result: Option<Result<(), ebook_reader::EngineError>>) -> i32 {
+    match result {
+        Some(Ok(())) => 0,
+        Some(Err(error)) => report(&error),
+        None => {
+            crate::set_last_error("窗口或引擎为空");
+            -1
+        }
+    }
+}
+
+/// 不改引擎的设置类调用：只有空指针会失败。
+fn set(result: Option<()>) -> i32 {
+    match result {
+        Some(()) => 0,
+        None => {
+            crate::set_last_error("窗口为空");
+            -1
+        }
+    }
+}
+
+fn frame_call(
+    session: *mut EbSession,
+    engine: *mut EbEngine,
+    f: impl FnOnce(
+        &mut ViewSession,
+        &mut ebook_reader::Engine,
+    ) -> Result<ebook_reader::Frame, ebook_reader::EngineError>,
+) -> *mut EbSessionFrame {
+    guard_ptr(|| match with_session_engine(session, engine, f) {
+        Some(Ok(frame)) => frame_owner(frame),
+        Some(Err(error)) => {
+            report(&error);
+            std::ptr::null_mut()
+        }
+        None => {
+            crate::set_last_error("窗口或引擎为空");
+            std::ptr::null_mut()
+        }
+    })
+}
+
 /// 重开一列，把 `pos` 放在视口顶边。
 #[no_mangle]
 pub unsafe extern "C" fn eb_plain_session_open(
@@ -130,7 +174,7 @@ pub unsafe extern "C" fn eb_plain_session_open(
     pos: crate::plain::EbViewPos,
 ) -> i32 {
     guard(|| {
-        let result = with_session_engine(session, engine, |view, core| {
+        call(with_session_engine(session, engine, |view, core| {
             view.open(
                 core,
                 ViewPos {
@@ -138,12 +182,7 @@ pub unsafe extern "C" fn eb_plain_session_open(
                     y: pos.y,
                 },
             )
-        });
-        match result {
-            Some(Ok(())) => 0,
-            Some(Err(error)) => report(&error),
-            None => -1,
-        }
+        }))
     })
 }
 
@@ -155,13 +194,9 @@ pub unsafe extern "C" fn eb_plain_session_scroll_to(
     offset: f32,
 ) -> i32 {
     guard(|| {
-        match with_session_engine(session, engine, |view, core| {
+        call(with_session_engine(session, engine, |view, core| {
             view.scroll_to_offset(core, offset)
-        }) {
-            Some(Ok(())) => 0,
-            Some(Err(error)) => report(&error),
-            None => -1,
-        }
+        }))
     })
 }
 
@@ -172,13 +207,11 @@ pub unsafe extern "C" fn eb_plain_session_scroll_by(
     engine: *mut EbEngine,
     dy: f32,
 ) -> i32 {
-    guard(
-        || match with_session_engine(session, engine, |view, core| view.scroll_by(core, dy)) {
-            Some(Ok(())) => 0,
-            Some(Err(error)) => report(&error),
-            None => -1,
-        },
-    )
+    guard(|| {
+        call(with_session_engine(session, engine, |view, core| {
+            view.scroll_by(core, dy)
+        }))
+    })
 }
 
 /// 引擎里的正文变了：清像素和列，按当前位置重开。
@@ -187,13 +220,11 @@ pub unsafe extern "C" fn eb_plain_session_content_changed(
     session: *mut EbSession,
     engine: *mut EbEngine,
 ) -> i32 {
-    guard(
-        || match with_session_engine(session, engine, |view, core| view.content_changed(core)) {
-            Some(Ok(())) => 0,
-            Some(Err(error)) => report(&error),
-            None => -1,
-        },
-    )
+    guard(|| {
+        call(with_session_engine(session, engine, |view, core| {
+            view.content_changed(core)
+        }))
+    })
 }
 
 /// 换视口/样式；当前位置按同一段文字翻译过去。
@@ -208,13 +239,9 @@ pub unsafe extern "C" fn eb_plain_session_set_view(
             return -1;
         };
         let (viewport, style) = viewport_style(options);
-        match with_session_engine(session, engine, |view, core| {
+        call(with_session_engine(session, engine, |view, core| {
             view.set_view(core, viewport, style)
-        }) {
-            Some(Ok(())) => 0,
-            Some(Err(error)) => report(&error),
-            None => -1,
-        }
+        }))
     })
 }
 
@@ -226,23 +253,17 @@ pub unsafe extern "C" fn eb_plain_session_set_theme(
     paper: u32,
     bold: bool,
 ) -> i32 {
-    guard(
-        || match with_session(session, |view| view.set_theme(ink, paper, bold)) {
-            Some(()) => 0,
-            None => -1,
-        },
-    )
+    guard(|| {
+        set(with_session(session, |view| {
+            view.set_theme(ink, paper, bold)
+        }))
+    })
 }
 
 /// 设备像素比。
 #[no_mangle]
 pub unsafe extern "C" fn eb_plain_session_set_scale(session: *mut EbSession, scale: f32) -> i32 {
-    guard(
-        || match with_session(session, |view| view.set_scale(scale)) {
-            Some(()) => 0,
-            None => -1,
-        },
-    )
+    guard(|| set(with_session(session, |view| view.set_scale(scale))))
 }
 
 /// 一块瓦片的目标高度（点）。默认约屏高三分之一，128..256。
@@ -251,12 +272,7 @@ pub unsafe extern "C" fn eb_plain_session_set_tile_height(
     session: *mut EbSession,
     height: f32,
 ) -> i32 {
-    guard(
-        || match with_session(session, |view| view.set_tile_height(height)) {
-            Some(()) => 0,
-            None => -1,
-        },
-    )
+    guard(|| set(with_session(session, |view| view.set_tile_height(height))))
 }
 
 /// 会话缓存的字节上限。
@@ -265,12 +281,7 @@ pub unsafe extern "C" fn eb_plain_session_set_cache_limit(
     session: *mut EbSession,
     bytes: usize,
 ) -> i32 {
-    guard(
-        || match with_session(session, |view| view.set_cache_limit(bytes)) {
-            Some(()) => 0,
-            None => -1,
-        },
-    )
+    guard(|| set(with_session(session, |view| view.set_cache_limit(bytes))))
 }
 
 /// 当前视口顶边的章内位置；没有位置时 `spine` 是 `UINT32_MAX`。
@@ -341,21 +352,9 @@ pub unsafe extern "C" fn eb_plain_session_frame(
     skip_images: bool,
 ) -> *mut EbSessionFrame {
     guard_ptr(|| {
-        let frame = with_session_engine(session, engine, |view, core| {
+        frame_call(session, engine, |view, core| {
             view.frame_with(core, FrameOptions { skip_images })
-        });
-        let frame = match frame {
-            Some(Ok(frame)) => frame,
-            Some(Err(error)) => {
-                crate::set_last_error(format!("{error:?}"));
-                return std::ptr::null_mut();
-            }
-            None => {
-                crate::set_last_error("窗口或引擎为空");
-                return std::ptr::null_mut();
-            }
-        };
-        frame_owner(frame)
+        })
     })
 }
 
@@ -370,21 +369,9 @@ pub unsafe extern "C" fn eb_plain_session_frame_at(
     skip_images: bool,
 ) -> *mut EbSessionFrame {
     guard_ptr(|| {
-        let frame = with_session_engine(session, engine, |view, core| {
+        frame_call(session, engine, |view, core| {
             view.frame_at(core, offset, FrameOptions { skip_images })
-        });
-        let frame = match frame {
-            Some(Ok(frame)) => frame,
-            Some(Err(error)) => {
-                crate::set_last_error(format!("{error:?}"));
-                return std::ptr::null_mut();
-            }
-            None => {
-                crate::set_last_error("窗口或引擎为空");
-                return std::ptr::null_mut();
-            }
-        };
-        frame_owner(frame)
+        })
     })
 }
 

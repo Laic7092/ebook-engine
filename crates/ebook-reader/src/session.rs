@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::engine::Engine;
-use crate::types::{Bitmap, EngineError, Style, ViewPos, Viewport};
+use crate::types::{clamp_scale, Bitmap, EngineError, Style, ViewPos, Viewport};
 use crate::WindowOptions;
 
 /// 一帧里的选择：只画字，还是连图一起画。
@@ -118,6 +118,15 @@ impl Column {
 
     fn last(&self) -> Option<Span> {
         self.spans.last().copied()
+    }
+
+    /// 旧列里从 `spine` 开始的章在新列坐标里的下移量：等于挂在它前面的章的总高。
+    fn shift_before(&self, spine: u32) -> f32 {
+        self.spans
+            .iter()
+            .take_while(|span| span.spine < spine)
+            .map(|span| span.height)
+            .sum()
     }
 
     /// 列坐标 → (章, 章内 y)。落在列尾时给最后一章的末尾。
@@ -337,11 +346,7 @@ impl ViewSession {
     }
 
     pub fn set_scale(&mut self, scale: f32) {
-        let scale = if scale.is_finite() && scale > 0.0 {
-            scale.clamp(0.25, 4.0)
-        } else {
-            1.0
-        };
+        let scale = clamp_scale(scale);
         if (scale - self.scale).abs() > f32::EPSILON {
             self.scale = scale;
             self.tiles.clear();
@@ -467,17 +472,20 @@ impl ViewSession {
         self.sync_begin(engine)?;
         self.ensure_open(engine)?;
         let saved = self.offset;
-        let top_before = self.column.first().map_or(0.0, |span| span.top);
+        // 画这一帧可能往列首挂章；旧列里的所有坐标都会整体下移这些新章的高度。
+        let old_first = self.column.first().map(|span| span.spine);
         self.offset = if offset.is_finite() {
             offset.max(0.0)
         } else {
             saved
         };
-        let frame = self.frame_with(engine, options);
-        let top_after = self.column.first().map_or(0.0, |span| span.top);
-        self.offset = (saved + (top_after - top_before)).max(0.0);
+        let result = self
+            .prepare(engine)
+            .and_then(|()| self.draw(engine, options));
+        // 不管画帧成功与否，都按“旧坐标 + 前面新挂的章高”还原当前位置。
+        self.offset = old_first.map_or(saved, |spine| saved + self.column.shift_before(spine));
         self.clamp_offset();
-        frame
+        result
     }
 
     pub fn frame_with(
@@ -485,11 +493,21 @@ impl ViewSession {
         engine: &mut Engine,
         options: FrameOptions,
     ) -> Result<Frame, EngineError> {
+        self.prepare(engine)?;
+        self.draw(engine, options)
+    }
+
+    /// 画一帧前的准备：begin、开列、按视口补齐上下章、把 `offset` 夹进列内。
+    fn prepare(&mut self, engine: &mut Engine) -> Result<(), EngineError> {
         self.sync_begin(engine)?;
         self.ensure_open(engine)?;
         self.ensure(engine)?;
         self.clamp_offset();
+        Ok(())
+    }
 
+    /// 列已就绪后画这一帧的瓦片。
+    fn draw(&mut self, engine: &mut Engine, options: FrameOptions) -> Result<Frame, EngineError> {
         let lo = (self.offset - self.tile_height).max(0.0);
         let hi = self.offset + self.viewport.height + self.tile_height;
         let mut segments = Vec::new();
@@ -526,22 +544,25 @@ impl ViewSession {
                 bitmap
             } else {
                 misses += 1;
-                let bitmap = Arc::new(
-                    engine
-                        .view_tile_with(
-                            ViewPos { spine, y },
-                            height,
-                            self.scale,
-                            self.ink,
-                            self.paper,
-                            self.bold,
-                            WindowOptions {
-                                skip_images: options.skip_images,
-                                cancel: None,
-                            },
-                        )?
-                        .expect("an uncancelled window draws"),
-                );
+                let bitmap = engine
+                    .view_tile_with(
+                        ViewPos { spine, y },
+                        height,
+                        self.scale,
+                        self.ink,
+                        self.paper,
+                        self.bold,
+                        WindowOptions {
+                            skip_images: options.skip_images,
+                            cancel: None,
+                        },
+                    )?
+                    .ok_or_else(|| {
+                        EngineError::Render(format!(
+                            "tile ({spine}, {y}) produced no bitmap without a cancel"
+                        ))
+                    })?;
+                let bitmap = Arc::new(bitmap);
                 self.tiles.insert(key, bitmap.clone());
                 bitmap
             };
@@ -591,7 +612,7 @@ impl ViewSession {
         }
         let y = if pos.y.is_finite() { pos.y } else { 0.0 };
         self.column.reset(spine, height);
-        self.offset = y.clamp(0.0, (height - 0.5).max(0.0));
+        self.offset = y.clamp(0.0, height);
         self.ensure(engine)?;
         self.clamp_offset();
         Ok(())
@@ -604,13 +625,16 @@ impl ViewSession {
         Ok(())
     }
 
+    /// 把列补到能覆盖视口：视口上面至少一屏余量，下面要盖到视口底再加一块瓦片。
+    /// 往上挂章时旧内容整体下移，`offset` 同步加上新章高，屏幕上的字不动。
     fn ensure(&mut self, engine: &mut Engine) -> Result<(), EngineError> {
         if self.column.spans.is_empty() {
             return Ok(());
         }
         let viewport_height = self.viewport.height;
-        let mut guard = 0;
-        while guard < 512 {
+        // 每轮至少挂一章；章节总数就是天然上界。
+        let bound = engine.chapter_count() + 1;
+        for _ in 0..bound {
             let Some(first) = self.column.first() else {
                 break;
             };
@@ -620,20 +644,18 @@ impl ViewSession {
             if !self.mount_prev(engine)? {
                 break;
             }
-            guard += 1;
         }
-        guard = 0;
-        while guard < 512 {
+        let need = self.offset + viewport_height + self.tile_height;
+        for _ in 0..bound {
             let Some(last) = self.column.last() else {
                 break;
             };
-            if last.top + last.height >= self.offset + viewport_height + self.tile_height {
+            if last.top + last.height >= need {
                 break;
             }
             if !self.mount_next(engine)? {
                 break;
             }
-            guard += 1;
         }
         Ok(())
     }

@@ -29,8 +29,8 @@ use ebook_search::{SearchCache, SearchOptions, SearchText};
 use crate::heights::{estimate_height, index_key, HeightIndex};
 use crate::tile_cache::{self, Key as TileKey, TileCache};
 use crate::types::{
-    Bitmap, EngineError, Limits, Locator, LocatorRange, MemoryUsage, PageBox, SearchHit,
-    SearchResults, SelectionResult, SelectionSegment, Style, Tile, ViewChapter, ViewHit,
+    clamp_scale, Bitmap, EngineError, Limits, Locator, LocatorRange, MemoryUsage, PageBox,
+    SearchHit, SearchResults, SelectionResult, SelectionSegment, Style, Tile, ViewChapter, ViewHit,
     ViewMetrics, ViewPos, ViewSelection, Viewport,
 };
 
@@ -1449,106 +1449,75 @@ impl Engine {
         if count == 0 {
             return Err(EngineError::NoBook);
         }
-        let mut spine = pos.spine as usize;
-        if spine >= count {
-            spine = count - 1;
-        }
-        let mut y = if pos.y.is_finite() { pos.y } else { 0.0 };
-
-        // 向前走：y < 0 时用上一章的高度补。
-        let mut steps = 0usize;
-        while y < 0.0 && spine > 0 {
-            spine -= 1;
-            let h = self.view_exact_height(spine)?;
-            y += h;
-            steps += 1;
-            if steps > count {
-                break;
-            }
-        }
-        if y < 0.0 {
-            y = 0.0;
-        }
-
-        // 向后走：y >= 本章高度时减去本章，进入下一章。
-        let mut steps = 0usize;
-        loop {
-            // 只要 `y` 还没超过当前估计高度，就不必实测：首屏不该为滚动条
-            // 的精确高度付一次整章排版。越过了才量。
-            let h = self.view_span_height(spine, y + 1.0)?;
-            if h <= 0.0 {
-                if spine + 1 < count {
-                    spine += 1;
-                    steps += 1;
-                    if steps > count {
-                        break;
-                    }
-                    continue;
-                }
-                break;
-            }
-            if y < h {
-                break;
-            }
-            if spine + 1 >= count {
-                y = h;
-                break;
-            }
-            y -= h;
-            spine += 1;
-            steps += 1;
-            if steps > count {
-                break;
-            }
-        }
-
+        let spine = (pos.spine as usize).min(count - 1);
+        let y = if pos.y.is_finite() { pos.y } else { 0.0 };
+        let (spine, y) = self.step_back(spine, y)?;
+        let (spine, y) = self.step_forward(spine, y)?;
         Ok(ViewPos {
             spine: spine as u32,
             y,
         })
     }
 
+    /// 从 `(spine, y)` 往回走，直到 `y >= 0` 或到第一章。
+    fn step_back(&mut self, mut spine: usize, mut y: f32) -> Result<(usize, f32), EngineError> {
+        let count = self.chapter_count();
+        let mut steps = 0usize;
+        while y < 0.0 && spine > 0 {
+            spine -= 1;
+            y += self.view_exact_height(spine)?;
+            steps += 1;
+            if steps > count {
+                break;
+            }
+        }
+        Ok((spine, y.max(0.0)))
+    }
+
+    /// 从 `(spine, y)` 往下走，直到落在某一章内（`0 <= y < 章高`）；
+    /// 已经到最后一章就夹到章尾。空章（高 0）直接跳过。
+    fn step_forward(&mut self, mut spine: usize, mut y: f32) -> Result<(usize, f32), EngineError> {
+        let count = self.chapter_count();
+        let mut steps = 0usize;
+        loop {
+            let h = self.view_span_height(spine, y + 1.0)?;
+            if y < h {
+                break;
+            }
+            if h <= 0.0 {
+                // 空章：往下跳一章，y 不变；已经是最后一章就停在 0。
+                if spine + 1 >= count {
+                    y = 0.0;
+                    break;
+                }
+                spine += 1;
+            } else if spine + 1 >= count {
+                y = h;
+                break;
+            } else {
+                y -= h;
+                spine += 1;
+            }
+            steps += 1;
+            if steps > count {
+                break;
+            }
+        }
+        Ok((spine, y))
+    }
+
     /// 从 `pos` 步进 `dy` 点。宿主自己做手势/跟手滑动时用它；跨章会测相邻章。
     pub fn view_advance(&mut self, pos: ViewPos, dy: f32) -> Result<ViewPos, EngineError> {
         let pos = self.view_normalize(pos)?;
-        let count = self.chapter_count();
-        let mut spine = pos.spine as usize;
-        let mut y = pos.y;
         if !dy.is_finite() || dy == 0.0 {
-            return Ok(ViewPos {
-                spine: spine as u32,
-                y,
-            });
+            return Ok(pos);
         }
-        if dy > 0.0 {
-            y += dy;
-            let mut steps = 0usize;
-            loop {
-                let h = self.view_span_height(spine, y + 1.0)?;
-                if y < h || spine + 1 >= count {
-                    break;
-                }
-                y -= h;
-                spine += 1;
-                steps += 1;
-                if steps > count {
-                    break;
-                }
-            }
-            let h = self.view_span_height(spine, y + 1.0)?;
-            if y > h {
-                y = h;
-            }
+        let spine = pos.spine as usize;
+        let (spine, y) = if dy > 0.0 {
+            self.step_forward(spine, pos.y + dy)?
         } else {
-            y += dy;
-            while y < 0.0 && spine > 0 {
-                spine -= 1;
-                y += self.view_exact_height(spine)?;
-            }
-            if y < 0.0 {
-                y = 0.0;
-            }
-        }
+            self.step_back(spine, pos.y + dy)?
+        };
         Ok(ViewPos {
             spine: spine as u32,
             y,
@@ -2037,17 +2006,16 @@ impl Engine {
         paper: u32,
         bold: bool,
     ) -> Result<Bitmap, EngineError> {
-        Ok(self
-            .view_tile_with(
-                pos,
-                height,
-                scale,
-                ink,
-                paper,
-                bold,
-                WindowOptions::default(),
-            )?
-            .expect("an uncancelled window draws"))
+        self.view_tile_with(
+            pos,
+            height,
+            scale,
+            ink,
+            paper,
+            bold,
+            WindowOptions::default(),
+        )?
+        .ok_or_else(|| EngineError::Render("window produced no bitmap without a cancel".into()))
     }
 
     /// 同 [`Engine::view_tile`]，但可以“只画字”或者中途收工。
@@ -2078,11 +2046,7 @@ impl Engine {
             Ok(config) => config,
             Err(_) => (Viewport::new(0.0, height), Style::default()),
         };
-        let scale = if scale.is_finite() && scale > 0.0 {
-            scale.clamp(0.25, 4.0)
-        } else {
-            1.0
-        };
+        let scale = clamp_scale(scale);
         let width = (viewport.width * scale).round().max(1.0) as u32;
         let rows = (height * scale).round().max(1.0) as u32;
         (width, rows)
@@ -2140,17 +2104,9 @@ impl Engine {
             )));
         }
         let (viewport, style) = self.view_config()?;
-        let scale = if scale.is_finite() && scale > 0.0 {
-            scale.clamp(0.25, 4.0)
-        } else {
-            1.0
-        };
+        let scale = clamp_scale(scale);
         // 视口顶边对齐到设备像素：相邻瓦片的字形亚像素相位相同。
-        let pos = self.view_normalize(pos)?;
-        let pos = ViewPos {
-            spine: pos.spine,
-            y: (pos.y * scale).round() / scale,
-        };
+        let pos = self.view_snap(pos, scale)?;
         let mut segments = self.view_window(pos, height)?;
         // 段高用的是估计高度时，可能高估本章：带子里本该接着画下一章。
         // 画之前先确认每一段都被真的排到了；不够就实测这一章再重算段。
@@ -2392,16 +2348,8 @@ impl Engine {
         scale: f32,
     ) -> Result<usize, EngineError> {
         let (viewport, style) = self.view_config()?;
-        let scale = if scale.is_finite() && scale > 0.0 {
-            scale.clamp(0.25, 4.0)
-        } else {
-            1.0
-        };
-        let pos = self.view_normalize(pos)?;
-        let pos = ViewPos {
-            spine: pos.spine,
-            y: (pos.y * scale).round() / scale,
-        };
+        let scale = clamp_scale(scale);
+        let pos = self.view_snap(pos, scale)?;
         let segments = self.view_window(pos, height)?;
         let mut warmed = 0;
         for segment in segments {
@@ -2426,6 +2374,15 @@ impl Engine {
     /// flow 配置是否还在（字体换过之后会自动退回估计值，不会丢弃配置）。
     pub fn has_flow(&self) -> bool {
         self.flow.is_some()
+    }
+
+    /// 归到合法章内，并把顶边对齐设备像素，让相邻瓦片的字形相位相同。
+    fn view_snap(&mut self, pos: ViewPos, scale: f32) -> Result<ViewPos, EngineError> {
+        let pos = self.view_normalize(pos)?;
+        Ok(ViewPos {
+            spine: pos.spine,
+            y: (pos.y * scale).round() / scale,
+        })
     }
 
     fn view_config(&self) -> Result<(Viewport, Style), EngineError> {
@@ -2826,11 +2783,7 @@ fn render_bitmap(
         .ir
         .page(page)
         .ok_or(EngineError::PageOutOfRange(page))?;
-    let scale = if scale.is_finite() && scale > 0.0 {
-        scale.clamp(0.25, 4.0)
-    } else {
-        1.0
-    };
+    let scale = clamp_scale(scale);
     let box_size = info.box_size();
     let width = (box_size.w * scale).round().max(1.0) as u32;
     let height = (box_size.h * scale).round().max(1.0) as u32;
@@ -2986,11 +2939,7 @@ fn prefetch_bitmap(
     height: f32,
     scale: f32,
 ) -> Result<usize, EngineError> {
-    let scale = if scale.is_finite() && scale > 0.0 {
-        scale.clamp(0.25, 4.0)
-    } else {
-        1.0
-    };
+    let scale = clamp_scale(scale);
     let mut res = PageResources {
         font: None,
         bold: false,
