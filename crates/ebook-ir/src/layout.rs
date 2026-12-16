@@ -162,10 +162,6 @@ impl Page {
             self.size.h + self.inset.vertical(),
         )
     }
-
-    pub fn content_origin(&self) -> PointF {
-        PointF::new(self.inset.left, self.inset.top)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -189,16 +185,6 @@ pub struct Location {
     pub page: u32,
     pub line: u32,
     pub byte: u32,
-}
-
-/// 不依赖像素的原文区间：两端都是 [`Anchor`]（章 + DOM 路径 + 字节偏移）。
-///
-/// `start == end` 时可以当点定位用；`start` 在前、`end` 在后。重排、换字号、
-/// 换页高都不改变它，只有章节内容变化才会失效（宿主用 `chapter_rev` 作废）。
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AnchorRange {
-    pub start: Anchor,
-    pub end: Anchor,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -598,32 +584,6 @@ impl LayoutResult {
         let line = self.runs.lines.get(location.line as usize)?;
         let anchor = line.anchor.as_ref()?;
         Some(anchor.with_offset(anchor.offset.saturating_add(location.byte)))
-    }
-
-    /// 两个页内位置 → 一个稳定区间。端点的字节偏移按行锚点累加，
-    /// 所以和 [`Self::location_of`] 往返一致。
-    pub fn anchor_range(&self, a: Location, b: Location) -> Option<AnchorRange> {
-        let start = self.anchor_of_location(a)?;
-        let end = self.anchor_of_location(b)?;
-        Some(AnchorRange { start, end })
-    }
-
-    fn anchor_of_location(&self, location: Location) -> Option<Anchor> {
-        let line = self.runs.lines.get(location.line as usize)?;
-        let anchor = line.anchor.as_ref()?;
-        Some(anchor.with_offset(anchor.offset.saturating_add(location.byte)))
-    }
-
-    /// 命中行所属的块单元（最近一个 `rect` 包含该行顶边的块）。
-    /// 同一块有父子嵌套时取最内层（`depth` 最大）。
-    pub fn block_at_line(&self, line: u32) -> Option<&BlockBox> {
-        let line = self.runs.lines.get(line as usize)?;
-        self.blocks
-            .iter()
-            .filter(|block| {
-                block.rect.y <= line.rect.y + 0.001 && line.rect.y < block.rect.bottom() + 0.001
-            })
-            .max_by_key(|block| block.depth)
     }
 }
 

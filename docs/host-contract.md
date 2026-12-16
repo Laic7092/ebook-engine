@@ -6,7 +6,7 @@
 > 配套盘点见 [api-inventory.md](api-inventory.md)。本文只定义“宿主可以依赖
 > 什么”，不规定内部缓存、tile、高度索引怎么实现。
 >
-> 当前状态：Rust 核心、C ABI（v8）和 postcard 面的**旧入口已删除**；宿主
+> 当前状态：Rust 核心与 C ABI（v9，只有标量面）的**旧入口已删除**；宿主
 > `quire-asuka` 尚未迁移。下一步只切宿主，不再保留旧符号。
 
 ## 摘要
@@ -315,7 +315,7 @@ Saved {
 | 内边距 | 上/左/右 inset；点击、marks、page 位图、band 各一次 |
 | 在线替换 | `chapter_rev` bump 后 page/band/marks 失效并重建 |
 | 错误 | 无书、无 view、越界；核心不靠哨兵值 |
-| 五面一致 | Rust、C 标量、postcard、wasm、Asuka wrapper 跑同一组 fixture |
+| 多面一致 | Rust、C 标量、wasm、Asuka wrapper 跑同一组 fixture |
 
 其中“顺序无关”“错章回归”“前缀一致”“page/scroll 同源”是这次必须补的四条；
 它们能直接抓住 `locator` 错章、前缀半章和页尾/页缝的回归。

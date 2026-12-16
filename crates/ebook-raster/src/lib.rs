@@ -355,10 +355,6 @@ impl RgbaSurface {
         self.batch = on;
     }
 
-    pub fn glyph_batching(&self) -> bool {
-        self.batch
-    }
-
     pub fn from_page(page: &ebook_ir::Page) -> Self {
         Self::from_size(page.box_size())
     }
@@ -461,18 +457,6 @@ impl RgbaSurface {
             out.push(pixel.r);
             out.push(pixel.g);
             out.push(pixel.b);
-        }
-        out
-    }
-
-    /// 打包成 RGBA8（每像素 4 字节，行优先，无填充）。
-    ///
-    /// 与 [`to_ppm`](Self::to_ppm) 同源：像素值完全相同，只是去掉 PPM 头。
-    /// 宿主直接把这段字节交给 `ImageData` / `putImageData` 即可。
-    pub fn to_rgba(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.pixels.len() * 4);
-        for pixel in &self.pixels {
-            out.extend_from_slice(&[pixel.r, pixel.g, pixel.b, pixel.a]);
         }
         out
     }

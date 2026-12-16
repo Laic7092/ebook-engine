@@ -301,7 +301,7 @@ impl FontBook {
         Self::default()
     }
 
-    /// 自上次 [`Self::reset_shape_counters`] 以来，真正进入 harfrust 的整形次数。
+    /// 真正进入 harfrust 的整形次数。
     pub fn shape_calls(&self) -> u64 {
         self.shape_calls.get()
     }
@@ -309,11 +309,6 @@ impl FontBook {
     /// 这些整形调用累计读入的 UTF-8 字节数。
     pub fn shape_input_bytes(&self) -> u64 {
         self.shape_input_bytes.get()
-    }
-
-    pub fn reset_shape_counters(&self) {
-        self.shape_calls.set(0);
-        self.shape_input_bytes.set(0);
     }
 
     pub fn add(&mut self, bytes: Vec<u8>) -> Option<FontId> {
@@ -366,10 +361,6 @@ impl FontBook {
     /// 取走诊断。宿主通常在一次批量加载后调用一次，避免重复显示。
     pub fn take_diagnostics(&mut self) -> Vec<FontDiagnostic> {
         core::mem::take(&mut self.diagnostics)
-    }
-
-    pub fn add_with_desc(&mut self, desc: FontDesc, bytes: Vec<u8>) -> Option<FontId> {
-        self.add_face(desc, bytes)
     }
 
     pub fn add_styled(
@@ -708,13 +699,6 @@ impl FontBook {
             h.u8(metrics.desc.style as u8);
         }
         h.finish()
-    }
-
-    /// 字体内容摘要：只在 `parse` 时算一次（首尾各 64 字节 + 长度 + 描述），
-    /// 不整份哈希几十 MB 的 CJK 字体。跨会话缓存只需要「不同字体不同键」，
-    /// 同长度、同首尾的旧字体在现实中不会同时出现在一台设备上。
-    pub fn face_digest(&self, id: FontId) -> Option<u64> {
-        self.faces.get(self.real_index(id)?).map(|m| m.digest)
     }
 
     fn rasterize_uncached(

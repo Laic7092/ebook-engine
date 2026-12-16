@@ -69,10 +69,6 @@ pub struct LayoutEnv<'a> {
 }
 
 impl LayoutEnv<'_> {
-    pub fn select_font(&self, spec: &FontSpec) -> FontId {
-        self.measurer.select(spec)
-    }
-
     pub fn font_for(&self, spec: &FontSpec, ch: char) -> FontId {
         self.measurer.select_char(spec, ch)
     }
@@ -117,8 +113,7 @@ impl Default for PageConstraint {
 /// [`Limits::resolved`] 换成默认上限。
 /// 块级窗口：只排 `from..=to` 的文档节点子树，窗口外的块直接跳过。
 ///
-/// `from` / `to` 是文档节点 id（同一章、同一份解析内稳定）。调用方通常先用
-/// `StyledDoc::block_of` 把 `Anchor` 折到最近的块级节点，再传进来。
+/// `from` / `to` 是文档节点 id（同一章、同一份解析内稳定）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockWindow {
     pub from: NodeId,

@@ -5,32 +5,25 @@
  * 或者参数形状对不上，测试就红。CI 的 release 资产（`libebook_abi.a`）就是
  * 按这份头文件链接的。
  *
- * 两个面：
+ * 只有一套标量面：参数与结果都是标量/字符串/结构体；像素与封面既可以写
+ * 文件，也可以走 `_bytes` 直接拿内存。
  *
- *   1. postcard 面 —— `eb_open` / `eb_request` / `eb_close`。一条入口收发
- *      `Request`/`Response` 枚举（postcard 编码，schema 见
- *      `crates/ebook-abi/src/protocol.rs`）。适合能读返回缓冲区的宿主（cgo、
- *      Swift、Rust）。
- *   2. 标量面 —— `eb_plain_*`。参数与结果都是标量/字符串/结构体；像素与封面
- *      既可以写文件，也可以走 `_bytes` 直接拿内存。适合只能拿 `Pointer` 不读
- *      内存的宿主（Asuka 的 `extern`，JNI 的薄包装）。
+ * 约定：
  *
- * 两个面共用的约定：
- *
- *   - **panic 不出边界**。所有入口 `catch_unwind`；panic 变成 `Error` 响应或
- *     负返回值，不会让进程 abort。因此 native 构建必须是 `panic = "unwind"`
+ *   - **panic 不出边界**。所有入口 `catch_unwind`；panic 变成负返回值或
+ *     NULL，不会让进程 abort。因此 native 构建必须是 `panic = "unwind"`
  *     （cargo 的 `native` profile 已经这么配）。
- *   - **缓冲区归调用方**。`eb_alloc` / `eb_request` 返回的指针必须
- *     `eb_free(ptr, len)`。
- *   - **返回的 `const char *` 归库**，不要 free。有效期内是 NUL 结尾的 UTF-8：
- *       * `eb_version` / `eb_plain_version`：进程生命周期
- *       * `eb_plain_last_error` / `eb_last_error`：只增不减，旧指针不会失效
+ *   - **缓冲区归调用方**。`_bytes` 返回的指针必须 `eb_free(ptr, len)`；
+ *     返回的 `const char *` 归库，不要 free。
+ *   - **字符串有效期**：
+ *       * `eb_plain_version`：进程生命周期
+ *       * `eb_plain_last_error`：只增不减，旧指针不会失效
  *       * 其余 `eb_plain_*` 字符串：存在句柄自己的池里，直到 `eb_plain_close`
  *   - **选区归调用方**：`eb_plain_view_select` 返回 `EbViewSelection *`，用完必须
  *     `eb_plain_view_selection_free`；快照之间互不覆盖。
- *   - **句柄是不透明指针**：`eb_open` / `eb_plain_open` 返回 `EbEngine *`，
- *     失败返回 NULL。句柄关闭后不得再使用；其余入口对 NULL 返回 0 / `-1` /
- *     空串 / `ok == 0` 的结构体，不 panic。
+ *   - **句柄是不透明指针**：`eb_plain_open` / `eb_plain_new_book` 返回
+ *     `EbEngine *`，失败返回 NULL。句柄关闭后不得再使用；其余入口对 NULL
+ *     返回 0 / `-1` / 空串 / `ok == 0` 的结构体，不 panic。
  *   - **线程**：句柄内部互斥；任意线程调用安全，同一本书上的调用串行化。
  */
 
@@ -48,12 +41,11 @@ extern "C" {
 /* ---------------------------------------------------------------- 版本 */
 
 /* 结构布局版本，对应 `ebook_abi::ABI_VERSION`。任何 `repr(C)` 结构体加字段、
- * 改字段顺序或改既有函数签名都会 +1。宿主启动时：
+ * 改字段顺序、改既有函数签名或删除导出都会 +1。宿主启动时：
  *
- *     if (eb_abi_version() != EB_ABI_VERSION) { 拒绝加载 }
- *
- * 只新增函数不算破坏性变更。 */
-#define EB_ABI_VERSION 8
+ *     if (eb_plain_abi_version() != EB_ABI_VERSION) { 拒绝加载 }
+ */
+#define EB_ABI_VERSION 9
 
 /* `eb_plain_view_tile` 的回值：画到一半宿主换了代（见
  * `eb_plain_view_cancel`），这块位置已经没人要，未落盘。不当错误处理。 */
@@ -83,20 +75,17 @@ extern "C" {
 #define EB_CAP_FONTS 16u
 
 /* 库版本串，如 "ebook-abi 0.2.1"。静态内存，永不失效。 */
-const char *eb_version(void);
+const char *eb_plain_version(void);
 /* 结构布局版本；应与 EB_ABI_VERSION 相等。 */
-uint32_t eb_abi_version(void);
+uint32_t eb_plain_abi_version(void);
 /* 第 kind 个 `repr(C)` 结构体的字节数；未知 kind 返回 0。 */
 size_t eb_struct_size(uint32_t kind);
 
-/* ---------------------------------------------------------------- 缓冲区 */
+/* 最近一次失败的原因（NUL 结尾，"" 没有）。错误串只增不减，旧指针不会失效。 */
+const char *eb_plain_last_error(void);
 
-/* 分配 len 字节交给宿主写请求；len 为 0 返回 NULL。 */
-uint8_t *eb_alloc(size_t len);
-/* 释放 eb_alloc / eb_request 返回的缓冲区。len 必须与当初一致。 */
+/* 缓冲区：释放 `_bytes` 入口返回的内存。len 必须与当初一致。 */
 void eb_free(uint8_t *ptr, size_t len);
-
-/* ---------------------------------------------------------------- postcard 面 */
 
 /* 不透明句柄，内部是 `Mutex<Engine>`。 */
 typedef struct EbEngine EbEngine;
@@ -105,36 +94,11 @@ typedef struct EbEngine EbEngine;
  * 用 eb_plain_session_new 建，eb_plain_session_free 释放。 */
 typedef struct EbSession EbSession;
 
-/* 打开一本书（EPUB 或纯文本，按魔数识别）。失败返回 NULL，原因见
- * eb_last_error。`name` 可以为 NULL。 */
-EbEngine *eb_open(const uint8_t *bytes, size_t len, const char *name);
-/* 关掉并释放句柄；只能关一次。 */
-void eb_close(EbEngine *engine);
-
-/* 上次打开失败的细节（UTF-8，**不带**结尾 0；`*len` 是字节数）。
- * 空串表示没有错误。错误串只增不减，旧指针不会失效；不要 free。 */
-const uint8_t *eb_last_error(size_t *len);
-
-/* 收一个 postcard `Request`，回一个 postcard `Response`。
- *
- * 返回的缓冲区用 eb_free 释放；`*out_len == 0` 时返回 NULL（只有请求本身
- * 不是合法 postcard 才会发生——业务错误也会编码成 `Response::Error`）。
- *
- * 线格式（postcard 是 varint 长度前缀 + 字段顺序，不含字段名）：
- *
- *   Request   前 16 个是 Layout / Bitmap / Hit / LinkAt / Selection /
- *             Progress / FragmentLine / ResolveLink / RegisterFont /
- *             RegisterFontFace / BaseFontSize / Metadata / Toc / Pages /
- *             Limits / Ping；之后是连续滚动和流式章节，Spine / Fonts 追加在
- *             枚举末尾
- *   Response  Ok / Pong / Metadata / Toc / Pages / Bitmap / Hit / Link /
- *             Selection / Progress / Line / Target / Font / Number / Error，
- *             滚动响应追加在后面；Spine / Fonts 追加在枚举末尾
- *
- * 字段类型与顺序见 `crates/ebook-abi/src/protocol.rs`；同一份 schema 也被
- * `tests/ffi.rs` 逐字段走一遍。标量面能做的事这里都能做（还多一个
- * `Selection` 的矩形数组），选它只是宿主能不能读内存的区别。 */
-uint8_t *eb_request(EbEngine *engine, const uint8_t *req, size_t len, size_t *out_len);
+/* 打开一本书（EPUB 或纯文本，按魔数识别），返回句柄；失败 NULL，原因见
+ * eb_plain_last_error。`name` 可以为 NULL。 */
+EbEngine *eb_plain_open(const uint8_t *data, size_t len, const char *name);
+/* 关掉并释放句柄。0 好，-1 空句柄。关闭后不得再使用这个指针。 */
+int32_t eb_plain_close(EbEngine *engine);
 
 /* ---------------------------------------------------------------- 标量面 */
 
@@ -320,22 +284,7 @@ typedef struct EbViewTileOptions {
 #define EB_VIEW_TILE_OPTIONS_VERSION 1
 
 
-/* 标量面的版本检查（与上面两个同义，只是给不用 postcard 面的宿主）。 */
-const char *eb_plain_version(void);
-uint32_t eb_plain_abi_version(void);
-
-/* 最近一次失败的原因（NUL 结尾，"" 没有）。错误串只增不减，旧指针不会失效。 */
-const char *eb_plain_last_error(void);
-
-/* 打开一本书，返回句柄；失败 NULL，原因见 eb_plain_last_error。 */
-EbEngine *eb_plain_open(const uint8_t *data, size_t len, const char *name);
-/* 关掉并释放句柄。0 好，-1 空句柄。关闭后不得再使用这个指针。 */
-int32_t eb_plain_close(EbEngine *engine);
-
-/* postcard 面：新建空书（流式章节），返回与 eb_open 相同的句柄；失败 NULL。 */
-EbEngine *eb_engine_new_book(const char *title);
-
-/* ---- 章节流（在线书源，G-26） ----
+/* ---- 章节流（在线书源） ----
  *
  * 不传整本字节：先 eb_plain_new_book，再逐章 append/replace。
  * 章节版本（rev）在 append/replace 后变化，宿主用它做页位图的缓存键。 */

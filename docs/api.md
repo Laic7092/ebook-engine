@@ -6,9 +6,8 @@
 
 - `ebook-ir`：数据结构、IR 编解码、渲染 trait
 - `ebook-layout`：纯排版入口、字体度量与图片尺寸注入、限额、命中/选区/阅读器外观
-- `ebook-cache`：以输入指纹为键的有界 LRU 排版缓存
 - `ebook-format`：字节源、格式适配器、章节读取与诊断
-- `ebook-search`：正文索引、命中与上下文
+- `ebook-reader`：引擎、连续流/分页视图、全文索引与排版指纹
 - `ebook-font`：真实字体度量与光栅化
 - `ebook-render`：op 遍历、SVG 后端
 - `ebook-raster`：整数混合光栅后端
@@ -194,7 +193,6 @@ IR 里有两个互补的枚举：
 | `Reader::clamp(loc)` | 任意位置 | 夹到最近合法位置；空文档返回 `Location::default()` |
 | `Reader::selection_rects(sel)` | 任意选区 | 空选区返回空 `Vec`；矩形是页内坐标 |
 | `Reader::selection_text(doc, sel)` | 任意选区 | 空选区/空文档返回空串 |
-| `LayoutCache::layout(doc, env, c)` | 任意输入 | 总返回 `&LayoutResult`；容量 0 按 1 处理 |
 | `Hyphenator::breaks(word, out)` | 任意词 | 非字母词得到空 `out`；偏移在 `(0, word.len())`、升序 |
 | `IssueCode` / `Issue.detail` | 任意 | `detail` 是 `Option<String>`；限额名写在这里 |
 
@@ -223,7 +221,6 @@ IR 里有两个互补的枚举：
 | `to_bytes(&T)` / `encode(&T, &mut Vec)` | 写 header + postcard；失败 `CodecError::Encode` |
 | `decode::<T>(bytes)` | 校验 header 后解码；失败 `CodecError::Decode` |
 | `read_header(bytes)` | 只读 header，返回发现的版本 |
-| `hash_of(bytes)` | FNV-1a 64，给缓存键/日志用，不参与解码 |
 
 ### 3.2 `CodecError`
 
@@ -448,19 +445,15 @@ pub fn paint_view_part(
 engine.view_begin(viewport, style)?;        // 上下留白置 0；只算估计高度，不排版
 engine.view_chapter(i)?;                    // 实测第 i 章；{ estimated } 区分估计/实测
 engine.view_chapters()?;                    // 实测全书（显式；会逐章排版）
-engine.view_chapters_estimated()?;          // 不排版的全书表（估计值）
-engine.view_metrics()?;                     // { total_estimate, measured, count }
+engine.view_estimate(i)?;                   // 单章估计/实测状态，不排版
 engine.view_index_export()?;                // 已实测高度 → 字节
 engine.view_index_import(&bytes)?;          // 键/章数不匹配返回 false
 engine.view_total_estimate()?;              // 滚动条总高（估计 + 实测），不排整本
 engine.view_normalize(pos)?;                // 折回 [0, height(spine))
 engine.view_advance(pos, dy)?;              // 跟手滑动；跨章会测相邻章
-engine.view_offset(pos)?;                   // 估计全书偏移，只给滚动条
 engine.view_pos_at_offset(offset)?;         // 滚动条拖拽 → 位置
 engine.view_tile(pos, height, scale, ink, paper, bold)?;  // 可跨章的一屏
-engine.view_tile_size(height, scale)?;                    // → (width, height) 设备像素
-engine.view_tile_view(pos, height, scale, ink, paper, bold, opts)?;  // 同上，像素借给你
-engine.view_tile_into(pos, height, scale, ink, paper, bold, opts, canvas)?; // 画进你的缓冲
+engine.view_tile_view(pos, height, scale, ink, paper, bold, opts)?;  // 像素借给你（零拷贝）
 engine.view_hit(pos, x, viewport_y)?;       // → { spine, line, byte, y, locator }
 engine.view_line(spine, line)?;             // 行 → ViewPos（只量这一章）
 engine.view_anchor(spine, "#frag")?;        // 目录/链接 → ViewPos（只量这一章）
@@ -481,22 +474,20 @@ engine.view_prefetch(pos, height, scale)?;  // 预热图片，不画
   相位相同，滚动时光栅缓存才能命中。
 - `view_tile_with` 支持 `skip_images` 与 `cancel`：先只画字（几毫秒上屏），
   图解码好后再用完整版重画同一块。`Cancel` 换代后正在画的那块返回 `None`。
-- **像素有三种交付方式，字节完全相同**：`view_tile` 复制一份（`Bitmap`）；
+- **像素有两种交付方式，字节完全相同**：`view_tile` 复制一份（`Bitmap`）；
   `view_tile_view` 把引擎自己那块缓冲借出去（零拷贝，切片在下一次绘制前
-  有效）；`view_tile_into` 画进宿主给的 `&mut [u8]`（`view_tile_size` 给的
-  `width * height * 4`）。滚动时每一帧都复制一份，等于每帧多拷一遍整屏
-  （1.5 MB 起步），所以能借就别复制。
+  有效）。滚动时每一帧都复制一份，等于每帧多拷一遍整屏（1.5 MB 起步），
+  所以能借就别复制。
 - **首帧只排一屏**：`view_tile` 不再先排完整章。它用
   `Layout::layout_view_bounded` 从 0 排到“盖住这一带”就停（`LayoutResult.truncated`
   为真，`pages[0].size.h` 是覆盖高度）。前缀放在独立的 `tile` 槽里，
   **不顶替** `last`：`blocks()` / `hit()` / `selection()` 看到的永远是整章
-  或上一章。之后要么滚出前缀、要么 `view_prefetch`，都会把整章补上；
-  `view_complete()` 报告当前 `last` 是不是整章。
+  或上一章。之后要么滚出前缀、要么 `view_prefetch`，都会把整章补上。
 - 章高仍然懒实测：`view_window` 用的是当前高度（估计或实测），只有带子
   真的越过章尾时才 `view_measure` 实测这一章。
 - 高度索引是 Fenwick 前缀和，单章实测 O(log n) 更新；键 = 书指纹 + 视口 +
   样式 + 字体版本，可跨会话导出/导入（C 面 `eb_plain_view_index_write` /
-  `_read`，postcard 面 `ViewIndexExport` / `ViewIndexImport`）。
+  `_read`）。
 - 一章排不出来不会拖垮整本书：该章 `height == 0`、`ok == false`，后面的章照排。
 - 章节 IR 缓存按 8MB 字节预算淘汰（至少留 2 章）；首屏前缀不占这个预算
   （它单独一份，且不进缓存）；字体换了
@@ -504,12 +495,10 @@ engine.view_prefetch(pos, height, scale)?;  // 预热图片，不画
 - 章节流（在线书源）：`Engine::new_book` / `append_chapter` /
   `replace_chapter` / `chapter_rev` / `clear_chapters`。C 面是
   `eb_plain_new_book` / `_append_chapter` / `_replace_chapter` / `_chapter_rev` /
-  `_clear_chapters`，postcard 面是 `Request::AppendChapter` 等；`chapter_rev`
-  变化即该章内容变了，宿主用它做页位图键。
+  `_clear_chapters`；`chapter_rev` 变化即该章内容变了，宿主用它做页位图键。
 - C ABI：`eb_plain_view_begin` / `_chapter_count` / `_chapter` / `_estimate` /
   `_total_estimate` / `_advance` / `_line` / `_anchor` / `_hit` / `_progress` /
-  `_tile` / `_tile_bytes` / `_cancel` / `_index_write` / `_index_read`；协议面是
-  `Request::View*`（`ViewTile` 直接回 `Response::Bitmap`，不需要落盘）。
+  `_tile` / `_tile_bytes` / `_cancel` / `_index_write` / `_index_read`。
 - 并发与分页相同：一个 `Engine` 是 `&mut`，多个引擎可以同时排版/取瓦片；
   没有全局状态。
 
@@ -582,31 +571,11 @@ engine.store_stats();                                   // (命中, 未命中)�
   IndexedDB、iOS 的磁盘缓存要宿主自己决定键的生命周期与容量）。不接就是
   `NoStore`，行为与之前完全一致。
 
-### 4.9 `LayoutCache`（`ebook-cache`）
+### 4.9 排版输入指纹
 
-```rust
-pub struct LayoutCache { /* private */ }
-impl LayoutCache {
-    pub fn new(capacity: usize) -> Self;
-    pub fn with_policy_rev(self, rev: u32) -> Self;
-    pub fn set_policy_rev(&mut self, rev: u32);
-    pub fn set_fonts(&mut self, fonts: &FontSet);
-    pub fn layout(&mut self, doc: &StyledDoc, env: &LayoutEnv<'_>,
-                  c: &PageConstraint) -> &LayoutResult;
-    pub fn stats(&self) -> CacheStats;   // hits / misses / evictions
-    pub fn len / is_empty / capacity / clear
-}
-```
-
-- 有界 LRU（`VecDeque + HashMap`），缓存完全在 IR 之外：`LayoutResult` 没有缓存字段。
-- 键是**输入指纹**：文档结构 + 每个 `ComputedStyle` 字段 + 文本字节 + 图片元数据 +
-  字体身份 + `PageConstraint` + 调用方 `policy_rev`。同一个输入永远得到同一个键，
-  所以没有失效逻辑。
-- `set_fonts` 把字体身份显式交给缓存：`LayoutEnv` 里只有 `TextMeasurer`，拿不到
-  `FontSet`。忘了登记就意味着换字体不会使旧条目失效。
-- `layout` 固定用默认 `Limits`（没有 `opts` 变体）；需要预算时先用
-  `fingerprint(...)` + 自己持有结果。
-- 缓存是 caller-owned：没有全局单例、没有 `thread_local`。
+缓存键由 `ebook-reader` 的私有模块 `src/fingerprint.rs` 计算：文档结构、
+每个 `ComputedStyle` 字段、正文、图片元数据、字体摘要、`PageConstraint` 与
+调用方策略版本。没有独立的公开缓存类型，也没有全局状态。
 
 ### 4.10 `Reader` / `Selection` / `SelectionRect`
 
@@ -688,7 +657,7 @@ pub struct English; // ushyphmax（hyph-utf8）的 Liang 算法实现
 `Location` 也不含 href，它只描述“第几行、行内第几字节”。两者能互相定位，
 因为 `Op::Link.rect` 与 `LineBox.rect` 同形。
 
-### 4.12 `ebook-search`：全文索引
+### 4.12 `ebook-reader` 全文索引
 
 ```rust
 pub struct SearchOptions {
@@ -755,14 +724,13 @@ impl Engine {
 }
 ```
 
-- 索引按 `(spine, rev)` 缓存；流式书 `replace_chapter` 只失效该章。
+- 索引在 `ebook-reader/src/search.rs` 内按 `(spine, rev)` 缓存；流式书 `replace_chapter` 只失效该章。
 - 单章解析失败计入 `skipped`，其余章继续；空查询返回空结果，不扫任何章。
 - 命中不依赖字号、页高、滚动位置。宿主对 `hit.spine` 排版后，用
   `Engine::view_locate(hit.spine, &hit.range.start)` 得到行/字节；`hit.range.end`
   可以用于高亮原文区间。
 - wasm 面：`eb_search(query, limit)` 返回 JSON，`eb_search_locate(node, offset)`
-  返回当前排版里的行号（`u32::MAX` = 定位不到）。postcard ABI 是
-  `Request::Search { query, limit }` → `Response::Search(SearchResults)`。
+  返回当前排版里的行号（`u32::MAX` = 定位不到）。
 
 ---
 
@@ -885,8 +853,8 @@ trait Renderer {
 | 光栅 | `RgbaSurface` | RGBA8，整数混合，跨平台逐字节一致 |
 | Canvas2D | `web/reader.js` | 浏览器阅读器，文本可选中；wasm 在 `web/engine-worker.js` 里 |
 
-`RgbaSurface::to_ppm()` 输出 P6 PPM，`to_rgba()` 输出裸 RGBA8；
-`into_rgba()` 消费 surface 并复用像素缓冲，整页导出不再复制第二份；
+`RgbaSurface::to_ppm()` 输出 P6 PPM，`into_rgba()` 消费 surface 并复用
+像素缓冲，整页导出不再复制第二份；
 `render_page()` 会先清成白色再画。`RgbaSurface::from_page(page)` 用
 `page.box_size()` 决定画布大小。
 
@@ -921,13 +889,10 @@ advance 与**字号**一起乘 `scale`，因此字形按设备像素光栅化，
 |---|---|---|
 | `eb_layout(text, w, h, margin)` | 默认 | 纯文本排版，返回 IR 字节 |
 | `eb_layout_text(text, w, h, margin)` | `epub` | 同上，命名避开同名导出 |
-| `eb_handle(bytes)` | 任意 | postcard 请求/响应 |
 | `eb_open(bytes)` | `epub` | 打开 EPUB，返回书目 JSON 或 `{"error":...}` |
 | `eb_open_text(text, name)` | `epub` | 打开已解码的 TXT；按标题行分章 |
-| `eb_open_file(bytes, name)` | `epub` | 按 ZIP 魔数自动选择 EPUB / TXT |
-| `eb_close_book()` | `epub` | 关掉当前书并回收它的字节 |
 | `eb_base_font_size()` | `epub` | 首章根节点字号 |
-| `eb_font(bytes)` / `eb_font_reset()` / `eb_font_count()` | `epub` | 字体槽 |
+| `eb_font(bytes)` / `eb_font_reset()` | `epub` | 字体槽 |
 | `eb_font_face(index)` / `eb_font_face_count()` / `eb_font_error()` | `epub` | 内嵌字体 |
 | `eb_toc()` | 任意 | 目录：`[{label,spine,fragment,depth}]` |
 | `eb_search(query, limit)` | 任意 | 全文搜索 |
@@ -969,49 +934,39 @@ JS 侧解码器是手写的，IR 版本、枚举 tag、字段顺序都见本文�
 并用 `_Static_assert` 对齐 Rust 侧的 `size_of`；头文件与 `pub extern "C" fn`
 的符号集合必须完全相等。
 
-### 9.1 两个面（ABI v8）
+### 9.1 单一标量面（ABI v9）
 
-`EB_ABI_VERSION` 已升到 8。v8 直接删除了旧页/`last` 入口：`eb_plain_layout`、
-`eb_plain_page_*`、`eb_plain_hit` / `progress` / `locator_*` / `locate` /
-`link_at` / `select` / `fragment_line` / `resolve_link`、`eb_plain_image_*`
-都不再导出。连续流的位置是
-`EbViewPos { spine, y }`，全书总高只是滚动条估计值。`EbViewHit` 带
-`node`/`offset`（命中即得稳定 locator），`EbPageInfo` 带 `count`（本章总页数）。
+`EB_ABI_VERSION` 已升到 9。v8 删除了旧页/`last` 入口；v9 又删除了 postcard
+`Request`/`Response` 面与重复的 `eb_open` / `eb_close` / `eb_version` /
+`eb_abi_version` / `eb_last_error` / `eb_alloc` / `eb_request` 导出。现在只有
+`eb_plain_*`（外加 `eb_free` 与 `eb_struct_size`）：
 
-| 面 | 入口 | 适合 |
-|---|---|---|
-| postcard | `eb_open` / `eb_request` / `eb_close` | 能读返回缓冲区的宿主：cgo、Swift、Rust |
-| 标量 | `eb_plain_*` | 只能拿 `Pointer` 不读内存的宿主：Asuka 的 `extern`、JNI 薄包装 |
-
-- postcard 面的 `Request` / `Response` 枚举与 wasm 侧同思路，schema 就是
-  `crates/ebook-abi/src/protocol.rs`；新增能力只加枚举变体，不往 C 面加函数。
-- 标量面每条能力一个函数，参数与结果都是标量/字符串/`repr(C)` 结构体；
-  像素与封面既可以写文件，也可以走 `_bytes` 直接返回内存。
+- 每条能力一个函数，参数与结果都是标量/字符串/`repr(C)` 结构体；像素与封面
+  既可以写文件，也可以走 `_bytes` 直接返回内存。
 - 排版参数走 `EbLayoutOptions` / `EbViewTileOptions`（带 `size` + `version`），
   不再用 13/22 个裸参数。
-- 两面共用同一个不透明句柄 `EbEngine *`：句柄内部是 `Mutex<Engine>`，标量面
-  不再有整数句柄表，也不再有进程级字符串环。
+- 句柄内部是 `Mutex<Engine>`，没有整数句柄表，也没有进程级字符串环。
 
 ### 9.2 所有权与生命周期
 
 | 东西 | 归谁 | 有效期 |
 |---|---|---|
-| `eb_alloc` / `eb_request` 返回值 | 调用方 | 直到 `eb_free(ptr, len)` |
+| `_bytes` 返回值 | 调用方 | 直到 `eb_free(ptr, len)` |
 | 其余 `const char *` | 库 | 见下 |
-| `eb_plain_open` / `eb_open` 句柄 | 调用方 | 直到 `eb_plain_close` / `eb_close` |
+| `eb_plain_open` / `eb_plain_new_book` 句柄 | 调用方 | 直到 `eb_plain_close` |
 | `eb_plain_view_select` 快照 | 调用方 | 直到 `eb_plain_view_selection_free` |
 
-- `eb_version` / `eb_plain_version`：静态字符串，进程生命周期。
-- `eb_last_error` / `eb_plain_last_error`：只增不减的错误历史，旧指针不会失效。
+- `eb_plain_version`：静态字符串，进程生命周期。
+- `eb_plain_last_error`：只增不减的错误历史，旧指针不会失效。
 - `eb_plain_*` 其余字符串：存在句柄自己的池里，直到 `eb_plain_close`。
 - `EbViewSelection` 里的 `text` / `rects` 归快照，`eb_plain_view_selection_free` 后失效。
 - 无效句柄（`NULL`）返回空串/`0`/`ok == 0` 的结构体；关闭后的指针不得再用。
 
 ### 9.3 版本与布局
 
-- `EB_ABI_VERSION`（头文件）必须等于 `eb_abi_version()` / `eb_plain_abi_version()`。
-  任何 `repr(C)` 结构体加字段、改字段顺序、改既有函数参数都要 +1；
-  只加新函数不算破坏性变更。
+- `EB_ABI_VERSION`（头文件）必须等于 `eb_plain_abi_version()`。
+  任何 `repr(C)` 结构体加字段、改字段顺序、改既有函数参数或删除导出
+  都要 +1；只加新函数不算破坏性变更。
 - `eb_struct_size(kind)` 返回各 `repr(C)` 结构体的字节数（kind 1..16），宿主可
   用来二次校验头文件与库同源。
 - `EbLayoutOptions` / `EbViewTileOptions` 都带 `size` + `version`；以后加字段
@@ -1059,12 +1014,9 @@ JS 侧解码器是手写的，IR 版本、枚举 tag、字段顺序都见本文�
   指向句柄字符串池；不再有“下一次解析覆盖”的隐藏状态。
 - 句柄上只剩封面解压缓存；选区和链接解析都没有跨调用状态。
 
-postcard 面同样把书目和结构拆开：`Metadata` / `Spine` / `Fonts` 三个请求
-各自返回自己的响应，不再用一个 `Book` 把三样东西绑在一起。
-
 ### 9.7 错误
 
-所有入口都 `catch_unwind`：panic 变成 `Response::Error` 或负返回值 + 错误串，
+所有入口都 `catch_unwind`：panic 变成负返回值/null + 错误串，
 不会让宿主 abort。这条依赖 `native` profile 的 `panic = "unwind"`
 （`Cargo.toml` 里已经这么配，`release` 的 `panic = "abort"` 只给 wasm/CLI 用）。
 

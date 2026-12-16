@@ -141,29 +141,14 @@ export function createEngine(options = {}) {
     fontFaces() {
       return send("fontFaces", {});
     },
-    fontFace(index) {
-      return send("fontFace", { index });
-    },
     fontReset() {
       return send("fontReset", {});
-    },
-    fontCount() {
-      return send("fontCount", {});
-    },
-    fontFaceCount() {
-      return send("fontFaceCount", {});
-    },
-    fontError() {
-      return send("fontError", {});
     },
     layout(params) {
       return send("layout", params).then(pages);
     },
     contentHeight() {
       return send("contentHeight", {});
-    },
-    pageMeta() {
-      return send("pageMeta", {}).then(pages);
     },
     /**
      * 整页位图。返回 `ImageData`（无 `ImageData` 的环境退化成同形状对象），
@@ -229,9 +214,6 @@ export function createEngine(options = {}) {
     linkAt(page, x, y) {
       return send("linkAt", { page, x, y });
     },
-    progress(page, line = 0, byte = 0) {
-      return send("progress", { page, line, byte });
-    },
     toc() {
       return send("toc", {});
     },
@@ -249,20 +231,6 @@ export function createEngine(options = {}) {
     },
     resolveLink(href) {
       return send("resolveLink", { href });
-    },
-    lastError() {
-      return send("lastError", {});
-    },
-    fingerprint(bytes, name) {
-      return send("fingerprint", { bytes: toBytes(bytes), name });
-    },
-    dispose() {
-      const thread = worker;
-      worker = null;
-      failAll(new Error("引擎已关闭"));
-      if (thread && typeof thread.terminate === "function") {
-        thread.terminate();
-      }
     },
   };
 }

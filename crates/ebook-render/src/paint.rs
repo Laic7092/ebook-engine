@@ -96,7 +96,7 @@ pub fn paint(
 /// 单章瓦片用：surface 是一个瓦片（瓦片高度由宿主决定），`top` 是瓦片在
 /// 本章流坐标里的起点。左右留白仍画进 surface（和分页模式一致）；上下留白
 /// 不参与平移——宿主在滚动容器上自己留，瓦片之间才没有空白带。
-/// 跨章瓦片走 [`paint_flow_part`]，一次画一章的一段。
+/// 跨章瓦片走 [`paint_flow_band`]，一次画一章的一段。
 ///
 /// **只画落在窗口里的 op**：窗口外的字形连光栅查询都不做，所以代价只跟
 /// 瓦片高有关，不跟章高有关。窗口高由 `surface.size().h / surface.scale()`
@@ -112,22 +112,6 @@ pub fn paint_window(
     top: f32,
     surface: &mut dyn Surface,
     res: &mut dyn Resources,
-) -> Result<(), RenderError> {
-    paint_window_with(ir, page, top, surface, res, WindowOptions::default())
-}
-
-/// 同 [`paint_window`]，但可以只画字、或者中途收工。
-///
-/// 画出来的仍然是同一块：`skip_images` 只是把 `Op::Image` 换成什么都不画，
-/// 字形、边框、链接的位置一个都不动，所以同一块位置上先画文字版、后画完整版
-/// 是像素级的替换，不会错行。
-pub fn paint_window_with(
-    ir: &LayoutResult,
-    page: u32,
-    top: f32,
-    surface: &mut dyn Surface,
-    res: &mut dyn Resources,
-    opts: WindowOptions<'_>,
 ) -> Result<(), RenderError> {
     let page = ir.page(page).ok_or(RenderError::NoSuchPage(page))?;
     let origin = PointF::new(page.origin.x - page.inset.left, top);
@@ -152,7 +136,7 @@ pub fn paint_window_with(
         res,
         origin,
         band,
-        opts,
+        WindowOptions::default(),
         None,
         None,
     );
@@ -160,41 +144,7 @@ pub fn paint_window_with(
     Ok(())
 }
 
-/// 把一章的 `[src_top, src_top + src_height)` 画到 surface 的 `dst_top`。
-///
-/// 连续滚动用：同一个 surface 上按段调用，段与段首尾相接。只遍历这个窗口
-/// 内的 op；不 `finish`，由调用方在所有段画完后收尾。坐标仍是排版流坐标，
-/// 平移只发生在这里。
-#[allow(clippy::too_many_arguments)]
-pub fn paint_flow_part(
-    ir: &LayoutResult,
-    page: u32,
-    src_top: f32,
-    src_height: f32,
-    dst_top: f32,
-    surface: &mut dyn Surface,
-    res: &mut dyn Resources,
-    opts: WindowOptions<'_>,
-) -> Result<(), RenderError> {
-    if !src_top.is_finite() || !src_height.is_finite() || !dst_top.is_finite() || src_height <= 0.0
-    {
-        return Ok(());
-    }
-    // `paint_ops` 用 `op - origin` 得到 surface 坐标：让 `src_top` 落在
-    // `dst_top`，所以 origin.y = src_top - dst_top。
-    paint_flow_band(
-        ir,
-        page,
-        src_top - dst_top,
-        (src_top, src_top + src_height),
-        surface,
-        res,
-        opts,
-    )
-}
-
-/// 只画流坐标落在 `band` 里的 op，但平移量与 [`paint_flow_part`] 整段画时**逐位
-/// 相同**：`origin_top` 是落在 surface y=0 的那个流坐标，`band` 只决定选哪些 op。
+/// 只画流坐标落在 `band` 里的 op，`origin_top` 是落在 surface y=0 的那个流坐标。
 ///
 /// 这是滚动帧脏矩形复用的接缝：位置没挪的那几条用上一帧的像素，只把露出来的
 /// 一条交回来画。选 op 用的是「和这条带子有交集」，真正的边界由调用方在设备

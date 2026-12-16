@@ -120,6 +120,7 @@ impl HeightIndex {
         self.add(self.heights.len() - 1, height as f64);
     }
 
+    #[cfg(test)]
     pub(crate) fn measured_count(&self) -> usize {
         self.measured_count
     }

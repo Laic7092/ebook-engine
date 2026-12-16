@@ -265,11 +265,6 @@ function readLocation(value, what) {
   return { page: value.page, line: value.line, byte: value.byte };
 }
 
-export function decodeHit(input) {
-  const value = parseJson(input, "hit");
-  return value.location === null ? null : readLocation(value.location, "hit");
-}
-
 export function decodeLink(input) {
   const value = parseJson(input, "link");
   if (value.href !== null && typeof value.href !== "string") {
@@ -308,14 +303,6 @@ export function decodeSelection(input) {
   const start = pagePoint(value.start, "selection start");
   const end = pagePoint(value.end, "selection end");
   return { start, end, rects: out, text: typeof value.text === "string" ? value.text : "" };
-}
-
-export function decodeProgress(input) {
-  const value = parseJson(input, "progress");
-  if (typeof value.progress !== "number" || !Number.isFinite(value.progress)) {
-    throw new Error(`progress: bad value ${value.progress}`);
-  }
-  return Math.min(1, Math.max(0, value.progress));
 }
 
 // ---- 资源 / 目录 / fragment ----------------------------------------------

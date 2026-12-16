@@ -3,39 +3,35 @@
 //! 头文件是 `include/ebook_abi.h`（`tests/header.rs` 保证它与这里的
 //! `pub extern "C" fn` 及 `repr(C)` 结构逐一对得上）。
 //!
+//! 只有一套标量面（`eb_plain_*`）：参数与结果都是标量、字符串、结构体，
+//! 像素与封面既可以写文件，也可以走 `_bytes` 直接拿内存。曾经并行的
+//! postcard `Request`/`Response` 面已删除：同一批能力维护两遍编码、两套
+//! 测试、两份文档，收益只有“宿主能不能读缓冲区”。
+//!
 //! 设计原则：
-//! - **有状态但只关于书**：`eb_open` 返回一个不透明句柄，句柄内部是
-//!   `Mutex<Engine>`；viewport/style 这类宿主设置不进 ABI，跟着请求走。
-//! - **一条通用入口**：`eb_request` 收发 postcard 编码的 `Request`/`Response`。
-//!   新增能力只改 `protocol.rs`，不用再往 C 面上加函数。
-//! - **缓冲区归调用方**：`eb_request` 返回的指针必须用 `eb_free` 释放。
-//! - **panic 不出边界**：所有入口都 `catch_unwind`，panic 变成 `Error` 响应，
-//!   而不是让整个 App abort。这条依赖 native profile 里的 `panic = "unwind"`。
+//! - **有状态但只关于书**：`eb_plain_open` 返回不透明句柄，内部是
+//!   `Mutex<Engine>`；viewport/style 跟着请求走。
+//! - **缓冲区归调用方**：`_bytes` 返回的指针必须用 `eb_free` 释放。
+//! - **panic 不出边界**：所有入口都 `catch_unwind`，panic 变成错误码或
+//!   null，而不是让整个 App abort。这条依赖 native profile 里的
+//!   `panic = "unwind"`。
 
 pub mod plain;
-pub mod protocol;
 pub mod session;
 
 use std::collections::HashMap;
-use std::ffi::{c_char, CStr, CString};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::ffi::{c_char, CString};
 use std::sync::atomic::AtomicU64;
 use std::sync::{LazyLock, Mutex};
 
-use ebook_reader::EdgesF;
-use ebook_reader::{Engine, Limits, Style, Viewport};
-
-use protocol::{Creator, FontFace, Link, Metadata, Request, Response, SpineItem, TocEntry};
+use ebook_reader::Engine;
 
 /// `repr(C)` 结构体与函数签名的布局版本。
 ///
-/// 改任何 `#[repr(C)]` 结构、返回值形状或既有函数参数就 +1；头文件里的
-/// `EB_ABI_VERSION` 必须与之一致。宿主在启动时比对 `eb_abi_version()`，
-/// 不一致就别调，而不是把字段读串。
-///
-/// 只加新函数、新枚举变体不算破坏（句柄、缓冲区契约不变），但结构体加字段
-/// 一定算：C 是按偏移读的。
-pub const ABI_VERSION: u32 = 8;
+/// 改任何 `#[repr(C)]` 结构、返回值形状或既有函数参数/删除导出就 +1；
+/// 头文件里的 `EB_ABI_VERSION` 必须与之一致。宿主在启动时比对
+/// `eb_plain_abi_version()`，不一致就别调，而不是把字段读串。
+pub const ABI_VERSION: u32 = 9;
 
 /// 一块 view 画到一半，宿主换了代（`eb_plain_view_cancel`）：没人要它了，
 /// 不落盘。宿主不必当成错误，也不要重试同一块。
@@ -43,8 +39,9 @@ pub const EB_VIEW_CANCELLED: i32 = -3;
 
 /// 不透明句柄。所有状态都挂在书上：书、返回字符串、封面缓存。
 ///
-/// 字符串是**只增不减**的 arena：同一个字符串只分配一次，指针在 `eb_close`
-/// 之前一直有效。这样宿主不需要“取完马上拷走”，也不会被另一本书的查询挤掉。
+/// 字符串是**只增不减**的 arena：同一个字符串只分配一次，指针在
+/// `eb_plain_close` 之前一直有效。这样宿主不需要“取完马上拷走”，也不会被
+/// 另一本书的查询挤掉。
 pub struct EbEngine {
     pub(crate) inner: Mutex<Engine>,
     pub(crate) strings: Mutex<StringArena>,
@@ -56,7 +53,7 @@ pub struct EbEngine {
 }
 
 impl EbEngine {
-    fn new(engine: Engine) -> Self {
+    pub(crate) fn new(engine: Engine) -> Self {
         Self {
             inner: Mutex::new(engine),
             strings: Mutex::new(StringArena::default()),
@@ -99,7 +96,8 @@ impl StringArena {
 }
 
 /// 最后一个错误的细节。只增不减：旧指针永远不失效，新错误也不会覆盖旧内存。
-/// 仍然是进程级（`eb_open` 失败时还没有句柄），但并发下不再有 use-after-free。
+/// 仍然是进程级（`eb_plain_open` 失败时还没有句柄），但并发下不再有
+/// use-after-free。
 struct ErrorLog {
     history: Vec<CString>,
     last: usize,
@@ -132,31 +130,12 @@ pub(crate) fn last_error_ptr() -> *const c_char {
     log.history[log.last].as_ptr()
 }
 
-/// 同上，外加不含结尾 0 的长度，一次加锁取齐。
-pub(crate) fn last_error_with_len() -> (*const c_char, usize) {
-    let log = LAST_ERROR
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    let value = &log.history[log.last];
-    (value.as_ptr(), value.as_bytes().len())
-}
-
 // ---------------------------------------------------------------- 缓冲区
 
-/// 分配 `len` 字节交给宿主写入请求。
-#[no_mangle]
-pub extern "C" fn eb_alloc(len: usize) -> *mut u8 {
-    if len == 0 {
-        return std::ptr::null_mut();
-    }
-    let boxed = vec![0u8; len].into_boxed_slice();
-    Box::into_raw(boxed) as *mut u8
-}
-
-/// 释放 `eb_alloc` / `eb_request` 返回的缓冲区。
+/// 释放 `_bytes` 返回的缓冲区。
 ///
 /// # Safety
-/// `ptr` 必须来自本库的 `eb_alloc` 或 `eb_request`，且 `len` 与当初一致。
+/// `ptr` 必须来自本库的 `_bytes` 入口，且 `len` 与当初一致。
 #[no_mangle]
 pub unsafe extern "C" fn eb_free(ptr: *mut u8, len: usize) {
     if ptr.is_null() || len == 0 {
@@ -174,23 +153,8 @@ pub(crate) fn into_raw(bytes: Vec<u8>) -> (*mut u8, usize) {
     (Box::into_raw(boxed) as *mut u8, len)
 }
 
-// ---------------------------------------------------------------- 生命周期
-
-#[no_mangle]
-pub extern "C" fn eb_version() -> *const c_char {
-    // 静态、含结尾 0、进程生命周期内有效。
-    const BYTES: &[u8] = concat!("ebook-abi ", env!("CARGO_PKG_VERSION"), "\0").as_bytes();
-    BYTES.as_ptr() as *const c_char
-}
-
-/// 结构布局版本，见 [`ABI_VERSION`]。宿主应与头文件里的 `EB_ABI_VERSION` 比对。
-#[no_mangle]
-pub extern "C" fn eb_abi_version() -> u32 {
-    ABI_VERSION
-}
-
-/// `repr(C)` 结构体的字节数，供宿主校验头文件与本库同源。`kind` 见头文件
-/// （1..16）；未知返回 0。
+/// `repr(C)` 结构体的字节数，供宿主校验头文件与本库同源。`kind` 见头文件；
+/// 未知返回 0。
 #[no_mangle]
 pub extern "C" fn eb_struct_size(kind: u32) -> usize {
     match kind {
@@ -210,462 +174,4 @@ pub extern "C" fn eb_struct_size(kind: u32) -> usize {
         plain::EB_STRUCT_VIEW_SELECTION => std::mem::size_of::<plain::EbViewSelection>(),
         _ => 0,
     }
-}
-
-/// 打开一本书（EPUB 或文本，按魔数识别）。失败返回 null，细节见 `eb_last_error`。
-///
-/// # Safety
-/// `bytes` 必须指向 `len` 字节可读内存；`name` 可以为 null。
-#[no_mangle]
-pub unsafe extern "C" fn eb_open(
-    bytes: *const u8,
-    len: usize,
-    name: *const c_char,
-) -> *mut EbEngine {
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        if bytes.is_null() || len == 0 {
-            return Err("空的书籍数据".to_string());
-        }
-        let data = std::slice::from_raw_parts(bytes, len).to_vec();
-        let name = if name.is_null() {
-            String::new()
-        } else {
-            CStr::from_ptr(name).to_string_lossy().into_owned()
-        };
-        Engine::open(data, &name).map_err(|error| format!("{error:?}"))
-    }));
-
-    match result {
-        Ok(Ok(engine)) => {
-            set_last_error("");
-            Box::into_raw(Box::new(EbEngine::new(engine)))
-        }
-        Ok(Err(message)) => {
-            set_last_error(message);
-            std::ptr::null_mut()
-        }
-        Err(_) => {
-            set_last_error("eb_open 内部 panic");
-            std::ptr::null_mut()
-        }
-    }
-}
-
-/// 新建一本空书（流式章节）。与 `eb_open` 返回同一种句柄；失败返回 null。
-///
-/// 章节用 postcard `Request::AppendChapter` / `ReplaceChapter` 或标量面
-/// `eb_plain_append_chapter` 推入。
-///
-/// # Safety
-/// `title` 可以为 null；否则必须是 NUL 结尾的可读字符串。
-#[no_mangle]
-pub unsafe extern "C" fn eb_engine_new_book(title: *const c_char) -> *mut EbEngine {
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        let title = if title.is_null() {
-            String::new()
-        } else {
-            unsafe { CStr::from_ptr(title) }
-                .to_string_lossy()
-                .into_owned()
-        };
-        Engine::new_book(&title)
-    }));
-    match result {
-        Ok(engine) => {
-            set_last_error("");
-            Box::into_raw(Box::new(EbEngine::new(engine)))
-        }
-        Err(_) => {
-            set_last_error("eb_engine_new_book 内部 panic");
-            std::ptr::null_mut()
-        }
-    }
-}
-
-/// # Safety
-/// `engine` 必须是 `eb_open` 的返回值，且只能关闭一次。
-#[no_mangle]
-pub unsafe extern "C" fn eb_close(engine: *mut EbEngine) {
-    if engine.is_null() {
-        return;
-    }
-    drop(Box::from_raw(engine));
-}
-
-/// 上次失败（`eb_open` 等拿不到 `Response` 的入口）的细节，UTF-8、不带结尾 0。
-/// 空串表示没有错误。
-///
-/// `len` 由 C 调用方给出：本函数写它，调用方保证可写（clippy 只能看到裸指针）。
-/// 错误串只增不减，返回后一直有效；不归调用方释放。
-/// 需要 `C string` 的宿主用 `eb_plain_last_error`（同一块内存，带结尾 0）。
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-#[no_mangle]
-pub extern "C" fn eb_last_error(len: *mut usize) -> *const u8 {
-    let (ptr, size) = last_error_with_len();
-    if !len.is_null() {
-        // 不含结尾 0：`size` 已经把 NUL 减掉了。
-        unsafe { *len = size };
-    }
-    ptr as *const u8
-}
-
-// ---------------------------------------------------------------- 调用
-
-/// 收一个 postcard `Request`，回一个 postcard `Response`。
-///
-/// 返回值用 `eb_free` 释放；`out_len` 为 0 时返回 null（只有请求本身解码失败
-/// 才会发生，因为错误也会编码成 `Response::Error`）。
-///
-/// # Safety
-/// `engine` 必须是 `eb_open` 的返回值；`req` 必须可读 `len` 字节；
-/// `out_len` 不能为 null。
-#[no_mangle]
-pub unsafe extern "C" fn eb_request(
-    engine: *mut EbEngine,
-    req: *const u8,
-    len: usize,
-    out_len: *mut usize,
-) -> *mut u8 {
-    if out_len.is_null() {
-        return std::ptr::null_mut();
-    }
-    *out_len = 0;
-    if engine.is_null() || (req.is_null() && len != 0) {
-        return std::ptr::null_mut();
-    }
-
-    let response = catch_unwind(AssertUnwindSafe(|| {
-        let bytes = if len == 0 {
-            &[][..]
-        } else {
-            std::slice::from_raw_parts(req, len)
-        };
-        let request: Request = match postcard::from_bytes(bytes) {
-            Ok(request) => request,
-            Err(error) => return Response::Error(format!("解码请求失败: {error}")),
-        };
-        let engine = &*engine;
-        let mut guard = engine
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        dispatch(&mut guard, request)
-    }))
-    .unwrap_or_else(|_| Response::Error("引擎内部 panic".to_string()));
-
-    let encoded = postcard::to_allocvec(&response).unwrap_or_default();
-    let (ptr, size) = into_raw(encoded);
-    *out_len = size;
-    ptr
-}
-
-fn dispatch(engine: &mut Engine, request: Request) -> Response {
-    match request {
-        Request::ViewBegin { viewport, style } => {
-            let viewport = viewport_core(viewport);
-            let style = style_core(style);
-            match engine.view_begin(viewport, style) {
-                // 不在这里量全书：估计表立即可用，滚到哪章再实测哪章。
-                Ok(_) => match engine.view_chapters_estimated() {
-                    Ok(chapters) => Response::ViewChapters(
-                        chapters.into_iter().map(view_chapter_wire).collect(),
-                    ),
-                    Err(error) => Response::Error(error.to_string()),
-                },
-                Err(error) => Response::Error(error.to_string()),
-            }
-        }
-        Request::ViewChapters => match engine.view_chapters() {
-            Ok(chapters) => {
-                Response::ViewChapters(chapters.into_iter().map(view_chapter_wire).collect())
-            }
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::ViewChaptersEstimated => match engine.view_chapters_estimated() {
-            Ok(chapters) => {
-                Response::ViewChapters(chapters.into_iter().map(view_chapter_wire).collect())
-            }
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::ViewMetrics => match engine.view_metrics() {
-            Ok(metrics) => Response::ViewMetrics(protocol::ViewMetrics {
-                total_estimate: metrics.total_estimate,
-                measured: metrics.measured,
-                count: metrics.count,
-            }),
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::ViewIndexExport => match engine.view_index_export() {
-            Ok(bytes) => Response::Index(bytes),
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::ViewIndexImport { bytes } => match engine.view_index_import(&bytes) {
-            Ok(imported) => Response::Flag(imported),
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::ViewChapter { index } => match engine.view_chapter(index as usize) {
-            Ok(chapter) => Response::ViewChapter(Some(view_chapter_wire(chapter))),
-            Err(ebook_reader::EngineError::ChapterOutOfRange(_)) => Response::ViewChapter(None),
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::ViewEstimate { index } => match engine.view_estimate(index as usize) {
-            Ok(chapter) => Response::ViewChapter(Some(view_chapter_wire(chapter))),
-            Err(ebook_reader::EngineError::ChapterOutOfRange(_)) => Response::ViewChapter(None),
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::ViewTotalEstimate => match engine.view_total_estimate() {
-            Ok(height) => Response::Number(height),
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::ViewAdvance { pos, dy } => match engine.view_advance(view_pos_core(pos), dy) {
-            Ok(pos) => Response::ViewPosition(Some(view_pos_wire(pos))),
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::ViewTile {
-            pos,
-            height,
-            scale,
-            ink,
-            paper,
-            bold,
-            skip_images,
-        } => match engine.view_tile_with(
-            view_pos_core(pos),
-            height,
-            scale,
-            ink,
-            paper,
-            bold,
-            ebook_reader::WindowOptions {
-                skip_images,
-                cancel: None,
-            },
-        ) {
-            Ok(Some(bitmap)) => Response::Bitmap {
-                width: bitmap.width,
-                height: bitmap.height,
-                rgba: bitmap.rgba,
-            },
-            Ok(None) => Response::Error(String::from("view tile cancelled")),
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::ViewHit { pos, x, y } => match engine.view_hit(view_pos_core(pos), x, y) {
-            Ok(hit) => Response::ViewHit(hit.map(view_hit_wire)),
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::ViewLine { spine, line } => match engine.view_line(spine as usize, line) {
-            Ok(pos) => Response::ViewPosition(pos.map(view_pos_wire)),
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::ViewAnchor { spine, fragment } => {
-            match engine.view_anchor(spine as usize, &fragment) {
-                Ok(pos) => Response::ViewPosition(pos.map(view_pos_wire)),
-                Err(error) => Response::Error(error.to_string()),
-            }
-        }
-        Request::ViewProgress { pos } => match engine.view_progress(view_pos_core(pos)) {
-            Ok(progress) => Response::Number(progress),
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::ViewResolveLink { spine, href } => {
-            match engine.view_resolve_link(spine as usize, &href) {
-                Ok(target) => Response::Target(target.map(|link| Link {
-                    spine: link.spine as i32,
-                    fragment: link.fragment,
-                    external: link.external,
-                })),
-                Err(error) => Response::Error(error.to_string()),
-            }
-        }
-        Request::AppendChapter { title, text } => match engine.append_chapter(&title, &text) {
-            Ok(count) => Response::Count(count as u32),
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::ReplaceChapter { spine, title, text } => {
-            match engine.replace_chapter(spine as usize, &title, &text) {
-                Ok(()) => Response::Ok,
-                Err(error) => Response::Error(error.to_string()),
-            }
-        }
-        Request::ClearChapters => match engine.clear_chapters() {
-            Ok(()) => Response::Ok,
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::ChapterRev { spine } => {
-            Response::Rev(engine.chapter_rev(spine as usize).unwrap_or(0))
-        }
-        Request::RegisterFont { bytes } => match engine.register_font(bytes) {
-            Ok(id) => Response::Font(id.0 as u32),
-            Err(message) => Response::Error(message),
-        },
-        Request::RegisterFontFace { index } => match engine.register_font_face(index as usize) {
-            Ok(id) => Response::Font(id.0 as u32),
-            Err(message) => Response::Error(message),
-        },
-        Request::Search { query, limit } => {
-            let results = engine.search(&query, limit);
-            Response::Search(protocol::SearchResults {
-                hits: results
-                    .hits
-                    .into_iter()
-                    .map(|hit| protocol::SearchHit {
-                        spine: hit.spine as u32,
-                        node: hit.range.start.node,
-                        offset: hit.range.start.offset,
-                        end: hit.range.end.offset,
-                        chapter: hit.chapter,
-                        before: hit.before,
-                        text: hit.text,
-                        after: hit.after,
-                        ellipsis_before: hit.ellipsis_before,
-                        ellipsis_after: hit.ellipsis_after,
-                    })
-                    .collect(),
-                truncated: results.truncated,
-                scanned: results.scanned,
-                skipped: results.skipped,
-            })
-        }
-        Request::BaseFontSize => Response::Number(engine.base_font_size()),
-        Request::Metadata => Response::Metadata(metadata_wire(engine)),
-        Request::Spine => Response::Spine(spine_wire(engine)),
-        Request::Fonts => Response::Fonts(fonts_wire(engine)),
-        Request::Toc => Response::Toc(engine.toc().iter().map(toc_wire).collect()),
-        Request::Limits {
-            max_page_pixels,
-            image_cache_bytes,
-        } => {
-            engine.set_limits(Limits {
-                max_page_pixels,
-                image_cache_bytes: image_cache_bytes as usize,
-            });
-            Response::Ok
-        }
-        Request::Ping => Response::Pong,
-    }
-}
-
-fn viewport_core(viewport: protocol::Viewport) -> Viewport {
-    Viewport {
-        width: viewport.width,
-        height: viewport.height,
-        insets: EdgesF {
-            top: viewport.insets.top,
-            right: viewport.insets.right,
-            bottom: viewport.insets.bottom,
-            left: viewport.insets.left,
-        },
-    }
-}
-
-fn style_core(style: protocol::Style) -> Style {
-    Style {
-        font_scale: style.font_scale,
-        line_scale: style.line_scale,
-        letter_px: style.letter_px,
-        word_px: style.word_px,
-        align: style.align,
-        // postcard 面还没有这两个字段：那是另一条线格式，加字段要升它的版本。
-        text_rules: 0,
-        profile: 0,
-    }
-}
-
-fn view_chapter_wire(chapter: ebook_reader::ViewChapter) -> protocol::ViewChapter {
-    protocol::ViewChapter {
-        spine: chapter.spine,
-        height: chapter.height,
-        ok: chapter.ok,
-        estimated: chapter.estimated,
-    }
-}
-
-fn view_pos_core(pos: protocol::ViewPos) -> ebook_reader::ViewPos {
-    ebook_reader::ViewPos {
-        spine: pos.spine,
-        y: pos.y,
-    }
-}
-
-fn view_pos_wire(pos: ebook_reader::ViewPos) -> protocol::ViewPos {
-    protocol::ViewPos {
-        spine: pos.spine,
-        y: pos.y,
-    }
-}
-
-fn view_hit_wire(hit: ebook_reader::ViewHit) -> protocol::ViewHit {
-    protocol::ViewHit {
-        spine: hit.spine,
-        line: hit.line,
-        byte: hit.byte,
-        y: hit.y,
-        node: hit.locator.node,
-        offset: hit.locator.offset,
-    }
-}
-
-fn toc_wire(entry: &ebook_reader::TocEntry) -> TocEntry {
-    TocEntry {
-        label: entry.label.clone(),
-        spine: if entry.spine == ebook_reader::TocEntry::NO_SPINE {
-            -1
-        } else {
-            entry.spine as i32
-        },
-        fragment: entry.fragment.clone(),
-        depth: entry.depth,
-    }
-}
-
-fn metadata_wire(engine: &Engine) -> Metadata {
-    let book = engine.book();
-    Metadata {
-        title: book.title.clone(),
-        language: book.lang.clone(),
-        creator: book.creator.clone(),
-        creators: book
-            .creators
-            .iter()
-            .map(|creator| Creator {
-                name: creator.name.clone(),
-                role: creator.role.clone(),
-                file_as: creator.file_as.clone(),
-            })
-            .collect(),
-        publisher: book.publisher.clone(),
-        identifier: book.identifier.clone(),
-        date: book.date.clone(),
-        description: book.description.clone(),
-        cover: book.cover_href.clone(),
-    }
-}
-
-fn spine_wire(engine: &Engine) -> Vec<SpineItem> {
-    engine
-        .book()
-        .spine
-        .iter()
-        .enumerate()
-        .map(|(index, item)| SpineItem {
-            index: index as u32,
-            id: item.id.clone(),
-            href: item.href.clone(),
-            media_type: item.media_type.clone(),
-            linear: item.linear,
-        })
-        .collect()
-}
-
-fn fonts_wire(engine: &Engine) -> Vec<FontFace> {
-    engine
-        .book()
-        .fonts()
-        .iter()
-        .map(|face| FontFace {
-            family: face.family.clone(),
-            weight: face.weight,
-            href: face.href.clone(),
-        })
-        .collect()
 }

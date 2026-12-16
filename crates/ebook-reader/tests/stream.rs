@@ -27,15 +27,16 @@ fn stream_book(chapters: usize) -> Engine {
 fn begin_builds_estimates_without_laying_out_any_chapter() {
     let mut engine = stream_book(40);
     engine.view_begin(viewport(), Style::default()).unwrap();
-    let metrics = engine.view_metrics().unwrap();
-    assert_eq!(metrics.count, 40);
-    assert_eq!(metrics.measured, 0, "view_begin 不应该排版任何章");
-    assert!(metrics.total_estimate > 0.0);
-
-    let table = engine.view_chapters_estimated().unwrap();
+    let table: Vec<_> = (0..40)
+        .map(|index| engine.view_estimate(index).unwrap())
+        .collect();
     assert_eq!(table.len(), 40);
-    assert!(table.iter().all(|chapter| chapter.estimated && chapter.ok));
+    assert!(
+        table.iter().all(|chapter| chapter.estimated && chapter.ok),
+        "view_begin 不应该排版任何章"
+    );
     assert!(table[1].height > 0.0);
+    assert!(engine.view_total_estimate().unwrap() > 0.0);
 }
 
 #[test]
@@ -47,13 +48,10 @@ fn reading_one_chapter_only_measures_that_chapter() {
     let chapter = engine.view_chapter(20).unwrap();
     assert!(!chapter.estimated);
     assert!(chapter.height > 0.0);
-    let metrics = engine.view_metrics().unwrap();
-    assert_eq!(metrics.measured, 1, "只应该实测第 20 章");
-
-    // 前面的章仍是估计值，但起点表已经变了。
-    let table = engine.view_chapters_estimated().unwrap();
-    assert!(table[0].estimated);
-    assert!(!table[20].estimated);
+    let measured: Vec<usize> = (0..40)
+        .filter(|&index| !engine.view_estimate(index).unwrap().estimated)
+        .collect();
+    assert_eq!(measured, vec![20], "只应该实测第 20 章");
     assert!(engine.view_total_estimate().unwrap() > 0.0);
     let _ = total_before;
 }
@@ -69,12 +67,10 @@ fn a_band_only_touches_the_chapters_it_covers() {
         .unwrap();
     assert_eq!(band.width, 400);
     assert_eq!(band.height, 300);
-    let metrics = engine.view_metrics().unwrap();
-    assert!(
-        metrics.measured <= 3,
-        "一枚瓦片不该量到 {} 章",
-        metrics.measured
-    );
+    let measured = (0..60)
+        .filter(|&index| !engine.view_estimate(index).unwrap().estimated)
+        .count();
+    assert!(measured <= 3, "一枚瓦片不该量到 {measured} 章");
 }
 
 #[test]
@@ -113,7 +109,7 @@ fn height_index_round_trips_through_a_new_session() {
     assert!(again.view_index_import(&bytes).unwrap());
     let restored = again.view_chapter(4).unwrap();
     assert_eq!(restored.height, measured.height);
-    assert_eq!(again.view_metrics().unwrap().measured, 1);
+    assert!(!again.view_estimate(4).unwrap().estimated);
 
     // 视口不同 => 键不同 => 拒绝导入，不串高度。
     let mut other = stream_book(12);
@@ -131,13 +127,11 @@ fn replace_invalidates_the_measured_height_but_keeps_the_session() {
     let mut engine = stream_book(6);
     engine.view_begin(viewport(), Style::default()).unwrap();
     engine.view_chapter(2).unwrap();
-    assert_eq!(engine.view_metrics().unwrap().measured, 1);
+    assert!(!engine.view_estimate(2).unwrap().estimated);
 
     engine.replace_chapter(2, "改过", "短").unwrap();
-    let metrics = engine.view_metrics().unwrap();
-    assert_eq!(metrics.measured, 0, "替换后该章高度退回估计");
-    let chapter = engine.view_chapters_estimated().unwrap()[2];
-    assert!(chapter.estimated);
+    let chapter = engine.view_estimate(2).unwrap();
+    assert!(chapter.estimated, "替换后该章高度退回估计");
 }
 
 #[test]

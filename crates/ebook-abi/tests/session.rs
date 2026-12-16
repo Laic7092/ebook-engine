@@ -4,8 +4,8 @@
 use std::ffi::CString;
 
 use ebook_abi::plain::{
-    eb_plain_append_chapter, eb_plain_last_error, eb_plain_new_book, EbLayoutOptions,
-    EB_LAYOUT_OPTIONS_VERSION,
+    eb_plain_append_chapter, eb_plain_close, eb_plain_last_error, eb_plain_new_book,
+    EbLayoutOptions, EB_LAYOUT_OPTIONS_VERSION,
 };
 use ebook_abi::session::{
     eb_plain_session_content_height, eb_plain_session_frame, eb_plain_session_frame_at,
@@ -112,7 +112,7 @@ fn a_session_opens_scrolls_and_hands_back_a_frame() {
 
         eb_plain_session_frame_free(frame as *const _ as *mut _);
         eb_plain_session_free(session);
-        ebook_abi::eb_close(engine);
+        eb_plain_close(engine);
     }
 }
 
@@ -146,7 +146,7 @@ fn theme_change_changes_tile_keys() {
         assert_ne!(first_key, second_key, "theme did not invalidate pixels");
         eb_plain_session_frame_free(second);
         eb_plain_session_free(session);
-        ebook_abi::eb_close(engine);
+        eb_plain_close(engine);
     }
 }
 
@@ -196,6 +196,6 @@ fn a_prefetch_frame_leaves_the_position_alone() {
         assert!(same, "the prefetched band is not the one the frame got");
         eb_plain_session_frame_free(frame);
         eb_plain_session_free(session);
-        ebook_abi::eb_close(engine);
+        eb_plain_close(engine);
     }
 }

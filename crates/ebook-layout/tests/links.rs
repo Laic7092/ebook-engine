@@ -2,12 +2,12 @@
 //!
 //! 这里手工构造 `StyledDoc`，因为格式层填 `Node.link` 是另一条线的事；排版层只认数据。
 
-use ebook_ir::doc::FontSpec;
-use ebook_ir::{
-    Anchor, ComputedStyle, Dir, FontId, FontStyle, LayoutResult, LineHeight, Node, NodeId,
-    NodeKind, Op, Rgba8, Span, StyledDoc, Tag,
-};
+use ebook_ir::{Dir, FontId, FontStyle, LayoutResult, NodeId, NodeKind, Op, Span, StyledDoc, Tag};
 use ebook_layout::{layout, LayoutEnv, NoImageSizes, PageConstraint, TextMeasurer};
+
+mod support;
+
+use support::{block_style, inline_style, push, set_kids};
 
 const HREF: &str = "https://example.com/x";
 
@@ -31,68 +31,13 @@ impl TextMeasurer for Fixed {
     }
 }
 
-fn block_style() -> ComputedStyle {
-    ComputedStyle {
-        font: FontSpec {
-            font: FontId(0),
-            size: 10.0,
-            weight: 400,
-            ..FontSpec::default()
-        },
-        line_height: LineHeight::Px(20.0),
-        ..ComputedStyle::default()
-    }
-}
-
-fn inline_style() -> ComputedStyle {
-    ComputedStyle::inline(
-        FontSpec {
-            font: FontId(0),
-            size: 10.0,
-            weight: 400,
-            ..FontSpec::default()
-        },
-        Rgba8::BLACK,
-        Dir::Ltr,
-    )
-}
-
-fn push(
-    doc: &mut StyledDoc,
-    kind: NodeKind,
-    style: ComputedStyle,
-    parent: Option<NodeId>,
-) -> NodeId {
-    doc.push_node(Node {
-        kind,
-        style,
-        parent,
-        first_child: 0,
-        child_len: 0,
-        src: Some(Anchor::default()),
-        link: None,
-    })
-}
-
-fn set_kids(doc: &mut StyledDoc, parent: NodeId, kids: &[NodeId]) {
-    doc.set_kids(parent, kids);
-    for (index, &kid) in kids.iter().enumerate() {
-        doc.node_mut(kid).parent = Some(parent);
-        doc.node_mut(kid).src = Some(Anchor {
-            spine: 0,
-            path: [index as u16].to_vec(),
-            offset: 0,
-        });
-    }
-}
-
 fn text(doc: &mut StyledDoc, body: &str) -> NodeId {
     let start = doc.text.len() as u32;
     doc.text.push_str(body);
     push(
         doc,
         NodeKind::Text(Span::new(start, body.len() as u32)),
-        inline_style(),
+        inline_style(Dir::Ltr),
         None,
     )
 }
@@ -101,19 +46,44 @@ fn text(doc: &mut StyledDoc, body: &str) -> NodeId {
 fn doc_with_link() -> StyledDoc {
     let mut doc = StyledDoc::default();
     doc.meta.spine = 0;
-    let root = push(&mut doc, NodeKind::Element(Tag::Body), block_style(), None);
+    let root = push(
+        &mut doc,
+        NodeKind::Element(Tag::Body),
+        block_style(20.0, Dir::Ltr),
+        None,
+    );
     doc.root = root;
 
-    let p1 = push(&mut doc, NodeKind::Element(Tag::P), block_style(), None);
-    let a = push(&mut doc, NodeKind::Element(Tag::A), inline_style(), None);
+    let p1 = push(
+        &mut doc,
+        NodeKind::Element(Tag::P),
+        block_style(20.0, Dir::Ltr),
+        None,
+    );
+    let a = push(
+        &mut doc,
+        NodeKind::Element(Tag::A),
+        inline_style(Dir::Ltr),
+        None,
+    );
     doc.node_mut(a).link = Some(String::from(HREF));
-    let span = push(&mut doc, NodeKind::Element(Tag::Span), inline_style(), None);
+    let span = push(
+        &mut doc,
+        NodeKind::Element(Tag::Span),
+        inline_style(Dir::Ltr),
+        None,
+    );
     let t1 = text(&mut doc, "aaaa aaaa aaaa aaaa");
     set_kids(&mut doc, span, &[t1]);
     set_kids(&mut doc, a, &[span]);
     set_kids(&mut doc, p1, &[a]);
 
-    let p2 = push(&mut doc, NodeKind::Element(Tag::P), block_style(), None);
+    let p2 = push(
+        &mut doc,
+        NodeKind::Element(Tag::P),
+        block_style(20.0, Dir::Ltr),
+        None,
+    );
     let t2 = text(&mut doc, "bb");
     set_kids(&mut doc, p2, &[t2]);
 
@@ -211,9 +181,19 @@ fn glyph_runs_carry_weight_italic_and_underline() {
 fn text_without_any_link_emits_no_link_op() {
     let mut doc = StyledDoc::default();
     doc.meta.spine = 0;
-    let root = push(&mut doc, NodeKind::Element(Tag::Body), block_style(), None);
+    let root = push(
+        &mut doc,
+        NodeKind::Element(Tag::Body),
+        block_style(20.0, Dir::Ltr),
+        None,
+    );
     doc.root = root;
-    let p = push(&mut doc, NodeKind::Element(Tag::P), block_style(), None);
+    let p = push(
+        &mut doc,
+        NodeKind::Element(Tag::P),
+        block_style(20.0, Dir::Ltr),
+        None,
+    );
     let t = text(&mut doc, "plain");
     set_kids(&mut doc, p, &[t]);
     set_kids(&mut doc, root, &[p]);

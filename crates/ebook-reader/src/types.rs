@@ -212,17 +212,6 @@ pub struct ViewChapter {
     pub estimated: bool,
 }
 
-/// 全书高度索引的当前状态。只服务滚动条/进度条。
-#[derive(Clone, Copy, Debug)]
-pub struct ViewMetrics {
-    /// 当前高度索引里的全书总高（实测 + 估计）。
-    pub total_estimate: f32,
-    /// 已经实测过的章数。
-    pub measured: u32,
-    /// 总章数。
-    pub count: u32,
-}
-
 /// 宿主可持久化的稳定位置：章 + 文档节点 + 节点内字节偏移。
 ///
 /// 不依赖页号、行号、像素或滚动值；重排/换字号后仍然指向同一段原文。

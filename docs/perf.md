@@ -253,7 +253,7 @@ push(out,
 上一帧**原地**搬行（`RgbaSurface::shift_rows`，`copy_within`，memmove 语义，
 不需要第二块缓冲），只把新露出来的那一条铺纸色（`clear_rows`），画完就地把
 它交给调用方看（`view_tile_view`，零拷贝借出）。`view_tile` 变成
-「view + 复制一份」，字节与语义完全不变，想省那一次拷贝的宿主用 `view_tile_into`。
+「view + 复制一份」，字节与语义完全不变，想省那一次拷贝的宿主用 `view_tile_view`。
 
 省掉的正是那三笔：整屏铺纸 → 只铺脏带，缓存留底 → 同一个 `Vec` 直接留下，
 每帧一次 1.5 MB 分配 → 尺寸不变就不再分配。**88 → 67 µs**（40 px 一帧），
@@ -373,7 +373,7 @@ wasm `core+epub` gzip **+7.0 KB**，而当时只剩 3.2 KB 的余量（现在是
   `macro/book/first-tile`（每章 235,200 字符、且是**一个**段落）：
   **45.7 ms → 1.4–1.5 ms（约 32×）**，归一化 33.7M → 1.1M。
   现实中按段落分章的书更快（实测 1.2 ms）。`view_prefetch` 负责把整章补上
-  （宿主应在首帧上屏后调用）；`view_complete()` 告诉宿主当前 `blocks()` 是不是整章。
+  （宿主应在首帧上屏后调用）。
 - **跨会话持久化**（`ebook_ir::Store`）：整章 IR 与字形位图都可以交给宿主
   存（磁盘、IndexedDB）。键是输入哈希（文档+字体+页宽+样式+模式+策略版本），
   内核不做 I/O、没有失效逻辑。`macro/book/reopen`（同一 store 第二次打开

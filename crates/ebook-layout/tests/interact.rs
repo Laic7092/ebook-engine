@@ -13,12 +13,16 @@
 //! margin 10 的变体只用于坐标换算：页内坐标 = 流坐标 + inset。
 
 use ebook_ir::{
-    Anchor, ComputedStyle, Dir, FontId, FontSpec, LayoutResult, LineHeight, Location, Node, NodeId,
-    NodeKind, PointF, RectF, Rgba8, Span, StyledDoc, Tag,
+    Anchor, Dir, FontId, LayoutResult, Location, NodeId, NodeKind, PointF, RectF, Span, StyledDoc,
+    Tag,
 };
 use ebook_layout::{
     layout, LayoutEnv, NoImageSizes, PageConstraint, Reader, Selection, SelectionRect, TextMeasurer,
 };
+
+mod support;
+
+use support::{block_style, inline_style, push};
 
 /// 字宽 5.2、space 2.8、ascent 8、descent 2：坐标全是 5.2 的整数倍，好对账。
 struct Fixed;
@@ -67,50 +71,6 @@ impl TextMeasurer for Holey {
     }
 }
 
-fn block_style(dir: Dir) -> ComputedStyle {
-    ComputedStyle {
-        font: FontSpec {
-            font: FontId(0),
-            size: 10.0,
-            weight: 400,
-            ..FontSpec::default()
-        },
-        line_height: LineHeight::Px(20.0),
-        dir,
-        ..ComputedStyle::default()
-    }
-}
-
-fn inline_style(dir: Dir) -> ComputedStyle {
-    ComputedStyle::inline(
-        FontSpec {
-            font: FontId(0),
-            size: 10.0,
-            weight: 400,
-            ..FontSpec::default()
-        },
-        Rgba8::BLACK,
-        dir,
-    )
-}
-
-fn push(
-    doc: &mut StyledDoc,
-    kind: NodeKind,
-    style: ComputedStyle,
-    parent: Option<NodeId>,
-) -> NodeId {
-    doc.push_node(Node {
-        kind,
-        style,
-        parent,
-        first_child: 0,
-        child_len: 0,
-        src: Some(Anchor::default()),
-        link: None,
-    })
-}
-
 fn text(doc: &mut StyledDoc, body: &str, dir: Dir) -> NodeId {
     let start = doc.text.len() as u32;
     doc.text.push_str(body);
@@ -139,7 +99,12 @@ fn set_kids(doc: &mut StyledDoc, parent: NodeId, kids: &[NodeId]) {
 }
 
 fn body(doc: &mut StyledDoc, dir: Dir) -> NodeId {
-    let root = push(doc, NodeKind::Element(Tag::Body), block_style(dir), None);
+    let root = push(
+        doc,
+        NodeKind::Element(Tag::Body),
+        block_style(20.0, dir),
+        None,
+    );
     doc.root = root;
     root
 }
@@ -156,7 +121,12 @@ fn doc_12(dir: Dir) -> StyledDoc {
     ];
     let mut kids = Vec::new();
     for (index, word) in letters.iter().enumerate() {
-        let p = push(&mut doc, NodeKind::Element(Tag::P), block_style(dir), None);
+        let p = push(
+            &mut doc,
+            NodeKind::Element(Tag::P),
+            block_style(20.0, dir),
+            None,
+        );
         let t = text(&mut doc, word, dir);
         set_kids(&mut doc, p, &[t]);
         // 锚点路径按段唯一：path = [段号, 0]，offset 相对文本节点（行首字符）。
@@ -176,7 +146,12 @@ fn doc_wrap(body_text: &str, dir: Dir) -> StyledDoc {
     let mut doc = StyledDoc::default();
     doc.meta.spine = 0;
     let root = body(&mut doc, dir);
-    let p = push(&mut doc, NodeKind::Element(Tag::P), block_style(dir), None);
+    let p = push(
+        &mut doc,
+        NodeKind::Element(Tag::P),
+        block_style(20.0, dir),
+        None,
+    );
     let t = text(&mut doc, body_text, dir);
     set_kids(&mut doc, p, &[t]);
     doc.node_mut(t).src = Some(Anchor {
@@ -193,7 +168,12 @@ fn doc_one(body_text: &str, dir: Dir, link: Option<&str>) -> StyledDoc {
     let mut doc = StyledDoc::default();
     doc.meta.spine = 0;
     let root = body(&mut doc, dir);
-    let p = push(&mut doc, NodeKind::Element(Tag::P), block_style(dir), None);
+    let p = push(
+        &mut doc,
+        NodeKind::Element(Tag::P),
+        block_style(20.0, dir),
+        None,
+    );
     let a = push(
         &mut doc,
         NodeKind::Element(Tag::Span),
@@ -639,7 +619,7 @@ fn locate_second_text_node_on_a_line() {
     let p = push(
         &mut doc,
         NodeKind::Element(Tag::P),
-        block_style(Dir::Ltr),
+        block_style(20.0, Dir::Ltr),
         None,
     );
     let a = text(&mut doc, "hello", Dir::Ltr);

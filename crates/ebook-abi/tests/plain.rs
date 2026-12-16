@@ -5,7 +5,7 @@ use std::ffi::{CStr, CString};
 use ebook_abi::plain::*;
 use ebook_abi::EbEngine;
 
-/// `eb_last_error` / `eb_plain_last_error` 是进程级缓冲：成功开书会清空它。
+/// `eb_plain_last_error` 是进程级缓冲：成功开书会清空它。
 /// 测试默认并行，任何一次成功的 `open` 都能把另一个测试刚设的错误擦掉。
 /// 这个互斥把每个 ABI 测试串起来；整套只有几百毫秒，稳定性比并行更值钱。
 fn serial() -> std::sync::MutexGuard<'static, ()> {

@@ -6,11 +6,6 @@ pub fn eb_layout(text: &str, width: f32, height: f32, margin: f32) -> Vec<u8> {
     crate::layout_text(text, width, height, margin)
 }
 
-#[wasm_bindgen]
-pub fn eb_handle(bytes: &[u8]) -> Vec<u8> {
-    crate::protocol::handle(bytes)
-}
-
 #[cfg(feature = "epub")]
 #[wasm_bindgen]
 pub fn eb_open(bytes: &[u8]) -> String {
@@ -22,21 +17,6 @@ pub fn eb_open(bytes: &[u8]) -> String {
 #[wasm_bindgen]
 pub fn eb_open_text(text: &str, name: &str) -> String {
     crate::open_text(text, name)
-}
-
-/// 按字节自动识别 EPUB / TXT。
-#[cfg(feature = "epub")]
-#[wasm_bindgen]
-pub fn eb_open_file(bytes: &[u8], name: &str) -> String {
-    crate::open_file(bytes, name)
-}
-
-/// 关掉当前书并回收它占用的字节。换书前可以由宿主显式调一次；
-/// `eb_open*` 自己也会在开头释放上一本。
-#[cfg(feature = "epub")]
-#[wasm_bindgen]
-pub fn eb_close_book() {
-    crate::close_book()
 }
 
 #[cfg(feature = "epub")]
@@ -63,12 +43,6 @@ pub fn eb_font_error() -> String {
 #[wasm_bindgen]
 pub fn eb_font_reset() {
     crate::reset_fonts()
-}
-
-#[cfg(feature = "epub")]
-#[wasm_bindgen]
-pub fn eb_font_count() -> u32 {
-    crate::font_count()
 }
 
 /// 当前书第一章根节点的字号，宿主用它把“字号 18px”换算成缩放比例。

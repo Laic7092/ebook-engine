@@ -1,11 +1,11 @@
 //! 双向文本：段内 UAX #9 重排、run 方向与行盒方向。
 
-use ebook_ir::doc::FontSpec;
-use ebook_ir::{
-    Anchor, ComputedStyle, Dir, FontId, LayoutResult, LineHeight, Node, NodeId, NodeKind, Op,
-    Rgba8, Span, StyledDoc, Tag,
-};
+use ebook_ir::{Dir, FontId, LayoutResult, NodeKind, Op, Span, StyledDoc, Tag};
 use ebook_layout::{layout, LayoutEnv, NoImageSizes, PageConstraint, TextMeasurer};
+
+mod support;
+
+use support::{block_style, inline_style, push, set_kids};
 
 struct Fixed;
 
@@ -27,62 +27,6 @@ impl TextMeasurer for Fixed {
     }
 }
 
-fn block_style(dir: Dir) -> ComputedStyle {
-    ComputedStyle {
-        dir,
-        font: FontSpec {
-            font: FontId(0),
-            size: 10.0,
-            weight: 400,
-            ..FontSpec::default()
-        },
-        line_height: LineHeight::Px(20.0),
-        ..ComputedStyle::default()
-    }
-}
-
-fn inline_style(dir: Dir) -> ComputedStyle {
-    ComputedStyle::inline(
-        FontSpec {
-            font: FontId(0),
-            size: 10.0,
-            weight: 400,
-            ..FontSpec::default()
-        },
-        Rgba8::BLACK,
-        dir,
-    )
-}
-
-fn push(
-    doc: &mut StyledDoc,
-    kind: NodeKind,
-    style: ComputedStyle,
-    parent: Option<NodeId>,
-) -> NodeId {
-    doc.push_node(Node {
-        kind,
-        style,
-        parent,
-        first_child: 0,
-        child_len: 0,
-        src: Some(Anchor::default()),
-        link: None,
-    })
-}
-
-fn set_kids(doc: &mut StyledDoc, parent: NodeId, kids: &[NodeId]) {
-    doc.set_kids(parent, kids);
-    for (index, &kid) in kids.iter().enumerate() {
-        doc.node_mut(kid).parent = Some(parent);
-        doc.node_mut(kid).src = Some(Anchor {
-            spine: 0,
-            path: [index as u16].to_vec(),
-            offset: 0,
-        });
-    }
-}
-
 fn doc(body: &str, dir: Dir) -> StyledDoc {
     let mut doc = StyledDoc::default();
     doc.meta.spine = 0;
@@ -90,11 +34,16 @@ fn doc(body: &str, dir: Dir) -> StyledDoc {
     let root = push(
         &mut doc,
         NodeKind::Element(Tag::Body),
-        block_style(dir),
+        block_style(20.0, dir),
         None,
     );
     doc.root = root;
-    let p = push(&mut doc, NodeKind::Element(Tag::P), block_style(dir), None);
+    let p = push(
+        &mut doc,
+        NodeKind::Element(Tag::P),
+        block_style(20.0, dir),
+        None,
+    );
     let start = doc.text.len() as u32;
     doc.text.push_str(body);
     let text = push(

@@ -4,8 +4,6 @@
 //! 由同一个 `ebook_reader::Engine` 提供；lean wasm 只保留纯文本排版，
 //! 供 `eb_layout` / parity 使用。
 
-pub mod protocol;
-
 #[cfg(target_arch = "wasm32")]
 mod glue;
 

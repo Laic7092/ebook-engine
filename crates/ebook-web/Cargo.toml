@@ -18,8 +18,6 @@ ebook-ir.workspace = true
 ebook-layout.workspace = true
 ebook-format.workspace = true
 ebook-reader = { workspace = true, optional = true }
-serde.workspace = true
-postcard.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "=0.2.129"

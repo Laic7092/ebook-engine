@@ -71,19 +71,6 @@ pub enum WritingMode {
     VerticalLr,
 }
 
-impl WritingMode {
-    pub fn is_vertical(&self) -> bool {
-        !matches!(self, WritingMode::HorizontalTb)
-    }
-
-    pub fn line_dir(&self) -> Dir {
-        match self {
-            WritingMode::VerticalRl => Dir::Rtl,
-            _ => Dir::Ltr,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tag {
     #[default]
@@ -138,10 +125,6 @@ pub enum NodeKind {
 impl NodeKind {
     pub fn is_text(&self) -> bool {
         matches!(self, NodeKind::Text(_))
-    }
-
-    pub fn is_replaced(&self) -> bool {
-        matches!(self, NodeKind::Image(_) | NodeKind::Ruby { .. })
     }
 }
 
@@ -311,11 +294,6 @@ impl FontSpec {
         }
     }
 
-    pub fn with_families(mut self, families: FontFamilies) -> Self {
-        self.families = families;
-        self
-    }
-
     pub fn with_family(mut self, family: &str) -> Self {
         self.families.push(family);
         self
@@ -466,12 +444,6 @@ pub struct Node {
     pub link: Option<String>,
 }
 
-impl Node {
-    pub fn is_leaf(&self) -> bool {
-        self.child_len == 0
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ImageMeta {
     pub size: Option<SizeF>,
@@ -531,25 +503,6 @@ impl StyledDoc {
             id = *self.kids(id).get(index as usize)?;
         }
         Some(id)
-    }
-
-    /// 从任意节点向上找最近的块级节点。文本/行内节点落在它所属的段落上，
-    /// 这就是块窗口的 `BlockId`（节点 id 本身）。
-    pub fn block_of(&self, id: NodeId) -> Option<NodeId> {
-        let mut cur = Some(id);
-        while let Some(node_id) = cur {
-            let node = self.nodes.get(node_id as usize)?;
-            if node.style.is_block_level() {
-                return Some(node_id);
-            }
-            cur = node.parent;
-        }
-        None
-    }
-
-    /// 锚点 → 所属块节点。窗口排版与“跳到锚点”共用这一条路径。
-    pub fn block_of_anchor(&self, anchor: &Anchor) -> Option<NodeId> {
-        self.block_of(self.node_by_path(&anchor.path)?)
     }
 
     /// 节点的稳定锚点（节点起点，offset 0）。

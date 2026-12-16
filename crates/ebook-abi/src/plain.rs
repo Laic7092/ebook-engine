@@ -1,9 +1,7 @@
-//! 标量 C 面：给 Asuka / Swift / JNI 直接调用的入口。
+//! C ABI 的唯一一面：给 Asuka / Swift / JNI 直接调用的入口。
 //!
-//! `eb_request` 收发 postcard，适合 cgo 与 Swift（能读返回的缓冲区）；Asuka
-//! 的 `extern` 只能拿 `Pointer`（不读内存），所以这里每条能力一个函数，
-//! 参数与结果都是标量、字符串、结构体；数据既可以写文件，也可以走 `_bytes`
-//! 直接返回内存。
+//! 每条能力一个函数，参数与结果都是标量、字符串、结构体；数据既可以写
+//! 文件，也可以走 `_bytes` 直接返回内存。
 //!
 //! 书用不透明指针 `EbEngine *`：`eb_plain_open` / `eb_plain_new_book` 返回，
 //! 失败 NULL；`eb_plain_close` 释放。关闭后不得再使用。
@@ -383,7 +381,9 @@ pub(crate) fn guard_ptr<T>(f: impl FnOnce() -> *mut T) -> *mut T {
 /// 库版本（如 `ebook-abi 0.2.1`）。静态字符串，永不失效。
 #[no_mangle]
 pub extern "C" fn eb_plain_version() -> *const c_char {
-    crate::eb_version()
+    // 静态、含结尾 0、进程生命周期内有效。
+    const BYTES: &[u8] = concat!("ebook-abi ", env!("CARGO_PKG_VERSION"), "\0").as_bytes();
+    BYTES.as_ptr() as *const c_char
 }
 
 /// 结构布局版本；应与头文件里的 `EB_ABI_VERSION` 一致。
@@ -411,7 +411,28 @@ pub unsafe extern "C" fn eb_plain_open(
     len: usize,
     name: *const c_char,
 ) -> *mut EbEngine {
-    crate::eb_open(data, len, name)
+    guard_ptr(|| {
+        if data.is_null() || len == 0 {
+            crate::set_last_error("空的书籍数据");
+            return std::ptr::null_mut();
+        }
+        let data = std::slice::from_raw_parts(data, len).to_vec();
+        let name = if name.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(name).to_string_lossy().into_owned()
+        };
+        match ebook_reader::Engine::open(data, &name) {
+            Ok(engine) => {
+                crate::set_last_error("");
+                Box::into_raw(Box::new(EbEngine::new(engine)))
+            }
+            Err(error) => {
+                crate::set_last_error(format!("{error:?}"));
+                std::ptr::null_mut()
+            }
+        }
+    })
 }
 
 /// 新建一本空的书（宿主按章推送）。失败返回 null。
@@ -420,7 +441,16 @@ pub unsafe extern "C" fn eb_plain_open(
 /// `title` 可以为 null；否则必须是 NUL 结尾的可读字符串。
 #[no_mangle]
 pub unsafe extern "C" fn eb_plain_new_book(title: *const c_char) -> *mut EbEngine {
-    crate::eb_engine_new_book(title)
+    guard_ptr(|| {
+        let title = if title.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(title).to_string_lossy().into_owned()
+        };
+        let engine = ebook_reader::Engine::new_book(&title);
+        crate::set_last_error("");
+        Box::into_raw(Box::new(EbEngine::new(engine)))
+    })
 }
 
 /// 尾部追加一章纯文本。返回新的章数（>=1）；-1 句柄/参数错；
@@ -544,7 +574,7 @@ pub extern "C" fn eb_plain_close(engine: *mut EbEngine) -> i32 {
         return -1;
     }
     // SAFETY: 调用方保证只关一次。
-    unsafe { crate::eb_close(engine) };
+    unsafe { drop(Box::from_raw(engine)) };
     0
 }
 
@@ -1552,7 +1582,7 @@ pub extern "C" fn eb_plain_view_select(
         }
         let rect_count = rects.len() as u32;
         let rects = Box::into_raw(rects.into_boxed_slice()) as *mut EbViewSelectionRect;
-        let text = CString::new(selection.text.replace(' ', " "))
+        let text = CString::new(selection.text.replace('\0', " "))
             .unwrap_or_default()
             .into_raw();
         let locator = |value: ebook_reader::Locator| EbLocator {
@@ -1636,24 +1666,7 @@ pub unsafe extern "C" fn eb_plain_view_tile(
         let Some(options) = view_tile_options(options) else {
             return -2;
         };
-        let drawn = with_engine_cancellable(engine, |core, cancel| {
-            let opts = WindowOptions {
-                skip_images: options.skip_images,
-                cancel: Some(cancel),
-            };
-            core.view_tile_with(
-                ebook_reader::ViewPos {
-                    spine: options.pos.spine,
-                    y: options.pos.y,
-                },
-                options.height,
-                options.scale,
-                options.ink,
-                options.paper,
-                options.bold,
-                opts,
-            )
-        });
+        let drawn = draw_view_tile(engine, options);
         match drawn {
             Some(Ok(Some(bitmap))) => write_raw(&path, &bitmap),
             Some(Ok(None)) => crate::EB_VIEW_CANCELLED,
@@ -1684,24 +1697,7 @@ pub unsafe extern "C" fn eb_plain_view_tile_bytes(
     let Some(options) = view_tile_options(options) else {
         return std::ptr::null_mut();
     };
-    let Some(Ok(bitmap)) = with_engine_cancellable(engine, |core, cancel| {
-        let opts = WindowOptions {
-            skip_images: options.skip_images,
-            cancel: Some(cancel),
-        };
-        core.view_tile_with(
-            ebook_reader::ViewPos {
-                spine: options.pos.spine,
-                y: options.pos.y,
-            },
-            options.height,
-            options.scale,
-            options.ink,
-            options.paper,
-            options.bold,
-            opts,
-        )
-    }) else {
+    let Some(Ok(bitmap)) = draw_view_tile(engine, options) else {
         return std::ptr::null_mut();
     };
     let Some(bitmap) = bitmap else {
@@ -1769,6 +1765,30 @@ fn view_tile_options<'a>(options: *const EbViewTileOptions) -> Option<&'a EbView
         return None;
     }
     Some(options)
+}
+
+/// 把一屏画到内存位图；外层 `None` = 句柄为空，内层 `Ok(None)` = 被取消。
+fn draw_view_tile(
+    engine: *mut EbEngine,
+    options: &EbViewTileOptions,
+) -> Option<Result<Option<ebook_reader::Bitmap>, ebook_reader::EngineError>> {
+    with_engine_cancellable(engine, |core, cancel| {
+        core.view_tile_with(
+            ebook_reader::ViewPos {
+                spine: options.pos.spine,
+                y: options.pos.y,
+            },
+            options.height,
+            options.scale,
+            options.ink,
+            options.paper,
+            options.bold,
+            WindowOptions {
+                skip_images: options.skip_images,
+                cancel: Some(cancel),
+            },
+        )
+    })
 }
 
 // ---------------------------------------------------------------- 连续滚动
@@ -1909,26 +1929,29 @@ pub extern "C" fn eb_plain_view_image_full_write(
 }
 
 fn write_image_raw(path: &str, width: u32, height: u32, rgba: &[u8]) -> i32 {
-    use std::sync::atomic::AtomicU64;
+    write_atomic(path, &eqp1_bytes(width, height, rgba))
+}
 
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = format!("{path}.{}.{seq}.part", temp_tag());
-    let write = || -> std::io::Result<()> {
-        let mut file = File::create(&tmp)?;
-        file.write_all(RAW_MAGIC)?;
-        file.write_all(&width.to_le_bytes())?;
-        file.write_all(&height.to_le_bytes())?;
-        file.write_all(rgba)?;
-        Ok(())
-    };
-    let result = write().and_then(|()| std::fs::rename(&tmp, path));
+/// 把字节写到同目录唯一临时文件再 rename：宿主用「文件存在」判断可用，
+/// 不能让它读到只写了一半的 EQP1。
+fn write_atomic(path: &str, bytes: &[u8]) -> i32 {
+    let tmp = format!("{path}.{}.{}.part", temp_tag(), next_seq());
+    let result = File::create(&tmp)
+        .and_then(|mut file| file.write_all(bytes))
+        .and_then(|()| std::fs::rename(&tmp, path));
     if let Err(error) = result {
         let _ = std::fs::remove_file(&tmp);
         crate::set_last_error(format!("{path}: {error}"));
         return -3;
     }
     0
+}
+
+fn next_seq() -> u64 {
+    use std::sync::atomic::AtomicU64;
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
 /// 临时文件名里的那个号。有进程号就用它；wasm 上没有进程
@@ -1945,32 +1968,12 @@ fn temp_tag() -> u32 {
     }
 }
 
-/// 把位图写成 `EQP1` 文件：先写同目录下的唯一临时文件，再 `rename` 成目标路径。
+/// 把位图写成 EQP1 文件：先写同目录下的唯一临时文件，再 rename 成目标路径。
 ///
-/// 宿主用「文件存在」判断瓦片可用，直接 `File::create(path)` 会让它读到只写了
+/// 宿主用「文件存在」判断瓦片可用，直接 File::create(path) 会让它读到只写了
 /// 一半的位图（魔数与宽高对、像素不够），平台侧解码失败就是一屏纸色。
-/// 临时名带进程号与自增序号：并发写同一个目标路径时不会互相踩。
 fn write_raw(path: &str, bitmap: &ebook_reader::Bitmap) -> i32 {
-    use std::sync::atomic::AtomicU64;
-
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = format!("{path}.{}.{seq}.part", temp_tag());
-
-    let write = || -> std::io::Result<()> {
-        let mut file = File::create(&tmp)?;
-        file.write_all(&raw_bytes(bitmap))?;
-        // 这里不需要 `sync_all`：读者看的是同一份页缓存，`rename` 之后看到的就是
-        // 完整的文件；崩溃持久化不是这个函数的职责。
-        Ok(())
-    };
-    let result = write().and_then(|()| std::fs::rename(&tmp, path));
-    if let Err(error) = result {
-        let _ = std::fs::remove_file(&tmp);
-        crate::set_last_error(format!("{path}: {error}"));
-        return -3;
-    }
-    0
+    write_atomic(path, &raw_bytes(bitmap))
 }
 
 // ---------------------------------------------------------------- 链接与上限

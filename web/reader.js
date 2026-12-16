@@ -834,36 +834,6 @@ export function createReader(options) {
 
   // ---- 章节 / 页码 ---------------------------------------------------------
 
-  function resolveTarget(target) {
-    if (!layout) {
-      return 0;
-    }
-    const last = layout.pages.length - 1;
-    if (target === "last") {
-      return Math.max(0, last);
-    }
-    if (target && typeof target === "object") {
-      if (Number.isInteger(target.line)) {
-        const found = layout.pages.findIndex(
-          (info) => target.line >= info.lines.start && target.line < info.lines.start + info.lines.len,
-        );
-        if (found >= 0) {
-          return found;
-        }
-      }
-      if (typeof target.ratio === "number") {
-        return clamp(Math.round(target.ratio * last), 0, last);
-      }
-      if (Number.isInteger(target.page)) {
-        return clamp(target.page, 0, last);
-      }
-    }
-    if (target === undefined || target === null) {
-      return 0;
-    }
-    return clamp(Number(target) || 0, 0, last);
-  }
-
   function pageAt(y) {
     const pages = layout ? layout.pages : [];
     if (!pages.length) {
@@ -1267,21 +1237,7 @@ export function createReader(options) {
   }
 
   async function renderView() {
-    if (!viewSession || !book) {
-      return;
-    }
-    const dims = layoutDims();
-    const dpr = pageDpr();
-    sizeFlowCanvas(dims, dpr);
-    if (renderDpr !== dpr) {
-      invalidateViewTile();
-    }
-    renderDpr = dpr;
-    drawViewTiles(dims, dpr);
-    updateViewReadout(dims, dpr);
-    syncSelectionLayer(dims.width, dims.height, dpr);
-    paintSelection();
-    ensureViewTiles(dims, dpr);
+    drawViewNow();
   }
 
   function drawViewNow() {

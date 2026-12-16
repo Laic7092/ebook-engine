@@ -1,5 +1,3 @@
-mod svg;
-
 use std::fs;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -15,7 +13,7 @@ use ebook_layout::{
     Layout, LayoutEnv, PageConstraint, Reader, ResourceView, StubMeasurer, TextMeasurer,
 };
 use ebook_reader::{Engine, Style, ViewPos, Viewport};
-use ebook_render::{paint, WindowOptions};
+use ebook_render::{paint, SvgSurface, WindowOptions};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -349,7 +347,7 @@ fn run(args: &[String]) -> Result<(), String> {
 
     if let Some(out) = svg_out {
         let size = ir.page(page).map(|p| p.box_size()).unwrap_or(SizeF::ZERO);
-        let mut surface = svg::CliSvg::new(size, media.data_uris());
+        let mut surface = SvgSurface::with_images(size, media.data_uris());
         let mut res = CliResources {
             font: &mut fonts,
             media: &media,
@@ -568,7 +566,7 @@ impl<'a> ChapterMedia<'a> {
                 continue;
             };
             let mime = mime.clone().unwrap_or_else(|| declared.to_string());
-            out.push((index as ImageId, mime, svg::base64(bytes)));
+            out.push((index as ImageId, mime, ebook_render::svg::base64(bytes)));
         }
         out
     }
@@ -671,7 +669,7 @@ mod tests {
 
         let page = ir.page(0).expect("page");
         let size = page.box_size();
-        let mut surface = svg::CliSvg::new(size, media.data_uris());
+        let mut surface = SvgSurface::with_images(size, media.data_uris());
         let mut res = CliResources {
             font: &mut fonts,
             media: &media,

@@ -1,77 +1,26 @@
-# Engine API 盘点（旧入口已删）
+# Engine API 盘点（当前）
 
-> 状态：**当前**。Rust 面 72 个 `Engine` 公开方法；C 面 87 个导出。
-> 配套契约见 [host-contract.md](host-contract.md)。
+  状态：**当前**。Rust 面入口在 `crates/ebook-reader/src/engine.rs`；C 面只有
+  一套标量导出 `eb_plain_*`（ABI v9）。配套契约见 [host-contract.md](host-contract.md)。
 
-## 这一轮删了什么
+## 本轮删除/合并
 
-旧页 / “上一次排版”入口整组删除，没有兼容包装：
+- C ABI 的 postcard `Request`/`Response` 面整组删除（`protocol.rs`、`eb_request`、
+  `eb_alloc` 以及与标量面重复的 `eb_open` / `eb_close` / `eb_version` /
+  `eb_abi_version` / `eb_last_error` / `eb_engine_new_book`）。现在只有
+  `eb_plain_*` 一套入口，ABI 版本升到 9。
+- 重复的 Engine 入口：`view_chapters_estimated`、`view_metrics`、
+  `view_offset`、`view_tile_size`、`view_tile_into`、`ViewMetrics`、
+  `Engine::name`、`Engine::source`，以及只被测试用作便捷封装的
+  `ViewSession::append_chapter` / `ViewSession::replace_chapter`。
+- `ebook-cache` crate 删除：`LayoutCache` 没有调用方；排版输入指纹移进
+  `ebook-reader/src/fingerprint.rs`。
+- `ebook-search` crate 合并进 `ebook-reader/src/search.rs`（只有 reader 使用）。
+- 渲染侧删除未使用的 `ebook_render::stats` 与 `paint_window_with`。
 
-- 排版：`Engine::layout`、`layout_block_window`、`blocks`、`ir`、`spine`、
-  `content_height`
-- 页：`page_count`、`page`、`pages`、`bitmap`
-- 命中 / 位置：`hit`、`anchor_at`、`anchor_range`、`locate`、`locator_at`、
-  `locate_locator`、`locator_range`、`block_of_anchor`、`block_at_line`、
-  `block_of_locator`
-- 选区：`selection`、`view_selection`、`view_selection_locator`
-- 其他：`link_at`、`fragment_line`、`resolve_link`、`progress`、`images`、
-  `image_full`
-
-C 面同步删除：
-
-- `eb_plain_layout`、`eb_plain_last_spine`
-- `eb_plain_page_count` / `_page_info` / `_page_raw` / `_page_bytes`
-- `eb_plain_hit` / `_progress` / `_locator_at` / `_locator_range` / `_locate`
-- `eb_plain_link_at` / `_fragment_line` / `_resolve_link`
-- `eb_plain_select` / `_selection_free`
-- `eb_plain_image_count` / `_info` / `_full_write` / `_full_bytes`
-- `EbSelection` / `EbSelectionRect`
-
-postcard 面同步删除 `Layout` / `Bitmap` / `Hit` / `AnchorAt` / `Locate` /
-`AnchorRange` / `Blocks` / `BlockWindow` / `LinkAt` / `Selection` / `Progress` /
-`FragmentLine` / `ResolveLink` / `Pages` 请求及对应响应。
-
-## 替代入口
-
-| 旧问题 | 新入口 |
-|---|---|
-| 排一章 | `view_chapter(spine)` |
-| 页 | `view_page_info(spine, page)`（自带 `count`）、`view_page_at(spine, y)` |
-| 页渲染 | `view_bitmap(spine, page, …)`、`view_tile*` |
-| 命中 | `view_hit(pos, x, viewport_y)` → `ViewHit { locator, … }` |
-| locator | `view_locator(spine, line, byte)`、`view_locate(spine, &locator)` |
-| locator 区间 | `view_locator_range(spine, a, b)` |
-| 行原文 | `view_line_text(spine, line)` |
-| 选区 | `view_select(&a, &b)`（跨章，按 `SelectionSegment` 分段） |
-| 链接 | `view_link_at(pos, x, viewport_y)`、`view_resolve_link(spine, href)` |
-| 锚点 | `view_anchor(spine, fragment)`、`view_fragment_line(spine, fragment)` |
-| 图片 | `view_images(spine)`、`view_image_full(spine, id)` |
-| 进度 | `view_chapter_progress(spine, y)`、`view_progress(pos)` |
-
-## 当前分组
-
-| 组 | 数量 | 说明 |
-|---|---:|---|
-| 书与元数据 | 16 | 打开、章节、目录、封面、错误 |
-| 配置 / 诊断 | 9 | limits、store、cache 统计、内存 |
-| 字体 | 7 | 注册、重置、face、基准字号 |
-| view 会话 | 34 | 高度、位置、页、瓦片、命中、locator、选区、链接、图片 |
-| 搜索 | 1 | `search` |
-| 渲染 / 资源 | 5 | `view_bitmap`、`view_images`、`view_image_full` 等 |
-
-## 仍然重复 / 下一刀（不是旧入口）
-
-这些问题不是“旧版本”，而是同一语义的多个入口；删除它们要先合并语义：
-
-| 问题 | 现有 | 目标 |
-|---|---|---|
-| 页查询 | `view_page_count` / `view_page_info` / `view_page_at` | 一个 `page(spine, y)` |
-| 渲染 | `view_tile` / `_with` / `_into` / `_view` / `view_bitmap` | 一个 `render(target)` |
-| 全书高度 | `view_estimate` / `view_chapters` / `_estimated` / `view_metrics` / `view_total_estimate` | 保留估计 + 实测两条 |
-| 位置换算 | `view_normalize` / `_advance` / `_offset` / `_pos_at_offset` | 滚动条相关，按需保留 |
-
-## 规则
+## 当前规则
 
 - 新加一个公开入口，必须先降级/删除一个；C 导出只能减少。
 - 结果不允许依赖“上一次排版的是哪一章”；所有查询显式带 `spine`。
 - 只有 `Locator` 可持久化；`ViewPos`、页号、百分比都是 `ViewSpec` 的投影。
+- 搜索、高度索引等只在 `ebook-reader` 内部实现，wasm/C 面需要时直接复用它。

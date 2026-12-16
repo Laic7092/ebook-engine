@@ -224,8 +224,10 @@ fn replacing_the_body_reopens_at_the_same_chapter() {
     let before = view.frame(&mut engine).expect("frame").content_height;
 
     let shorter = text("B", 40);
-    view.replace_chapter(&mut engine, 1, "chapter 1", &shorter)
+    engine
+        .replace_chapter(1, "chapter 1", &shorter)
         .expect("replace");
+    view.content_changed(&mut engine).expect("content_changed");
     let pos = view.position().expect("position");
     assert_eq!(pos.spine, 1, "replace moved to another chapter");
 

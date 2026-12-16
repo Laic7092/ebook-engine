@@ -38,7 +38,7 @@ fn install(engine: Engine) -> String {
 /// 打开一本 EPUB。书字节由 `Engine` 持有；换书时旧引擎直接 drop，不泄漏。
 pub fn open_book(bytes: &[u8]) -> String {
     // `eb_open` 明确是“打开 EPUB”：非 ZIP 不能悄悄降级成 TXT，否则损坏/
-    // 伪装的文件会进书架。自动识别走 `open_file`。
+    // 伪装的文件会进书架。
     if !bytes.starts_with(b"PK") {
         return error_json("open: not an EPUB (missing ZIP magic)");
     }
@@ -48,21 +48,9 @@ pub fn open_book(bytes: &[u8]) -> String {
     }
 }
 
-pub fn close_book() {
-    *ENGINE.lock().unwrap() = None;
-}
-
 /// 打开已经由宿主解码好的纯文本。
 pub fn open_text(text: &str, name: &str) -> String {
     match Engine::open(text.as_bytes().to_vec(), name) {
-        Ok(engine) => install(engine),
-        Err(error) => error_json(&format!("open: {error:?}")),
-    }
-}
-
-/// 按魔数自动识别 EPUB / TXT。
-pub fn open_file(bytes: &[u8], name: &str) -> String {
-    match Engine::open(bytes.to_vec(), name) {
         Ok(engine) => install(engine),
         Err(error) => error_json(&format!("open: {error:?}")),
     }
@@ -79,10 +67,6 @@ pub fn register_font(bytes: &[u8]) -> u32 {
 /// 丢掉全部已注册字体；下一次排版回到“系统无字体”的占位状态。
 pub fn reset_fonts() {
     with_engine_mut(Engine::reset_fonts);
-}
-
-pub fn font_count() -> u32 {
-    with_engine(Engine::font_count).unwrap_or(0)
 }
 
 pub fn font_face_count() -> u32 {
@@ -204,10 +188,6 @@ pub fn search_locate(spine: u32, node: u32, offset: u32) -> u32 {
 
 // ---------------------------------------------------------------- 连续流
 
-fn view_style(font_scale: f32, line_scale: f32, letter_px: f32, align: u32) -> Style {
-    style(font_scale, line_scale, letter_px, align)
-}
-
 fn view_viewport(
     width: f32,
     height: f32,
@@ -273,6 +253,10 @@ pub fn view_bitmap(spine: u32, page: u32, scale: f32, ink: u32, paper: u32, bold
     else {
         return Vec::new();
     };
+    bitmap_bytes(&bitmap)
+}
+
+fn bitmap_bytes(bitmap: &ebook_reader::Bitmap) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + bitmap.rgba.len());
     out.extend_from_slice(&bitmap.width.to_le_bytes());
     out.extend_from_slice(&bitmap.height.to_le_bytes());
@@ -298,7 +282,7 @@ pub fn view_begin(
         engine
             .view_begin(
                 view_viewport(width, height, left, right, top, bottom),
-                view_style(font_scale, line_scale, letter_px, align),
+                style(font_scale, line_scale, letter_px, align),
             )
             .map(|count| count as i32)
             .unwrap_or(-1)
@@ -342,49 +326,47 @@ pub fn view_progress(spine: u32, y: f32) -> f32 {
         .unwrap_or(-1.0)
 }
 
-/// 位置规范化：`{spine,y}`；失败时 `spine == u32::MAX`。
+fn view_pos_json(pos: Option<ViewPos>) -> String {
+    match pos {
+        Some(pos) => format!("{{\"spine\":{},\"y\":{}}}", pos.spine, pos.y),
+        None => String::from("{\"spine\":4294967295,\"y\":0}"),
+    }
+}
+
+/// 位置规范化；失败时 spine 为 u32::MAX。
 pub fn view_normalize_json(spine: u32, y: f32) -> String {
-    let pos = with_engine_mut(|engine| engine.view_normalize(ViewPos { spine, y }));
-    match pos {
-        Some(Ok(pos)) => format!("{{\"spine\":{},\"y\":{}}}", pos.spine, pos.y),
-        _ => String::from("{\"spine\":4294967295,\"y\":0}"),
-    }
+    let pos =
+        with_engine_mut(|engine| engine.view_normalize(ViewPos { spine, y })).and_then(Result::ok);
+    view_pos_json(pos)
 }
 
-/// 全书偏移（估计总高坐标系）→ `(spine, y)`。
+/// 全书偏移（估计总高坐标系）→ (spine, y)。
 pub fn view_pos_at_offset_json(offset: f32) -> String {
-    let pos = with_engine_mut(|engine| engine.view_pos_at_offset(offset));
-    match pos {
-        Some(Ok(pos)) => format!("{{\"spine\":{},\"y\":{}}}", pos.spine, pos.y),
-        _ => String::from("{\"spine\":4294967295,\"y\":0}"),
-    }
+    let pos = with_engine_mut(|engine| engine.view_pos_at_offset(offset)).and_then(Result::ok);
+    view_pos_json(pos)
 }
 
-/// 从位置步进 `dy` 点。
+/// 从位置步进 dy 点。
 pub fn view_advance_json(spine: u32, y: f32, dy: f32) -> String {
-    let pos = with_engine_mut(|engine| engine.view_advance(ViewPos { spine, y }, dy));
-    match pos {
-        Some(Ok(pos)) => format!("{{\"spine\":{},\"y\":{}}}", pos.spine, pos.y),
-        _ => String::from("{\"spine\":4294967295,\"y\":0}"),
-    }
+    let pos = with_engine_mut(|engine| engine.view_advance(ViewPos { spine, y }, dy))
+        .and_then(Result::ok);
+    view_pos_json(pos)
 }
 
-/// 行号 → 位置；没有时 `spine == u32::MAX`。
+/// 行号 → 位置；没有时 spine 为 u32::MAX。
 pub fn view_line_json(spine: u32, line: u32) -> String {
-    let pos = with_engine_mut(|engine| engine.view_line(spine as usize, line));
-    match pos {
-        Some(Ok(Some(pos))) => format!("{{\"spine\":{},\"y\":{}}}", pos.spine, pos.y),
-        _ => String::from("{\"spine\":4294967295,\"y\":0}"),
-    }
+    let pos = with_engine_mut(|engine| engine.view_line(spine as usize, line))
+        .and_then(Result::ok)
+        .flatten();
+    view_pos_json(pos)
 }
 
-/// `#fragment` → 位置；没有时 `spine == u32::MAX`。
+/// fragment → 位置；没有时 spine 为 u32::MAX。
 pub fn view_anchor_json(spine: u32, fragment: &str) -> String {
-    let pos = with_engine_mut(|engine| engine.view_anchor(spine as usize, fragment));
-    match pos {
-        Some(Ok(Some(pos))) => format!("{{\"spine\":{},\"y\":{}}}", pos.spine, pos.y),
-        _ => String::from("{\"spine\":4294967295,\"y\":0}"),
-    }
+    let pos = with_engine_mut(|engine| engine.view_anchor(spine as usize, fragment))
+        .and_then(Result::ok)
+        .flatten();
+    view_pos_json(pos)
 }
 
 /// 在 `spine` 章的上下文里解析书内链接。
@@ -511,11 +493,7 @@ pub fn view_tile(
     }) else {
         return Vec::new();
     };
-    let mut out = Vec::with_capacity(8 + bitmap.rgba.len());
-    out.extend_from_slice(&bitmap.width.to_le_bytes());
-    out.extend_from_slice(&bitmap.height.to_le_bytes());
-    out.extend_from_slice(&bitmap.rgba);
-    out
+    bitmap_bytes(&bitmap)
 }
 
 /// 预热一屏里的图片；返回这次真解了几张。

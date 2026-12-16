@@ -11,13 +11,6 @@
 //! - 大小写不敏感默认开启；需要精确匹配时把 `case_sensitive` 设为 `true`。
 //! - `SearchText` 可以被 [`SearchCache`] 缓存：同一章反复搜只建一次索引。
 
-#![cfg_attr(not(test), no_std)]
-extern crate alloc;
-
-use alloc::string::String;
-use alloc::string::ToString;
-use alloc::vec::Vec;
-
 use ebook_ir::{Display, NodeId, NodeKind, StyledDoc, Tag};
 
 /// 默认最多返回 100 条。宿主可以按 UI 需要调小。
@@ -90,18 +83,6 @@ impl SearchText {
         let mut out = Self::default();
         out.walk(doc, doc.root, 0);
         out
-    }
-
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.text.is_empty()
-    }
-
-    pub fn len(&self) -> u32 {
-        self.text.len() as u32
     }
 
     /// 近似堆占用，用于缓存淘汰。
@@ -414,14 +395,6 @@ impl SearchCache {
         self.bytes
     }
 
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
     pub fn get(&self, spine: u32, rev: u64) -> Option<&SearchText> {
         self.entries
             .iter()
@@ -607,7 +580,7 @@ mod tests {
         doc.set_kids(para, &[a, b]);
         doc.set_kids(root, &[para]);
         let index = SearchText::build(&doc);
-        assert_eq!(index.text(), "hello world\n");
+        assert_eq!(index.text.as_str(), "hello world\n");
         let mut hits = Vec::new();
         assert!(!index.find("hello world", &SearchOptions::default(), &mut hits));
         assert_eq!(hits.len(), 1);
@@ -651,7 +624,7 @@ mod tests {
         );
         doc.set_kids(root, &[head, hidden, visible]);
         let index = SearchText::build(&doc);
-        assert_eq!(index.text(), "visible\n");
+        assert_eq!(index.text.as_str(), "visible\n");
         let mut hits = Vec::new();
         index.find("hidden", &SearchOptions::default(), &mut hits);
         assert!(hits.is_empty());

@@ -328,7 +328,7 @@ StyledDoc ──flow──> [Item::Line | Item::Op] ──paginate──> Page[]
 
 ## 11. 缓存键 = 输入指纹
 
-`ebook-cache` 的键不是“文档 id + 版本号”，而是**把所有排版输入哈希一遍**：
+`ebook-reader` 的排版缓存键不是“文档 id + 版本号”，而是**把所有排版输入哈希一遍**：
 
 - 文档结构：节点数、每个节点的 `kind` / 全部 `ComputedStyle` 字段 / `parent` /
   `first_child` / `child_len` / 锚点 / 链接、`children` 顺序、`text` 字节、图片元数据、

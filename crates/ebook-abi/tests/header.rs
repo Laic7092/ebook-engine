@@ -281,8 +281,8 @@ _Static_assert(sizeof(float) == 4, "f32");
 _Static_assert(sizeof(uint64_t) == 8, "u64");
 
 void probe_types(void) {{
-  EbEngine *engine = eb_open((const uint8_t *)0, 0, (const char *)0);
-  eb_close(engine);
+  EbEngine *engine = eb_plain_open((const uint8_t *)0, 0, (const char *)0);
+  eb_plain_close(engine);
   EbPageInfo info = eb_plain_view_page_info((EbEngine *)0, 0, 0);
   EbViewChapter chapter = eb_plain_view_chapter((EbEngine *)0, 0);
   EbViewPos pos = eb_plain_view_line((EbEngine *)0, 0, 0);

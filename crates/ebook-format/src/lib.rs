@@ -244,9 +244,6 @@ pub trait ByteSource {
     fn document(&self) -> Option<Vec<u8>> {
         None
     }
-    fn first_name(&self) -> Option<&str> {
-        self.names().first().copied()
-    }
 }
 
 impl ByteSource for MemorySource {

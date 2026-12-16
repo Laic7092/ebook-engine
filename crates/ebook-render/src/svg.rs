@@ -25,14 +25,24 @@ pub struct SvgSurface {
     out: alloc::string::String,
     size: SizeF,
     next_id: u32,
+    /// 可内联为 `data:` URI 的图片：`(id, mime, base64)`。空表表示不内联。
+    images: alloc::vec::Vec<(ImageId, alloc::string::String, alloc::string::String)>,
 }
 
 impl SvgSurface {
     pub fn new(size: SizeF) -> Self {
+        Self::with_images(size, alloc::vec::Vec::new())
+    }
+
+    pub fn with_images(
+        size: SizeF,
+        images: alloc::vec::Vec<(ImageId, alloc::string::String, alloc::string::String)>,
+    ) -> Self {
         Self {
             out: alloc::string::String::new(),
             size,
             next_id: 0,
+            images,
         }
     }
 
@@ -46,7 +56,7 @@ impl SvgSurface {
         let mut out = alloc::string::String::new();
         let _ = write!(
             out,
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">",
             w = self.size.w,
             h = self.size.h
         );
@@ -121,8 +131,26 @@ impl Surface for SvgSurface {
         }
     }
 
-    fn image(&mut self, id: ImageId, rect: RectF, _fit: Fit, res: &mut dyn Resources) {
+    fn image(&mut self, id: ImageId, rect: RectF, fit: Fit, res: &mut dyn Resources) {
         if rect.is_empty() {
+            return;
+        }
+        if let Some((_, mime, uri)) = self
+            .images
+            .iter()
+            .find(|(image, _, _)| *image == id)
+            .cloned()
+        {
+            let aspect = match fit {
+                Fit::Contain => "xMidYMid meet",
+                Fit::Cover => "xMidYMid slice",
+                Fit::Fill => "none",
+            };
+            let _ = write!(
+                self.out,
+                "<image x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" preserveAspectRatio=\"{aspect}\" xlink:href=\"data:{mime};base64,{uri}\"/>",
+                rect.x, rect.y, rect.w, rect.h
+            );
             return;
         }
         let target = ebook_ir::SizeF::new(rect.w.max(1.0), rect.h.max(1.0));
@@ -160,7 +188,7 @@ impl Surface for SvgSurface {
         if rect.is_empty() {
             return;
         }
-        self.out.push_str("<a href=\"");
+        self.out.push_str("<a xlink:href=\"");
         push_escaped(&mut self.out, href);
         let _ = write!(
             self.out,
@@ -194,4 +222,29 @@ fn push_escaped(out: &mut alloc::string::String, text: &str) {
             c => out.push(c),
         }
     }
+}
+
+/// 标准 base64（无换行）。图片不大，直接按 3 字节一组编码。
+pub fn base64(bytes: &[u8]) -> alloc::string::String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = alloc::string::String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let bits = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(bits >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(bits >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(bits >> 6) as usize & 63] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[bits as usize & 63] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }

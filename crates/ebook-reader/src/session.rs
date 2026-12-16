@@ -318,10 +318,6 @@ impl ViewSession {
         self.column.last().map(|span| span.spine)
     }
 
-    pub fn tile_height(&self) -> f32 {
-        self.tile_height
-    }
-
     pub fn set_tile_height(&mut self, height: f32) {
         let height = if height.is_finite() && height > 32.0 {
             height
@@ -407,29 +403,6 @@ impl ViewSession {
         } else {
             self.open(engine, pos)
         }
-    }
-
-    /// 替换一章并让列失效。`Engine::replace_chapter` 的封装，宿主不必记得
-    /// 在改完正文后通知会话。
-    pub fn replace_chapter(
-        &mut self,
-        engine: &mut Engine,
-        index: usize,
-        title: &str,
-        text: &str,
-    ) -> Result<(), EngineError> {
-        engine.replace_chapter(index, title, text)?;
-        self.content_changed(engine)
-    }
-
-    /// 尾部追加一章。只影响列尾，已挂载的像素不用作废。
-    pub fn append_chapter(
-        &mut self,
-        engine: &mut Engine,
-        title: &str,
-        text: &str,
-    ) -> Result<usize, EngineError> {
-        engine.append_chapter(title, text)
     }
 
     /// 宿主滚动到列坐标 `offset`。列不够长时会补齐，随后 `frame.offset`

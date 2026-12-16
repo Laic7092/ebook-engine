@@ -9,23 +9,23 @@
 //! - `ebook-abi`：C ABI 静态库，给 native（iOS/Android/桌面）用。
 
 mod engine;
+mod fingerprint;
 mod heights;
+mod search;
 mod session;
 mod tile_cache;
 mod types;
 
-pub use engine::{insets, Engine};
+pub use engine::Engine;
 pub use session::{Frame, FrameOptions, FrameTile, ViewSession};
 pub use types::{
     Bitmap, EngineError, Limits, Locator, LocatorRange, MemoryUsage, PageBox, SearchHit,
-    SearchResults, SelectionResult, SelectionSegment, Style, Tile, ViewChapter, ViewHit,
-    ViewMetrics, ViewPos, ViewSelection, Viewport,
+    SearchResults, SelectionResult, SelectionSegment, Style, Tile, ViewChapter, ViewHit, ViewPos,
+    ViewSelection, Viewport,
 };
 
 pub use ebook_format::TocEntry;
-pub use ebook_ir::{
-    default_text_color, Anchor, AnchorRange, BlockBox, EdgesF, LayoutResult, Location, NodeId,
-};
+pub use ebook_ir::{default_text_color, Anchor, BlockBox, EdgesF, LayoutResult, Location, NodeId};
 pub use ebook_layout::BlockWindow;
 pub use ebook_layout::SelectionRect;
 pub use ebook_render;

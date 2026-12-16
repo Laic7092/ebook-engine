@@ -261,7 +261,6 @@ fn flow_position_normalizes_and_advances() {
     engine.view_begin(viewport(), Style::default()).unwrap();
     let chapters = engine.view_chapters().unwrap();
     let first = chapters[0];
-    let second = chapters[1];
 
     // 书首之前夹到 0；跨章之后折到下一章。
     assert_eq!(
@@ -289,17 +288,11 @@ fn flow_position_normalizes_and_advances() {
     assert_eq!(back.spine, 0);
     assert!(back.y.abs() < 0.01);
 
-    // 滚动条用的估计偏移与位置可以互相换算。
+    // 滚动条用的估计偏移可以直接换成位置；越界夹到书尾。
     let total = engine.view_total_estimate().unwrap();
-    let offset = engine
-        .view_offset(ViewPos {
-            spine: 1,
-            y: second.height / 2.0,
-        })
-        .unwrap();
-    let pos = engine.view_pos_at_offset(offset).unwrap();
-    assert_eq!(pos.spine, 1);
-    assert!((pos.y - second.height / 2.0).abs() < 0.01);
+    let start = engine.view_pos_at_offset(0.0).unwrap();
+    assert_eq!(start.spine, 0);
+    assert_eq!(start.y, 0.0);
     let end = engine.view_pos_at_offset(total + 100.0).unwrap();
     assert_eq!(end.spine, (chapters.len() - 1) as u32);
     assert!((end.y - chapters.last().unwrap().height).abs() < 0.01);
@@ -348,7 +341,6 @@ fn measuring_later_chapters_does_not_move_visible_content() {
     // 第 1 章还没测：画第 0 章的开头。
     assert!(engine.view_estimate(1).unwrap().estimated);
     let before = engine.view_tile(origin, 200.0, 2.0, 0, 0, false).unwrap();
-    let offset_before = engine.view_offset(origin).unwrap();
 
     // 测量第 1 章：只改变滚动条的总高，不改变第 0 章的可见内容。
     engine.view_chapter(1).unwrap();
@@ -359,9 +351,6 @@ fn measuring_later_chapters_does_not_move_visible_content() {
         origin,
         "书首位置不该被后面的测量影响"
     );
-    // 滚动条数据可以变；内容位置不能变。
-    let offset_after = engine.view_offset(origin).unwrap();
-    assert!((offset_before - offset_after).abs() < 0.01);
 }
 
 #[test]
@@ -586,7 +575,7 @@ fn a_flow_index_round_trips_measured_heights() {
     let restored = again.view_chapter(1).unwrap();
     assert!((restored.height - measured.height).abs() < 0.01);
     assert!(!restored.estimated);
-    assert_eq!(again.view_metrics().unwrap().measured, 1);
+    assert!(!again.view_estimate(1).unwrap().estimated);
 
     // 键不匹配：不部分应用。
     let mut other = Engine::open(txt(), "demo.txt").unwrap();

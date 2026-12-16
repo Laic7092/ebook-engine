@@ -14,9 +14,10 @@ use ebook_format::txt::{StreamBook, TxtReader};
 use ebook_format::{Book, ChapterAnchor, FormatError, LinkTarget, TocEntry};
 use std::sync::Arc;
 
+use crate::search::{SearchCache, SearchOptions, SearchText};
 use ebook_ir::{
-    codec, Anchor, EdgesF, FontId, GlyphBitmap, ImageData, ImageId, LayoutResult, Location, NodeId,
-    PointF, RectF, Resources, Rgba8, SizeF, Store, StyledDoc, Surface, IR_VERSION, NS_LAYOUT,
+    codec, Anchor, FontId, GlyphBitmap, ImageData, ImageId, LayoutResult, Location, NodeId, PointF,
+    RectF, Resources, Rgba8, SizeF, Store, StyledDoc, Surface, IR_VERSION, NS_LAYOUT,
 };
 use ebook_layout::{
     BlockWindow, BreakCache, Layout, LayoutEnv, LayoutOptions, NoImageSizes, PageConstraint,
@@ -24,14 +25,13 @@ use ebook_layout::{
 };
 use ebook_raster::{RgbaSurface, Tone};
 use ebook_render::{ScaledSurface, WindowOptions};
-use ebook_search::{SearchCache, SearchOptions, SearchText};
 
 use crate::heights::{estimate_height, index_key, HeightIndex};
 use crate::tile_cache::{self, Key as TileKey, TileCache};
 use crate::types::{
     clamp_scale, Bitmap, EngineError, Limits, Locator, LocatorRange, MemoryUsage, PageBox,
     SearchHit, SearchResults, SelectionResult, SelectionSegment, Style, Tile, ViewChapter, ViewHit,
-    ViewMetrics, ViewPos, ViewSelection, Viewport,
+    ViewPos, ViewSelection, Viewport,
 };
 
 /// 像素的字节视图：`Rgba8` 是 `repr(C)` 的四个 `u8`。
@@ -356,8 +356,8 @@ fn layout_key(
         ^ ((IR_VERSION.major as u32) << 16)
         ^ ((IR_VERSION.minor as u32) << 24)
         ^ profile.wrapping_mul(0x9e37_79b1);
-    let key = ebook_cache::fingerprint_with_fonts(doc, fonts, c, policy);
-    ebook_ir::namespace(NS_LAYOUT, key.value())
+    let key = crate::fingerprint::fingerprint_with_fonts(doc, fonts, c, policy);
+    ebook_ir::namespace(NS_LAYOUT, key)
 }
 
 /// 首屏前缀的持久化键：整章键再混进「这一屏要多高」（按 64 px 分档）。
@@ -515,14 +515,13 @@ impl Backend {
 
 /// 一本书的会话：书目、字体、最近一次排版、图片缓存。
 pub struct Engine {
-    // 字段顺序即析构顺序：`backend` 借用了 `bytes`，必须先释放。
+    // 字段顺序即析构顺序：`backend` 借用了 `_bytes`，必须先释放。
     backend: Backend,
     /// `EpubReader<'static>` 的借用来源。
     ///
     /// 堆上的字节不会因为 `Box` 本身搬家而移动，所以这里拿到的 `'static`
     /// 切片在 `Engine` 存活期间始终有效；析构顺序见上面的注释。
-    bytes: Box<[u8]>,
-    name: String,
+    _bytes: Box<[u8]>,
     /// 书内容指纹：高度索引跨会话复用的键。扫首尾各 8KB，不哈希整本书。
     fingerprint: u64,
     font: Option<FontBook>,
@@ -588,33 +587,7 @@ impl Engine {
         };
         let fingerprint = fingerprint_of(&boxed, name);
 
-        Ok(Self {
-            backend,
-            bytes: boxed,
-            name: name.to_string(),
-            fingerprint,
-            font: None,
-            last: None,
-            chapters: Vec::new(),
-            flow: None,
-            last_error: None,
-            font_error: None,
-            images: ImageCache::default(),
-            limits: Limits::default(),
-            font_rev: 0,
-            break_cache: BreakCache::new(),
-            break_rev: 0,
-            break_inputs: None,
-            search_cache: SearchCache::new(SEARCH_CACHE_BYTES),
-            tile: None,
-            tiles: TileCache::new(),
-            scratch: Vec::new(),
-            store_buf: Vec::new(),
-            tile_reuse: true,
-            store: None,
-            store_hits: 0,
-            store_misses: 0,
-        })
+        Ok(Self::assemble(backend, boxed, fingerprint))
     }
 
     /// 新建一本空的书。章节由宿主用 [`Engine::append_chapter`] 推入；
@@ -622,10 +595,13 @@ impl Engine {
     pub fn new_book(title: &str) -> Self {
         let stream = StreamBook::new(title);
         let fingerprint = stream.fingerprint();
+        Self::assemble(Backend::Stream(stream), Box::default(), fingerprint)
+    }
+
+    fn assemble(backend: Backend, bytes: Box<[u8]>, fingerprint: u64) -> Self {
         Self {
-            backend: Backend::Stream(stream),
-            bytes: Box::default(),
-            name: title.to_string(),
+            backend,
+            _bytes: bytes,
             fingerprint,
             font: None,
             last: None,
@@ -811,15 +787,6 @@ impl Engine {
 
     pub fn limits(&self) -> Limits {
         self.limits
-    }
-
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// 书的原始字节（宿主可能要算 hash 或取封面）。
-    pub fn source(&self) -> &[u8] {
-        &self.bytes
     }
 
     pub fn book(&self) -> &Book {
@@ -1169,11 +1136,6 @@ impl Engine {
         })
     }
 
-    /// 前段缓存的命中/未命中次数。宿主可以据此观察「换页高」有没有真的省下断行。
-    pub fn layout_cache_stats(&self) -> (u64, u64) {
-        (self.break_cache.hits(), self.break_cache.misses())
-    }
-
     /// 接上宿主的持久化存储（整章 IR + 字形位图）。`None` 关闭。
     ///
     /// 内核不做 I/O；这里只是传一个「u64 键 → 字节」的实现。键里已经包含
@@ -1208,18 +1170,6 @@ impl Engine {
     /// 字形位图由 `FontBook` 内部记账，解析结果见 [`Engine::doc_store_stats`]。
     pub fn store_stats(&self) -> (u64, u64) {
         (self.store_hits, self.store_misses)
-    }
-
-    /// 当前 `last` 里的 flow IR 是整章吗（`false` = 还没排过整章）。
-    ///
-    /// `view_tile` 的首屏可能只排了前缀，但前缀放在独立的 `tile` 槽里，
-    /// 不会顶替 `last`：`blocks()`、命中、选区看到的永远是整章或上一章。
-    pub fn view_complete(&self) -> bool {
-        // 有前缀在用，就说明当前屏不是整章（`tile` 只服务正在画的这一章）。
-        if self.tile.as_ref().is_some_and(|tile| !tile.full()) {
-            return false;
-        }
-        self.last.as_ref().is_some_and(|last| last.full())
     }
 
     /// 当前缓存的近似内存占用。用于宿主内存警告时的决策，不要求逐字节精确。
@@ -1403,24 +1353,6 @@ impl Engine {
         Ok(out)
     }
 
-    /// 全书章节表，但不排版：未实测的章用估计高度。
-    pub fn view_chapters_estimated(&mut self) -> Result<Vec<ViewChapter>, EngineError> {
-        self.view_check()?;
-        let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
-        Ok((0..flow.count()).map(|index| flow.chapter(index)).collect())
-    }
-
-    /// 高度索引的当前状态：估计总高、已实测章数、总章数。
-    pub fn view_metrics(&mut self) -> Result<ViewMetrics, EngineError> {
-        self.view_check()?;
-        let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
-        Ok(ViewMetrics {
-            total_estimate: flow.heights.total(),
-            measured: flow.heights.measured_count() as u32,
-            count: flow.count() as u32,
-        })
-    }
-
     /// 全书估计总高（滚动条 contentSize）。**不排整本书**。
     pub fn view_total_estimate(&mut self) -> Result<f32, EngineError> {
         self.view_check()?;
@@ -1524,14 +1456,6 @@ impl Engine {
         })
     }
 
-    /// 位置 → 估计全书偏移。只给滚动条/进度条，不参与内容定位。
-    pub fn view_offset(&mut self, pos: ViewPos) -> Result<f32, EngineError> {
-        let pos = self.view_normalize(pos)?;
-        self.view_check()?;
-        let flow = self.flow.as_ref().ok_or(EngineError::NoFlow)?;
-        Ok(flow.heights.top(pos.spine as usize) + pos.y)
-    }
-
     /// 估计全书偏移 → 位置。只给滚动条拖拽；未实测的章用估计值。
     pub fn view_pos_at_offset(&mut self, offset: f32) -> Result<ViewPos, EngineError> {
         self.view_check()?;
@@ -1595,76 +1519,16 @@ impl Engine {
         Ok(segments)
     }
 
-    /// 位置 + 视口内点 → 原文位置。`viewport_y` 以视口顶边为 0。
-    pub fn view_hit(
+    /// 视口内一点落到哪一章哪一段，并让那一章的排版就绪。
+    ///
+    /// 闭包拿到 (spine, local_y, layout)：local_y 是点在章内流坐标里的位置。
+    /// 闭包返回后把排版放回原来的槽位（last 或首屏前缀 tile）。
+    fn with_view_point<T>(
         &mut self,
         pos: ViewPos,
-        x: f32,
         viewport_y: f32,
-    ) -> Result<Option<ViewHit>, EngineError> {
-        let (viewport, style) = self.view_config()?;
-        let height = viewport.height;
-        let segments = self.view_window(pos, height)?;
-        let viewport_y = if viewport_y.is_finite() {
-            viewport_y.max(0.0)
-        } else {
-            0.0
-        };
-        let Some(segment) = segments.iter().find(|segment| {
-            viewport_y >= segment.dst_y && viewport_y < segment.dst_y + segment.height
-        }) else {
-            return Ok(None);
-        };
-        let local_y = segment.src_y + (viewport_y - segment.dst_y);
-        // 只排到命中点所在的行：首屏刚上屏就点一下，不该为整章排版付钱。
-        // 前缀够用就用前缀，不够时 `focus_tile` 会退回整章。
-        let slot = self.focus_tile(segment.spine, viewport, style, local_y + 1.0)?;
-        let layout = match slot {
-            TileSlot::Full => self.last.take(),
-            TileSlot::Tile => self.tile.take(),
-        }
-        .ok_or(EngineError::NoLayout)?;
-        let hit = Reader::new(&layout.ir).hit_flow(PointF::new(x, local_y));
-        let line_y = hit
-            .as_ref()
-            .and_then(|hit| line_y_of(&layout.ir, 0, hit.line))
-            .unwrap_or(local_y);
-        let locator = hit.as_ref().and_then(|hit| {
-            locator_in(
-                &layout,
-                Location {
-                    page: 0,
-                    line: hit.line,
-                    byte: hit.byte,
-                },
-            )
-        });
-        match slot {
-            TileSlot::Full => self.last = Some(layout),
-            TileSlot::Tile => self.tile = Some(layout),
-        }
-        let Some(hit) = hit else {
-            return Ok(None);
-        };
-        let Some(locator) = locator else {
-            return Ok(None);
-        };
-        Ok(Some(ViewHit {
-            spine: segment.spine as u32,
-            line: hit.line,
-            byte: hit.byte,
-            y: line_y,
-            locator,
-        }))
-    }
-
-    /// 位置 + 视口内点 → 链接地址。分页/滚动共用。
-    pub fn view_link_at(
-        &mut self,
-        pos: ViewPos,
-        x: f32,
-        viewport_y: f32,
-    ) -> Result<Option<String>, EngineError> {
+        f: impl FnOnce(usize, f32, &LastLayout) -> T,
+    ) -> Result<Option<T>, EngineError> {
         let (viewport, style) = self.view_config()?;
         let segments = self.view_window(pos, viewport.height)?;
         let viewport_y = if viewport_y.is_finite() {
@@ -1684,14 +1548,56 @@ impl Engine {
             TileSlot::Tile => self.tile.take(),
         }
         .ok_or(EngineError::NoLayout)?;
-        let href = Reader::new(&layout.ir)
-            .link_at_flow(PointF::new(x, local_y))
-            .map(str::to_string);
+        let out = f(segment.spine, local_y, &layout);
         match slot {
             TileSlot::Full => self.last = Some(layout),
             TileSlot::Tile => self.tile = Some(layout),
         }
-        Ok(href)
+        Ok(Some(out))
+    }
+
+    /// 位置 + 视口内点 → 原文位置。视口内点以视口顶边为 0。
+    pub fn view_hit(
+        &mut self,
+        pos: ViewPos,
+        x: f32,
+        viewport_y: f32,
+    ) -> Result<Option<ViewHit>, EngineError> {
+        let hit = self.with_view_point(pos, viewport_y, |spine, local_y, layout| {
+            let hit = Reader::new(&layout.ir).hit_flow(PointF::new(x, local_y))?;
+            let line_y = line_y_of(&layout.ir, 0, hit.line).unwrap_or(local_y);
+            let locator = locator_in(
+                layout,
+                Location {
+                    page: 0,
+                    line: hit.line,
+                    byte: hit.byte,
+                },
+            )?;
+            Some(ViewHit {
+                spine: spine as u32,
+                line: hit.line,
+                byte: hit.byte,
+                y: line_y,
+                locator,
+            })
+        })?;
+        Ok(hit.flatten())
+    }
+
+    /// 位置 + 视口内点 → 链接地址。分页/滚动共用。
+    pub fn view_link_at(
+        &mut self,
+        pos: ViewPos,
+        x: f32,
+        viewport_y: f32,
+    ) -> Result<Option<String>, EngineError> {
+        let href = self.with_view_point(pos, viewport_y, |_, local_y, layout| {
+            Reader::new(&layout.ir)
+                .link_at_flow(PointF::new(x, local_y))
+                .map(str::to_string)
+        })?;
+        Ok(href.flatten())
     }
 
     /// 稳定 locator → 当前排版里的行/字节位置。显式带 `spine`，不读 `last`。
@@ -1995,7 +1901,7 @@ impl Engine {
     ///
     /// 像素是复制出来的一份。滚动时每一帧都调它，等于每帧多拷一遍整屏
     /// （1.5 MB 起步）；宿主能直接用引擎持有的那块缓冲就改用
-    /// [`Engine::view_tile_view`]，要自己给画布就改用 [`Engine::view_tile_into`]。
+    /// [`Engine::view_tile_view`]。
     #[allow(clippy::too_many_arguments)]
     pub fn view_tile(
         &mut self,
@@ -2037,50 +1943,6 @@ impl Engine {
                 height: tile.height,
                 rgba: tile.rgba.to_vec(),
             }))
-    }
-
-    /// 一屏在 `scale` 下占多少设备像素：`view_tile_into` 要的缓冲是
-    /// `width * height * 4` 字节。
-    pub fn view_tile_size(&self, height: f32, scale: f32) -> (u32, u32) {
-        let (viewport, _) = match self.view_config() {
-            Ok(config) => config,
-            Err(_) => (Viewport::new(0.0, height), Style::default()),
-        };
-        let scale = clamp_scale(scale);
-        let width = (viewport.width * scale).round().max(1.0) as u32;
-        let rows = (height * scale).round().max(1.0) as u32;
-        (width, rows)
-    }
-
-    /// 画一屏到宿主的画布（`view_tile_size` 给的尺寸，`width * height * 4` 字节）。
-    ///
-    /// 省掉的是每帧一次整屏分配和一次整屏拷贝；像素与 [`Engine::view_tile`]
-    /// 逐字节相同。返回 `false` 表示这一帧被取消了（`opts.cancel`），画布内容
-    /// 未定义。
-    #[allow(clippy::too_many_arguments)]
-    pub fn view_tile_into(
-        &mut self,
-        pos: ViewPos,
-        height: f32,
-        scale: f32,
-        ink: u32,
-        paper: u32,
-        bold: bool,
-        opts: WindowOptions<'_>,
-        canvas: &mut [u8],
-    ) -> Result<bool, EngineError> {
-        let Some(tile) = self.view_tile_view(pos, height, scale, ink, paper, bold, opts)? else {
-            return Ok(false);
-        };
-        if canvas.len() < tile.rgba.len() {
-            return Err(EngineError::Render(format!(
-                "flow tile needs {} bytes, canvas has {}",
-                tile.rgba.len(),
-                canvas.len()
-            )));
-        }
-        canvas[..tile.rgba.len()].copy_from_slice(tile.rgba);
-        Ok(true)
     }
 
     /// 画一屏，像素借给调用方：**零拷贝**，缓冲由引擎持有，下一次画同一块
@@ -2371,11 +2233,6 @@ impl Engine {
         Ok(warmed)
     }
 
-    /// flow 配置是否还在（字体换过之后会自动退回估计值，不会丢弃配置）。
-    pub fn has_flow(&self) -> bool {
-        self.flow.is_some()
-    }
-
     /// 归到合法章内，并把顶边对齐设备像素，让相邻瓦片的字形相位相同。
     fn view_snap(&mut self, pos: ViewPos, scale: f32) -> Result<ViewPos, EngineError> {
         let pos = self.view_normalize(pos)?;
@@ -2532,14 +2389,14 @@ impl Engine {
     ///
     /// 索引按章缓存，`(spine, rev)` 是键：流式书 `replace_chapter` 后只失效
     /// 那一章。解析失败的章计入 `skipped`，不中断其余章。`max_hits == 0`
-    /// 时用 `ebook_search::DEFAULT_MAX_HITS`。
+    /// 时用 `crate::search::DEFAULT_MAX_HITS`。
     ///
     /// 命中是 `LocatorRange`，和字号、页高、滚动位置无关；宿主对目标章调用
     /// [`Engine::view_begin`] + [`Engine::view_locate`] 换算行/字节。
     pub fn search(&mut self, query: &str, max_hits: u32) -> SearchResults {
         let count = self.chapter_count();
         let max_hits = if max_hits == 0 {
-            ebook_search::DEFAULT_MAX_HITS
+            crate::search::DEFAULT_MAX_HITS
         } else {
             max_hits
         };
@@ -3107,15 +2964,6 @@ impl ImageCache {
 }
 
 /// 四边内边距的便捷构造。
-pub fn insets(top: f32, right: f32, bottom: f32, left: f32) -> EdgesF {
-    EdgesF {
-        top,
-        right,
-        bottom,
-        left,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3129,7 +2977,7 @@ mod tests {
             measurer: &StubMeasurer,
             resources: &NoImageSizes,
         };
-        let constraint = PageConstraint::new(400.0, 700.0).with_margin(EdgesF::all(8.0));
+        let constraint = PageConstraint::new(400.0, 700.0).with_margin(ebook_ir::EdgesF::all(8.0));
         let ir = Layout::new().layout(&built.doc, &env, &constraint);
         LastLayout {
             spine: 0,

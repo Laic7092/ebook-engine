@@ -104,8 +104,8 @@ op 坐标是**排版流坐标**，不是页面内坐标。`Page.origin` 表示�
 | 契约 | IR 2.0：章内连续流 + 页切点（`content_height` / `PageShift` / `pages_truncated`）、`Glyph.ch`、`Op::Link`、`GlyphRun.weight/style/underline`、`Issue`/`IssueCode`、`LayoutResult.truncated`、`LayoutStats`、`LayoutResult.blocks` |
 | 限额 | `Limits` 六个字段（节点/深度/文本字节/页数/行数/图片像素），超限返回合法截断 IR |
 | 交互 | `Reader`（命中、锚点、进度、链接、夹取）、`Selection`/`SelectionRect`（分页矩形与原文）、wasm 侧 JSON 查询 |
-| 搜索 | `ebook-search`：文本节点拼接、块边界、空白折叠、Unicode 小写、英文/数字词边界；按章 `(spine, rev)` 缓存。`Engine::search` 扫全书，返回与排版无关的 `LocatorRange`，排版后用 `view_locate` 换行/字节；Web 搜索面板、C ABI `Request::Search` |
-| 缓存 | `ebook-cache`：输入指纹为键的有界 LRU，命中/未命中/淘汰统计 |
+| 搜索 | `ebook-reader` 内置全文索引：文本节点拼接、块边界、空白折叠、Unicode 小写、英文/数字词边界；按章 `(spine, rev)` 缓存。`Engine::search` 扫全书，返回与排版无关的 `LocatorRange`，排版后用 `view_locate` 换行/字节；Web 搜索面板与 Rust 面使用 |
+| 缓存 | `ebook-reader` 内部：排版输入指纹（`src/fingerprint.rs`）作持久化存储键；整章 IR 缓存、断行缓存、高度索引各一层 |
 | 并发 | `Layout::layout_parallel`：一次调用内的 `thread::scope`，输出与串行逐字节相同；wasm 走串行 |
 | 渲染 | RGBA8 整数光栅（tone/线性光、嵌套裁剪、双线性图片、PNG+JPEG 图片）、同色字形批处理（可选，`Surface::finish` 收尾）、SVG 预览导出（CLI）、Canvas2D 阅读器（只搬位图） |
 
@@ -172,9 +172,8 @@ eb_plain_close(book);
 书里显式写的链接色、强调色保留。出图先写临时文件再 `rename`，宿主按「文件存在」
 判断可用不会读到半张位图。
 
-两个面共用同一个不透明句柄 `EbEngine *`：`eb_open` / `eb_request`（postcard
-请求响应，适合 cgo / Swift）与 `eb_plain_*`（标量 + 字符串 + 结构体，适合只能
-拿 `Pointer` 的宿主）。像素是 `EQP1` 文件（`"EQP1" | u32 w | u32 h | RGBA8`），
+唯一入口是不透明句柄 `EbEngine *` 上的 `eb_plain_*`（标量 + 字符串 + 结构体），
+适合 cgo / Swift / JNI / 只能拿 `Pointer` 的宿主。像素是 `EQP1` 文件（`"EQP1" | u32 w | u32 h | RGBA8`），
 也可以走 `_bytes` 直接拿内存；连续流用 `eb_plain_view_begin`，位置是
 `EbViewPos { spine, y }`，一屏用 `eb_plain_view_tile`（或 `_tile_bytes`）取。
 流瓦片可以分两次画：`skip_images = 1` 先只画字（几毫秒上屏），图在后台解好后
@@ -205,7 +204,7 @@ eb_plain_close(book);
 | 格式 fuzz | `cargo test -p ebook-format --test fuzz_like` | 真实样书 1000 次确定性变异（截断/翻字节/搬块/插入/抹零），`open` 与 `chapter` 都不 panic。 |
 | 光栅 fuzz | `cargo test -p ebook-raster --test fuzz` | 1000 页随机 rect/glyph/image/嵌套 clip：不越界、两次渲染逐像素相同、alpha 不变。 |
 | 限额 | `cargo test -p ebook-layout --test limits` | 每个 `Limits` 字段的 0=默认 / 恰好等于 / 超一，截断结果仍是合法 IR。 |
-| 缓存 | `cargo test -p ebook-cache` | 指纹覆盖每个样式字段、字体与约束；LRU 命中/淘汰；并行结果与串行逐字节相同。 |
+| 缓存 | `cargo test -p ebook-reader` | 输入指纹覆盖样式字段、字体与约束；跨章缓存/高度索引与持久化缝。 |
 
 `DisplayList` 里禁止 `HashMap` / `HashSet`。遍历顺序决定字节流，序列化必须确定。
 

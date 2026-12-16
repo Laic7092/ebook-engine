@@ -109,16 +109,6 @@ version = "0.15.1"
 dependencies = [
  "ebook-format",
  "ebook-reader",
- "postcard",
- "serde",
-]
-
-[[package]]
-name = "ebook-cache"
-version = "0.15.1"
-dependencies = [
- "ebook-ir",
- "ebook-layout",
 ]
 
 [[package]]
@@ -192,25 +182,16 @@ dependencies = [
 name = "ebook-reader"
 version = "0.15.1"
 dependencies = [
- "ebook-cache",
  "ebook-font",
  "ebook-format",
  "ebook-ir",
  "ebook-layout",
  "ebook-raster",
  "ebook-render",
- "ebook-search",
 ]
 
 [[package]]
 name = "ebook-render"
-version = "0.15.1"
-dependencies = [
- "ebook-ir",
-]
-
-[[package]]
-name = "ebook-search"
 version = "0.15.1"
 dependencies = [
  "ebook-ir",
@@ -224,8 +205,6 @@ dependencies = [
  "ebook-ir",
  "ebook-layout",
  "ebook-reader",
- "postcard",
- "serde",
  "wasm-bindgen",
 ]
 

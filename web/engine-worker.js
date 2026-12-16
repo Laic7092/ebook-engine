@@ -10,7 +10,6 @@
 import init, {
   eb_base_font_size,
   eb_font,
-  eb_font_count,
   eb_font_error,
   eb_font_face,
   eb_font_face_count,
@@ -42,13 +41,11 @@ import init, {
 } from "./pkg/ebook_web.js";
 import {
   decodeLink,
-  decodeProgress,
   decodeResolvedLink,
   decodeSearch,
   decodeSelection,
   decodeToc,
 } from "./decode.js";
-import { fingerprint } from "./text.js";
 
 let ready = null;
 
@@ -185,22 +182,9 @@ const handlers = {
   fontFaces() {
     return { value: loadEmbeddedFaces() };
   },
-  fontFace(msg) {
-    const id = eb_font_face(msg.index);
-    return { value: id === 0xffffffff ? null : id, error: eb_font_error() };
-  },
   fontReset() {
     eb_font_reset();
     return { value: true };
-  },
-  fontCount() {
-    return { value: eb_font_count() };
-  },
-  fontFaceCount() {
-    return { value: eb_font_face_count() };
-  },
-  fontError() {
-    return { value: eb_font_error() };
   },
   layout(msg) {
     const value = layout(msg);
@@ -208,10 +192,6 @@ const handlers = {
   },
   contentHeight() {
     return { value: chapterHeight };
-  },
-  pageMeta() {
-    const value = rememberPages(readPages(eb_view_page_meta(activeSpine)));
-    return { value, transfer: [value.values.buffer] };
   },
   bitmap,
   hit(msg) {
@@ -248,10 +228,6 @@ const handlers = {
   linkAt(msg) {
     const y = pageStarts[msg.page] || 0;
     return { value: decodeLink(eb_view_link_at(activeSpine, y, msg.x, msg.y)) };
-  },
-  progress(msg) {
-    const y = pageStarts[msg.page] || 0;
-    return { value: decodeProgress({ progress: eb_view_progress(activeSpine, y) }) };
   },
   toc() {
     return { value: decodeToc(eb_toc()) };
@@ -351,12 +327,6 @@ const handlers = {
   },
   resolveLink(msg) {
     return { value: decodeResolvedLink(eb_view_resolve_link(activeSpine, msg.href)) };
-  },
-  lastError() {
-    return { value: eb_last_error() };
-  },
-  fingerprint(msg) {
-    return { value: fingerprint(bytesOf(msg.bytes), msg.name || "") };
   },
 };
 
