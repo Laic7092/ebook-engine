@@ -123,7 +123,7 @@ export function createEngine(options = {}) {
     ready() {
       return send("ready", {});
     },
-    /** 开书。位图/字体也都发生在这里，返回书的元数据。 */
+    /** 开书；返回书目元数据、基准字号和内嵌字体统计。 */
     open({ kind = "epub", bytes, text, name, loadEmbedded = false } = {}) {
       if (kind === "txt") {
         return send("open", { kind, text: text || "", name, loadEmbedded });
@@ -133,29 +133,26 @@ export function createEngine(options = {}) {
       const data = toBytes(bytes).slice();
       return send("open", { kind, bytes: data, loadEmbedded }, [data.buffer]);
     },
-    font(bytes) {
-      // 字体只管注册，调用方可能还要写缓存，所以不 transfer（克隆会复制）。
-      return send("font", { bytes: toBytes(bytes) });
+    fontFaceBytes(index) {
+      return send("fontFaceBytes", { index });
     },
-    /** 注册书里内嵌的全部字体，返回 `{loaded, error}`。 */
-    fontFaces() {
-      return send("fontFaces", {});
-    },
-    fontReset() {
-      return send("fontReset", {});
-    },
+    /** 排版一章：返回 `{pages: {count, values}, ir, fonts}`。 */
     layout(params) {
-      return send("layout", params).then(pages);
+      return send("layout", params).then((value) => ({
+        ...value,
+        pages: pages(value && value.pages),
+      }));
     },
     contentHeight() {
       return send("contentHeight", {});
     },
-    /**
-     * 整页位图。返回 `ImageData`（无 `ImageData` 的环境退化成同形状对象），
-     * 页号越界/未排版时为 `null`。
-     */
-    async bitmap(page, dpr, ink = 0, paper = 0, bold = false) {
-      return image(await send("bitmap", { page, dpr, ink, paper, bold }));
+    /** 一章的完整 layout IR `{ir, fonts}`，连续流按需取瓦片时用。 */
+    viewIR(spine) {
+      return send("viewIR", { spine });
+    },
+    /** 一章里一张图的像素（`ImageData`）。 */
+    async viewImage(spine, id) {
+      return image(await send("viewImage", { spine, imageId: id }));
     },
     /** 建立连续流会话；返回章数。参数与 `layout` 同形。 */
     viewBegin(params) {
@@ -171,12 +168,6 @@ export function createEngine(options = {}) {
     },
     viewProgress(spine, y) {
       return send("viewProgress", { spine, y });
-    },
-    /** 连续流一屏：返回 `ImageData`，与 `bitmap` 同形。 */
-    async viewTile(spine, y, height, dpr, ink = 0, paper = 0, bold = false) {
-      return image(
-        await send("viewTile", { spine, y, height, dpr, ink, paper, bold }),
-      );
     },
     viewHit(spine, y, x, viewportY) {
       return send("viewHit", { spine, y, x, viewportY });
@@ -201,9 +192,6 @@ export function createEngine(options = {}) {
     },
     viewAnchor(spine, fragment) {
       return send("viewAnchor", { spine, fragment });
-    },
-    viewPrefetch(spine, y, height, dpr) {
-      return send("viewPrefetch", { spine, y, height, dpr });
     },
     hit(page, x, y) {
       return send("hit", { page, x, y });

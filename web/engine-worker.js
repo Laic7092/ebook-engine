@@ -1,36 +1,30 @@
-// 引擎 worker：整个 wasm 实例（一个 `ebook_reader::Engine`）只活在这个线程里。
+// 引擎 worker：wasm 实例（一个 `ebook_reader::Engine`）活在这个线程里。
 //
-// 主线程不 import wasm 了：开书、注册字体、排版、整页光栅、命中/选区/链接
-// 查询都在这里完成，回去的只有页元数据、位图和已经校验过的对象。这样开书
-// 只解析一次、字体只注册一次，切章时主线程没有解析/排版/光栅的长任务。
-//
-// 消息按到达顺序串行处理（`chain`）：排版和取位图之间不会插进别的请求，
-// 否则位图可能读到上一章的排版状态。
+// 新路径只做 layout：字体度量由 `browserFont` 在运行时用 Canvas/OffscreenCanvas
+// 从浏览器自带字体测量出来喂给 wasm；主线程从 IR 直接用 Canvas2D 画字。
+// 这里不再注册字体文件、不再光栅化位图。
 
 import init, {
   eb_base_font_size,
-  eb_font,
-  eb_font_error,
-  eb_font_face,
+  eb_font_face_bytes,
   eb_font_face_count,
-  eb_font_reset,
+  eb_font_face_meta,
   eb_view_advance,
   eb_view_anchor,
   eb_view_begin,
-  eb_view_bitmap,
   eb_view_chapter,
   eb_view_fragment_line,
   eb_view_hit,
+  eb_view_image,
+  eb_view_ir,
   eb_view_line,
   eb_view_link_at,
   eb_view_normalize,
   eb_view_page_meta,
   eb_view_pos_at_offset,
-  eb_view_prefetch,
   eb_view_progress,
   eb_view_resolve_link,
   eb_view_selection,
-  eb_view_tile,
   eb_view_total_estimate,
   eb_last_error,
   eb_open,
@@ -46,6 +40,9 @@ import {
   decodeSelection,
   decodeToc,
 } from "./decode.js";
+import { installBrowserFont } from "./browser-font.js";
+
+installBrowserFont();
 
 let ready = null;
 
@@ -54,20 +51,6 @@ function ensure() {
     ready = init();
   }
   return ready;
-}
-
-function loadEmbeddedFaces() {
-  const count = eb_font_face_count();
-  let loaded = 0;
-  let error = "";
-  for (let index = 0; index < count; index += 1) {
-    if (eb_font_face(index) === 0xffffffff) {
-      error = eb_font_error() || error;
-      continue;
-    }
-    loaded += 1;
-  }
-  return { loaded, error };
 }
 
 function bytesOf(value) {
@@ -83,13 +66,40 @@ function bytesOf(value) {
   return new Uint8Array(value.buffer || value, value.byteOffset || 0, value.byteLength);
 }
 
-// 分页是 `(spine, y)` 的投影：worker 记住当前章和每页起点，旧的分页 UI
-// 仍然只看到页号/页内坐标。
+// 把 EPUB 内嵌字体注册进 Worker 的字体集，让 OffscreenCanvas 的 measureText
+// 与主线程 document.fonts 使用同一套字体。系统字体书 `count == 0`，无事发生。
+async function registerWorkerFontFaces() {
+  const count = eb_font_face_count();
+  let loaded = 0;
+  let error = "";
+  if (!count || typeof FontFace !== "function" || !self.fonts) {
+    return { loaded, error };
+  }
+  for (let index = 0; index < count; index += 1) {
+    try {
+      const meta = JSON.parse(eb_font_face_meta(index) || "null");
+      if (!meta) continue;
+      const bytes = eb_font_face_bytes(index);
+      if (!bytes || !bytes.length) continue;
+      const face = new FontFace(meta.family, bytes, {
+        weight: String(meta.weight || 400),
+        style: meta.style || "normal",
+      });
+      await face.load();
+      self.fonts.add(face);
+      loaded += 1;
+    } catch (err) {
+      error = String((err && err.message) || err || "字体加载失败");
+    }
+  }
+  return { loaded, error };
+}
+
+// 分页是 `(spine, y)` 的投影：worker 记住当前章和每页起点。
 let activeSpine = 0;
 let chapterHeight = 0;
 let pageStarts = [0];
 
-/** 页元数据：`[count] + 每页 10 个 f32`（`start` 在第一个）。 */
 function readPages(buffer) {
   const bytes = new Uint8Array(buffer);
   if (bytes.length < 4) {
@@ -116,27 +126,23 @@ function rememberPages(meta) {
   return meta;
 }
 
-function layout(params) {
+function layoutChapter(params) {
   activeSpine = params.spine;
   const chapter = JSON.parse(eb_view_chapter(params.spine));
   if (!chapter || chapter.ok === false) {
     throw new Error(chapter && chapter.error ? chapter.error : "排版失败");
   }
   chapterHeight = Number(chapter.height) || 0;
-  return rememberPages(readPages(eb_view_page_meta(params.spine)));
+  const pages = rememberPages(readPages(eb_view_page_meta(params.spine)));
+  const payload = JSON.parse(eb_view_ir(params.spine));
+  if (!payload || !payload.ir) {
+    throw new Error("排版结果读取失败");
+  }
+  return { pages, ir: payload.ir, fonts: payload.fonts || [] };
 }
 
-/** 整页 RGBA：把引擎返回的那一块原样 `transfer` 回主线程。 */
-function bitmap(msg) {
-  const bytes = eb_view_bitmap(
-    activeSpine,
-    msg.page,
-    msg.dpr,
-    msg.ink || 0,
-    msg.paper || 0,
-    Boolean(msg.bold),
-  );
-  if (!bytes || bytes.length < 8) {
+function transferableBytes(bytes) {
+  if (!bytes || !bytes.length) {
     return { value: null };
   }
   if (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
@@ -151,7 +157,7 @@ const handlers = {
   ready() {
     return { value: true };
   },
-  open(msg) {
+  async open(msg) {
     const info =
       msg.kind === "txt"
         ? eb_open_text(msg.text || "", msg.name || "untitled.txt")
@@ -160,10 +166,7 @@ const handlers = {
     if (book.error) {
       throw new Error(book.error);
     }
-    let faces = { loaded: 0, error: "" };
-    if (msg.loadEmbedded) {
-      faces = loadEmbeddedFaces();
-    }
+    const faces = await registerWorkerFontFaces();
     return {
       value: {
         book,
@@ -172,28 +175,27 @@ const handlers = {
       },
     };
   },
-  font(msg) {
-    const id = eb_font(bytesOf(msg.bytes));
-    if (id === 0xffffffff) {
-      throw new Error(eb_font_error() || "字体无法解析");
-    }
-    return { value: id };
-  },
-  fontFaces() {
-    return { value: loadEmbeddedFaces() };
-  },
-  fontReset() {
-    eb_font_reset();
-    return { value: true };
-  },
   layout(msg) {
-    const value = layout(msg);
-    return { value, transfer: [value.values.buffer] };
+    const value = layoutChapter(msg);
+    return { value, transfer: [value.pages.values.buffer] };
   },
   contentHeight() {
     return { value: chapterHeight };
   },
-  bitmap,
+  viewIR(msg) {
+    activeSpine = msg.spine;
+    const payload = JSON.parse(eb_view_ir(msg.spine));
+    if (!payload || !payload.ir) {
+      throw new Error("排版结果读取失败");
+    }
+    return { value: payload };
+  },
+  viewImage(msg) {
+    return transferableBytes(eb_view_image(msg.spine, msg.imageId));
+  },
+  fontFaceBytes(msg) {
+    return transferableBytes(eb_font_face_bytes(msg.index));
+  },
   hit(msg) {
     const y = pageStarts[msg.page] || 0;
     const hit = JSON.parse(eb_view_hit(activeSpine, y, msg.x, msg.y));
@@ -275,25 +277,6 @@ const handlers = {
   viewProgress(msg) {
     return { value: eb_view_progress(msg.spine, msg.y) };
   },
-  viewTile(msg) {
-    const bytes = eb_view_tile(
-      msg.spine,
-      msg.y,
-      msg.height,
-      msg.dpr,
-      msg.ink || 0,
-      msg.paper || 0,
-      Boolean(msg.bold),
-    );
-    if (!bytes || !bytes.length) {
-      return { value: null };
-    }
-    if (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
-      return { value: bytes, transfer: [bytes.buffer] };
-    }
-    const copy = bytes.slice();
-    return { value: copy, transfer: [copy.buffer] };
-  },
   viewHit(msg) {
     return { value: JSON.parse(eb_view_hit(msg.spine, msg.y, msg.x, msg.viewportY)) };
   },
@@ -321,9 +304,6 @@ const handlers = {
   },
   viewAnchor(msg) {
     return { value: JSON.parse(eb_view_anchor(msg.spine, msg.fragment || "")) };
-  },
-  viewPrefetch(msg) {
-    return { value: eb_view_prefetch(msg.spine, msg.y, msg.height, msg.dpr) };
   },
   resolveLink(msg) {
     return { value: decodeResolvedLink(eb_view_resolve_link(activeSpine, msg.href)) };

@@ -139,6 +139,34 @@ pub fn eb_view_page_meta(spine: u32) -> Vec<u8> {
     crate::view_page_meta(spine)
 }
 
+/// 一章的 layout IR（JSON `{ir, fonts}`），给 Canvas2D 无光栅渲染器用。
+#[cfg(feature = "epub")]
+#[wasm_bindgen]
+pub fn eb_view_ir(spine: u32) -> String {
+    crate::view_ir_json(spine as usize)
+}
+
+/// 一章里一张图的 RGBA：`[w:u32, h:u32, rgba...]`。
+#[cfg(feature = "epub")]
+#[wasm_bindgen]
+pub fn eb_view_image(spine: u32, id: u16) -> Vec<u8> {
+    crate::view_image(spine, id)
+}
+
+/// 内嵌字体元数据 `{family,weight,style}` 或 `null`。
+#[cfg(feature = "epub")]
+#[wasm_bindgen]
+pub fn eb_font_face_meta(index: u32) -> String {
+    crate::font_face_meta_json(index as usize)
+}
+
+/// 内嵌字体的原始字节。
+#[cfg(feature = "epub")]
+#[wasm_bindgen]
+pub fn eb_font_face_bytes(index: u32) -> Vec<u8> {
+    crate::font_face_bytes(index as usize)
+}
+
 /// 一章里一页的 RGBA：8 字节头（w,h）+ 像素。
 #[cfg(feature = "epub")]
 #[wasm_bindgen]

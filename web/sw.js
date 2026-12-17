@@ -10,8 +10,7 @@
 
 // 发布时如果改了 app.js / reader.js 等未带哈希的文件，记得同时改 CACHE_NAME：
 // 这些资源是 cache-first，浏览器不会主动发现它们变了。
-const CACHE_NAME = "ebook-v19";
-const FONT_CACHE = "ebook-fonts-v1";
+const CACHE_NAME = "ebook-v20";
 const INDEX_URL = new URL("./index.html", self.location.href).href;
 const CORE = [
   "./index.html",
@@ -23,6 +22,8 @@ const CORE = [
   "./selection.js",
   "./engine-client.js",
   "./engine-worker.js",
+  "./browser-font.js",
+  "./layout-render.js",
   "./decode.js",
   "./encode.js",
   "./pkg/ebook_web.js",
@@ -31,10 +32,6 @@ const CORE = [
   "./icon-192.png",
   "./icon-512.png",
 ];
-// latin.ttf 有 760 KB，只有打开无内嵌字体的英文书才用得到；
-// 首次使用时由 fetch 的 cache-first 分支写入，不拖慢安装。
-// cjk 字体同理（首次约 5 MB woff2），由 reader.js / fetch 缓存。
-
 self.addEventListener("install", (event) => {
   event.waitUntil(
     (async () => {
@@ -68,10 +65,7 @@ self.addEventListener("activate", (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter(
-              (key) =>
-                key.startsWith("ebook-") && key !== CACHE_NAME && key !== FONT_CACHE,
-            )
+            .filter((key) => key.startsWith("ebook-") && key !== CACHE_NAME)
             .map((key) => caches.delete(key)),
         ),
       )

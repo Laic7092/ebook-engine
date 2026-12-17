@@ -21,7 +21,7 @@ use ebook_ir::{
 };
 use ebook_layout::{
     BlockWindow, BreakCache, Layout, LayoutEnv, LayoutOptions, NoImageSizes, PageConstraint,
-    Profile, Reader, StubMeasurer,
+    Profile, Reader, StubMeasurer, TextMeasurer,
 };
 use ebook_raster::{RgbaSurface, Tone};
 use ebook_render::{ScaledSurface, WindowOptions};
@@ -525,6 +525,9 @@ pub struct Engine {
     /// 书内容指纹：高度索引跨会话复用的键。扫首尾各 8KB，不哈希整本书。
     fingerprint: u64,
     font: Option<FontBook>,
+    /// 宿主注入的外部度量（web 端用浏览器 Canvas 字体度量）。存在时排版
+    /// 优先用它而不是 `FontBook`；native 仍然是 `FontBook` + 光栅。
+    measurer: Option<Box<dyn TextMeasurer + Send>>,
     last: Option<LastLayout>,
     /// 已经排过、暂时不在 `last` 里的章（flow 会话跨章用，LRU）。
     chapters: Vec<LastLayout>,
@@ -604,6 +607,7 @@ impl Engine {
             _bytes: bytes,
             fingerprint,
             font: None,
+            measurer: None,
             last: None,
             chapters: Vec::new(),
             flow: None,
@@ -1026,7 +1030,11 @@ impl Engine {
         // 所以窗口不落盘。
         let store_key = match (self.store.as_ref(), window) {
             (Some(_), None) => {
-                let fonts = self.font.as_ref().map(FontBook::fingerprint);
+                let fonts = self
+                    .font
+                    .as_ref()
+                    .map(FontBook::fingerprint)
+                    .or_else(|| self.measurer.as_ref().map(|_| self.font_rev as u64));
                 let base = layout_key(&doc, fonts, &constraint, style.profile());
                 Some(match budget {
                     None => (base, None),
@@ -1070,16 +1078,24 @@ impl Engine {
         let ir = match cached {
             Some(ir) => ir,
             None => {
-                // 拆借用：`env.measurer` 借的是 `self.font`，缓存借的是另一个字段。
+                // 拆借用：`env.measurer` 借的是 `self.font`/`self.measurer`，
+                // 缓存借的是另一个字段。
                 let Engine {
-                    font, break_cache, ..
+                    font,
+                    measurer,
+                    break_cache,
+                    ..
                 } = self;
-                let env = match font.as_ref() {
-                    Some(font) => LayoutEnv {
+                let env = match (measurer.as_deref(), font.as_ref()) {
+                    (Some(measurer), _) => LayoutEnv {
+                        measurer,
+                        resources: &NoImageSizes,
+                    },
+                    (None, Some(font)) => LayoutEnv {
                         measurer: font,
                         resources: &NoImageSizes,
                     },
-                    None => LayoutEnv {
+                    (None, None) => LayoutEnv {
                         measurer: &StubMeasurer,
                         resources: &NoImageSizes,
                     },
@@ -1218,6 +1234,29 @@ impl Engine {
         }
     }
 
+    /// 把当前排版结果（`spine` 章）交给调用方读取。适配层用来把 IR 序列化
+    /// 给宿主做无光栅渲染；和 `view_page_count` 一样会先把这一章排出来。
+    pub fn view_ir_with<T>(
+        &mut self,
+        spine: usize,
+        f: impl FnOnce(&LayoutResult) -> T,
+    ) -> Result<T, EngineError> {
+        let layout = self.take_chapter_layout(spine)?;
+        let value = f(&layout.ir);
+        self.put_chapter_layout(layout);
+        Ok(value)
+    }
+
+    /// 书里第 `index` 个内嵌字体的元数据和原始字节（给浏览器 `FontFace` 用）。
+    pub fn font_face_data(
+        &self,
+        index: usize,
+    ) -> Option<(String, u16, ebook_ir::FontStyle, Vec<u8>)> {
+        let face = self.backend.book().fonts().get(index)?;
+        let bytes = self.backend.font_bytes(index)?;
+        Some((face.family.clone(), face.weight, face.style, bytes))
+    }
+
     /// 一章的图片表。`image_id` 就是这里的下标；不读「上次排了哪章」。
     pub fn view_images(&mut self, spine: usize) -> Result<&[ebook_ir::ImageMeta], EngineError> {
         let (viewport, style) = self.view_config()?;
@@ -1259,6 +1298,15 @@ impl Engine {
         self.images
             .insert(src, 0, 0, decoded, self.limits.image_cache_bytes);
         Ok(hit)
+    }
+
+    /// 一章里一张图的像素（适配层给无光栅渲染器用）。
+    pub fn view_image_data(
+        &mut self,
+        spine: usize,
+        id: ImageId,
+    ) -> Result<Option<Arc<ImageData>>, EngineError> {
+        self.view_image_full(spine, id)
     }
 
     // ------------------------------------------------------- 连续滚动
@@ -2487,6 +2535,20 @@ impl Engine {
                 Err(error.to_string())
             }
         }
+    }
+
+    /// 注入外部排版度量实现（例如浏览器 Canvas 字体度量）。
+    ///
+    /// 有外部度量时 `FontBook` 只作为旧路径保留，排版走外部实现；变动会像
+    /// 换字体一样作废 IR/断行/高度缓存。native 默认不调用。
+    pub fn set_measurer(&mut self, measurer: Option<Box<dyn TextMeasurer + Send>>) {
+        self.measurer = measurer;
+        self.font_rev = self.font_rev.wrapping_add(1);
+        self.last = None;
+        self.tile = None;
+        self.chapters.clear();
+        self.break_cache.clear();
+        self.break_inputs = None;
     }
 
     /// 丢掉所有已注册字体，回到“没有字体”的排版状态。

@@ -29,8 +29,9 @@ pub fn font_error() -> String {
     with_engine(|engine| engine.font_error().unwrap_or("").to_string()).unwrap_or_default()
 }
 
-fn install(engine: Engine) -> String {
+fn install(mut engine: Engine) -> String {
     let json = book_json(engine.book());
+    crate::browser_font::install_measurer(&mut engine);
     *ENGINE.lock().unwrap() = Some(engine);
     json
 }
@@ -67,6 +68,28 @@ pub fn register_font(bytes: &[u8]) -> u32 {
 /// 丢掉全部已注册字体；下一次排版回到“系统无字体”的占位状态。
 pub fn reset_fonts() {
     with_engine_mut(Engine::reset_fonts);
+}
+
+/// 内嵌字体的元数据（不包含字节）：`{family,weight,style}`。
+pub fn font_face_meta_json(index: usize) -> String {
+    let Some(Some((family, weight, style, _))) = with_engine(|engine| engine.font_face_data(index))
+    else {
+        return String::from("null");
+    };
+    let mut out = String::from("{\"family\":");
+    push_json_str(&mut out, &family);
+    let _ = write!(out, ",\"weight\":{weight},\"style\":");
+    push_json_str(&mut out, font_style_name(style));
+    out.push('}');
+    out
+}
+
+/// 内嵌字体的原始字节（浏览器用 `FontFace` 注册）。
+pub fn font_face_bytes(index: usize) -> Vec<u8> {
+    with_engine(|engine| engine.font_face_data(index))
+        .flatten()
+        .map(|(_, _, _, bytes)| bytes)
+        .unwrap_or_default()
 }
 
 pub fn font_face_count() -> u32 {
@@ -243,6 +266,36 @@ pub fn view_page_meta(spine: u32) -> Vec<u8> {
             out.extend_from_slice(&value.to_le_bytes());
         }
     }
+    out
+}
+
+/// 一章的排版 IR（JSON）：`{ir, fonts}`。无光栅渲染器直接读它画 Canvas2D。
+pub fn view_ir_json(spine: usize) -> String {
+    let ir = with_engine_mut(|engine| {
+        engine
+            .view_ir_with(spine, |ir| serde_json::to_string(ir).unwrap_or_default())
+            .ok()
+    })
+    .flatten()
+    .unwrap_or_default();
+    if ir.is_empty() {
+        return String::from("{\"ir\":null,\"fonts\":[]}");
+    }
+    let fonts = crate::browser_font::fonts_json();
+    format!("{{\"ir\":{ir},\"fonts\":{fonts}}}")
+}
+
+/// 一章里一张图的 RGBA：`[w:u32, h:u32, rgba...]`。
+pub fn view_image(spine: u32, id: u16) -> Vec<u8> {
+    let Some(Ok(Some(image))) =
+        with_engine_mut(|engine| engine.view_image_data(spine as usize, id))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(8 + image.rgba.len());
+    out.extend_from_slice(&image.w.to_le_bytes());
+    out.extend_from_slice(&image.h.to_le_bytes());
+    out.extend_from_slice(&image.rgba);
     out
 }
 

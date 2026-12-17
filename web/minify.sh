@@ -180,7 +180,7 @@ fi
 
 echo "==> 体积"
 bytes() { stat -c%s "$1"; }
-for f in index.html app.js reader.js db.js text.js pkg/ebook_web.js pkg/ebook_web_bg.wasm latin.ttf cjk.woff2; do
+for f in index.html app.js library.js reader.js db.js text.js selection.js browser-font.js layout-render.js engine-client.js engine-worker.js decode.js encode.js pkg/ebook_web.js pkg/ebook_web_bg.wasm; do
   s="$SRC/$f"
   [ -f "$s" ] || continue
   o="$OUT/$f"

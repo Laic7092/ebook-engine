@@ -6,18 +6,10 @@
 import { createEngine } from "./engine-client.js";
 import { createSelection } from "./selection.js";
 import { decodeText } from "./text.js";
+import { collectImageIds, drawFlowWindow, drawPage } from "./layout-render.js";
 
 const PAGE_W = 720;
 const PAGE_H = 960;
-const FONT_URLS = ["./latin.ttf", "../fixtures/font/test.ttf", "fixtures/font/test.ttf"];
-const CJK_FONT_URLS = [
-  // 随仓库提供（PingFang SC Regular，WOFF2 单文件），本地服务器直接读，不再等 CDN。
-  // woff2 自身已是 Brotli 压缩，不需要再叠加 gzip。
-  "./cjk.woff2?v=5",
-];
-const FONT_CACHE = "ebook-fonts-v1";
-// 字体没就绪时先画系统字体，超过这个时间就不再等；通常缓存命中会低于它。
-const FONT_WAIT_MS = 60;
 // 翻页动画：淡入淡出 / 跟手滑动。
 const FADE_MS = 180;
 const SLIDE_MS = 240;
@@ -99,8 +91,6 @@ export function createReader(options) {
   const prevEl = element("prev");
   const nextEl = element("next");
   const seekEl = element("seek");
-  const builtinEl = element("builtin-font");
-  const fontFileEl = element("font-file");
   const tocEl = element("toc");
   const tocToggleEl = element("toc-toggle");
   const tocCloseEl = element("toc-close");
@@ -142,6 +132,7 @@ export function createReader(options) {
   let viewPercent = 0;
   let viewChapterHeight = 0;
   let viewToken = 0;
+  let viewIrs = new Map();
   let viewTiles = new Map();
   let viewTilePending = new Set();
   let viewPrefetchPending = new Set();
@@ -158,11 +149,6 @@ export function createReader(options) {
   let hintTimer = 0;
   // 绘制完全在引擎里：这里只记当前 DPR，用来判定缓存是否还有效。
   let renderDpr = 1;
-  // 当前这本书需要哪套字体。字体只活在当前 `Engine` 里；换书后重新注册。
-  let fontState = null;
-  // 首屏已经画出来之后，字体后台加载不再往状态栏刷进度，避免“就绪”又被
-  // “字体 1.2 / 1.5 MB”盖掉。
-  let fontProgressVisible = true;
   let openToken = 0;
   // 翻页动画的临时画布、计时器与当前滑动状态。
   let animationEls = [];
@@ -257,12 +243,31 @@ export function createReader(options) {
     return Math.min(window.devicePixelRatio || 1, 3);
   }
 
-  // 引擎整页位图：绘制全在 Rust 里，宿主不做字形缓存、不做图片解码、
-  // 不做主题调色；这里只把 worker 送回来的 RGBA 变成 ImageData。
-  function enginePageImage(index, dpr) {
-    return engine
-      .bitmap(index, dpr, 0, 0, Boolean(settings.bold))
-      .catch(() => null);
+  // 把一章的某一页画到离屏 canvas：坐标和字体全部来自 layout IR，
+  // 字形由 Canvas2D 用浏览器自带字体直接绘制（不做 Rust 光栅）。
+  function renderPageCanvas(index) {
+    if (!layout || !layout.ir || !layout.pages[index]) {
+      return null;
+    }
+    const info = layout.pages[index];
+    const dpr = renderDpr || pageDpr();
+    const w = (info.size.w || PAGE_W) + info.inset.left + info.inset.right;
+    const h = (info.size.h || PAGE_H) + info.inset.top + info.inset.bottom;
+    const snap = document.createElement("canvas");
+    snap.width = Math.max(1, Math.round(w * dpr));
+    snap.height = Math.max(1, Math.round(h * dpr));
+    const snapCtx = snap.getContext("2d");
+    if (!snapCtx || typeof snapCtx.fillText !== "function") {
+      return null;
+    }
+    snapCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    drawPage(snapCtx, layout, index, {
+      width: w,
+      height: h,
+      bold: Boolean(settings.bold),
+      images: layout.images,
+    });
+    return snap;
   }
 
   // 主题滤镜写在 `#page` 上（sepia/dark），引擎只认纸色与墨色。
@@ -308,14 +313,14 @@ export function createReader(options) {
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.drawImage(cached, 0, 0);
     } else {
-      const image = await enginePageImage(shown, dpr);
-      // 期间又翻了页/换了章：这一张位图已经过期，交给更晚的 render。
+      const snap = renderPageCanvas(shown);
       if (token !== renderToken || page !== shown) {
         return;
       }
-      if (image) {
+      if (snap) {
+        cachePageCanvas(shown, snap);
         ctx.setTransform(1, 0, 0, 1, 0, 0);
-        ctx.putImageData(image, 0, 0);
+        ctx.drawImage(snap, 0, 0);
       }
     }
     syncSelectionLayer(w, h, dpr);
@@ -365,26 +370,6 @@ export function createReader(options) {
     }
   }
 
-  // 任意一页的离屏快照：一次引擎调用出一张位图，预取与滑动共用同一个出口。
-  async function renderPageCanvas(index) {
-    if (!canCopy || !layout || !layout.pages[index]) {
-      return null;
-    }
-    const dpr = renderDpr || pageDpr();
-    const image = await enginePageImage(index, dpr);
-    if (!image) {
-      return null;
-    }
-    const snap = document.createElement("canvas");
-    snap.width = image.width;
-    snap.height = image.height;
-    const snapCtx = snap.getContext("2d");
-    if (!snapCtx || typeof snapCtx.putImageData !== "function") {
-      return null;
-    }
-    snapCtx.putImageData(image, 0, 0);
-    return snap;
-  }
 
   // 快照缓存缺失时现取一张（引擎一次调用，主线程不做光栅）。
   async function ensurePageCanvas(index) {
@@ -430,7 +415,7 @@ export function createReader(options) {
       if (token !== layoutToken || !layout || animating || turn) {
         return;
       }
-      cachePageCanvas(index, await renderPageCanvas(index));
+      cachePageCanvas(index, renderPageCanvas(index));
       // 一次只预渲染一页：首屏交互优先，另一页留给下一次空闲。
       if (
         [page + 1, page - 1].some(
@@ -872,10 +857,10 @@ export function createReader(options) {
     const viewport = { ...dims, top, bottom };
     layoutDimsUsed = dims;
     const token = ++layoutToken;
-    let pages;
+    let result;
     try {
       await ensureView(viewport);
-      pages = await engine.layout({
+      result = await engine.layout({
         spine: chapter,
         width: dims.width,
         height: dims.height,
@@ -894,8 +879,21 @@ export function createReader(options) {
     if (token !== layoutToken) {
       return;
     }
-    const contentHeight = Number(await engine.contentHeight().catch(() => 0)) || 0;
-    layout = { pages: pagesFromMeta(pages), contentHeight };
+    const contentHeight =
+      Number(result && result.ir ? result.ir.content_height : 0) ||
+      Number(await engine.contentHeight().catch(() => 0)) ||
+      0;
+    const images = await loadIrImages(chapter, result.ir);
+    if (token !== layoutToken) {
+      return;
+    }
+    layout = {
+      pages: pagesFromMeta(result.pages),
+      contentHeight,
+      ir: result.ir,
+      fonts: result.fonts || [],
+      images,
+    };
     let y = 0;
     if (target === "last") {
       y = Math.max(0, contentHeight - dims.height);
@@ -988,6 +986,7 @@ export function createReader(options) {
 
   function invalidateViewTile() {
     viewToken += 1;
+    viewIrs.clear();
     viewTiles.clear();
     viewTilePending.clear();
     viewPrefetchPending.clear();
@@ -1108,6 +1107,47 @@ export function createReader(options) {
       pos.y >= viewChapterHeight - 0.5;
   }
 
+  async function loadIrImages(spine, ir) {
+    const map = new Map();
+    const ids = collectImageIds(ir);
+    if (!ids.length) {
+      return map;
+    }
+    const images = await Promise.all(
+      ids.map((id) => engine.viewImage(spine, id).catch(() => null)),
+    );
+    for (let index = 0; index < ids.length; index += 1) {
+      if (images[index]) {
+        map.set(ids[index], images[index]);
+      }
+    }
+    return map;
+  }
+
+  async function viewLayoutFor(spine, dims, token) {
+    const key = `${viewKey(dims)}:${spine}`;
+    const cached = viewIrs.get(key);
+    if (cached) {
+      return cached;
+    }
+    const payload = await engine.viewIR(spine);
+    if (!payload || !payload.ir || token !== viewToken) {
+      return null;
+    }
+    const images = await loadIrImages(spine, payload.ir);
+    if (token !== viewToken) {
+      return null;
+    }
+    const entry = {
+      spine,
+      ir: payload.ir,
+      fonts: payload.fonts || [],
+      images,
+    };
+    viewIrs.set(key, entry);
+    return entry;
+  }
+
   async function requestViewTile(spine, y, height, dims, dpr) {
     if (!viewSession || !book) {
       return;
@@ -1119,26 +1159,24 @@ export function createReader(options) {
     const token = viewToken;
     viewTilePending.add(key);
     try {
-      const image = await engine.viewTile(
-        spine,
-        y,
-        height,
-        dpr,
-        0,
-        0,
-        Boolean(settings.bold),
-      ).catch(() => null);
-      if (!image || token !== viewToken) {
+      const entry = await viewLayoutFor(spine, dims, token);
+      if (!entry || token !== viewToken) {
         return;
       }
       const snap = document.createElement("canvas");
-      snap.width = image.width;
-      snap.height = image.height;
+      snap.width = Math.max(1, Math.round(dims.width * dpr));
+      snap.height = Math.max(1, Math.round(height * dpr));
       const snapCtx = snap.getContext("2d");
-      if (!snapCtx || typeof snapCtx.putImageData !== "function") {
+      if (!snapCtx || typeof snapCtx.fillText !== "function") {
         return;
       }
-      snapCtx.putImageData(image, 0, 0);
+      snapCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      drawFlowWindow(snapCtx, entry, y, height, {
+        width: dims.width,
+        height,
+        bold: Boolean(settings.bold),
+        images: entry.images,
+      });
       const info = await engine.viewChapter(spine).catch(() => null);
       const progress = await engine.viewProgress(spine, y).catch(() => 0);
       if (token !== viewToken) {
@@ -1181,10 +1219,10 @@ export function createReader(options) {
     if (viewPrefetchDone.has(key) || viewPrefetchPending.has(key)) {
       return;
     }
+    // 下一屏的 IR 取回来以后，瓦片本身在主线程画；这里只做排版预热。
     const token = viewToken;
     viewPrefetchPending.add(key);
-    engine
-      .viewPrefetch(spine, y, height, dpr)
+    viewLayoutFor(spine, dims, token)
       .then(() => {
         if (token === viewToken) {
           viewPrefetchDone.add(key);
@@ -1889,230 +1927,34 @@ export function createReader(options) {
 
   // ---- 字体 ---------------------------------------------------------------
 
-  // 内嵌字体在 worker 里注册：主线程一个字节都不用拿。
-  async function loadEmbeddedFonts(token) {
-    const faces = await engine.fontFaces().catch((error) => ({ error: String(error.message || error) }));
-    if (token !== openToken) {
-      return false;
-    }
-    const loaded = Number(faces && faces.loaded) || 0;
-    const error = (faces && faces.error) || "";
-    if (error) {
-      // 有字体成功时不要用状态栏盖住正常进度，但诊断仍要让人看得到。
-      if (loaded) {
-        console.warn(error);
-      } else {
-        setStatus(error);
-      }
-    }
-    return loaded > 0;
-  }
-
-  async function loadFont(bytes) {
-    await engine.font(bytes);
-  }
-
-  async function fetchFirst(urls) {
-    let lastError = null;
-    for (const url of urls) {
-      try {
-        // 不再用 no-store：字体/示例书都带版本号，交给 HTTP 缓存与 SW。
-        const response = await fetch(url);
-        if (!response.ok) {
-          throw new Error(`${url}: ${response.status}`);
-        }
-        return new Uint8Array(await response.arrayBuffer());
-      } catch (error) {
-        lastError = error;
-      }
-    }
-    throw lastError || new Error("fetch failed");
-  }
-
-  async function fetchFontBytes(url) {
-    const controller = typeof AbortController === "function" ? new AbortController() : null;
-    const timer = setTimeout(() => controller && controller.abort(), 180000);
-    try {
-      const response = await fetch(url, controller ? { signal: controller.signal } : {});
-      if (!response.ok) {
-        throw new Error(`字体 ${response.status}: ${url}`);
-      }
-      if (!response.body || typeof response.body.getReader !== "function") {
-        return new Uint8Array(await response.arrayBuffer());
-      }
-      const total = Number(response.headers.get("content-length") || 0);
-      const reader = response.body.getReader();
-      const chunks = [];
-      let received = 0;
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) {
-          break;
-        }
-        chunks.push(value);
-        received += value.length;
-        const mb = (received / 1048576).toFixed(1);
-        if (fontProgressVisible) {
-          setStatus(total ? `字体 ${mb} / ${(total / 1048576).toFixed(1)} MB` : `字体 ${mb} MB`);
-        }
-      }
-      const bytes = new Uint8Array(received);
-      let offset = 0;
-      for (const chunk of chunks) {
-        bytes.set(chunk, offset);
-        offset += chunk.length;
-      }
-      return bytes;
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  async function cachedFontBytes(url) {
-    if (typeof caches === "undefined") {
-      return null;
-    }
-    try {
-      const response = await caches.match(url);
-      return response ? new Uint8Array(await response.arrayBuffer()) : null;
-    } catch (error) {
-      return null;
-    }
-  }
-
-  async function cacheFontBytes(url, bytes) {
-    if (typeof caches === "undefined") {
+  // 主线程也要有同一套内嵌字体：Worker 的 measureText 用 `self.fonts`，
+  // 主线程 Canvas2D 绘制用 `document.fonts`。EPUB 内嵌字体按原字节注册成
+  // FontFace，不走网络、也不让 Rust 再解析一遍字体。
+  async function installMainFontFaces(info, token) {
+    const faces = Array.isArray(info && info.fonts) ? info.fonts : [];
+    if (!faces.length || typeof FontFace !== "function" || !document.fonts) {
       return;
     }
-    try {
-      const cache = await caches.open(FONT_CACHE);
-      await cache.put(
-        url,
-        new Response(bytes, { headers: { "content-type": "font/woff2" } }),
-      );
-    } catch (error) {
-      // 配额/隐私模式失败不影响本次阅读。
-    }
-  }
-
-  function isCjkInfo(info) {
-    const sample = `${info.language || ""} ${info.title || ""}`;
-    return (
-      /(^|[-_ ])(zh|ja|ko)\b/i.test(sample) ||
-      /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(sample)
-    );
-  }
-
-  function fontKeyFor(info, record) {
-    const faces = Array.isArray(info.fonts) ? info.fonts : [];
-    if (faces.length) {
-      return `embedded:${(record && record.id) || info.title || "book"}:${faces.length}`;
-    }
-    return isCjkInfo(info) ? "default:cjk" : "default:latin";
-  }
-
-  // 同步决定这本书需要哪套字体。每次开书都是新的 `Engine`，
-  // 字体必须重新注册；热开书由字体缓存承担。
-  async function planFonts(info, record) {
-    const key = fontKeyFor(info, record);
-    const kind = key.startsWith("embedded:")
-      ? "embedded"
-      : key === "default:cjk"
-        ? "cjk"
-        : "latin";
-    // 每次开书都是新的 `Engine`：字体只活在当前引擎里，不能把上一本的
-    // `fontState` 当成“已注册”。同 key 也要重新注册，热开书由字体缓存承担。
-    await engine.fontReset();
-    builtinEl.checked = false;
-    fontProgressVisible = true;
-    fontState = { key, kind, ok: false };
-    return { key, kind, reuse: false };
-  }
-
-  async function loadRemoteFont(token) {
-    const query = new URLSearchParams(window.location.search || "");
-    if (query.get("nofont") === "1") {
-      throw new Error("remote font disabled");
-    }
-    const override = query.get("font");
-    const urls = override ? [override] : CJK_FONT_URLS;
-    let lastError = null;
-    for (const url of urls) {
-      const remote = /^https?:/i.test(url);
+    for (let index = 0; index < faces.length; index += 1) {
+      if (token !== openToken) {
+        return;
+      }
+      const meta = faces[index];
       try {
-        // 字体 5 MB 左右，HTTP 缓存不可靠；Cache Storage 首读之后直接本地命中。
-        const cached = await cachedFontBytes(url);
-        if (token !== openToken) {
-          return false;
+        const bytes = await engine.fontFaceBytes(index);
+        if (!bytes || !bytes.length) {
+          continue;
         }
-        if (cached) {
-          await loadFont(cached);
-          if (fontProgressVisible) {
-            setStatus("字体来自缓存");
-          }
-          return token === openToken;
-        }
-        if (fontProgressVisible) {
-          setStatus(remote ? "正在下载字体" : "正在加载本地字体");
-        }
-        const bytes = await fetchFontBytes(url);
-        if (token !== openToken) {
-          return false;
-        }
-        // 先开始写 Cache Storage，再解析字体：首屏不额外等一次字体落盘。
-        cacheFontBytes(url, bytes);
-        if (token !== openToken) {
-          return false;
-        }
-        await loadFont(bytes);
-        return token === openToken;
+        const face = new FontFace(meta.family, bytes, {
+          weight: String(meta.weight || 400),
+          style: meta.style || "normal",
+        });
+        await face.load();
+        document.fonts.add(face);
       } catch (error) {
-        lastError = error;
+        console.warn("内嵌字体加载失败", meta && meta.family, error);
       }
     }
-    throw lastError || new Error("没有可用字体");
-  }
-
-  async function prepareFonts(info, plan, token) {
-    if (plan.reuse) {
-      return true;
-    }
-    let ok = false;
-    if (plan.kind === "embedded") {
-      ok = await loadEmbeddedFonts(token);
-    } else if (plan.kind === "cjk") {
-      try {
-        ok = await loadRemoteFont(token);
-      } catch (error) {
-        if (token === openToken) {
-          setStatus("未找到中文字体：使用系统字体");
-        }
-      }
-      if (ok && token === openToken) {
-        // 这是中文排版字体，不是“内置拉丁字体”，复选框保持关闭。
-        builtinEl.checked = false;
-      }
-    } else {
-      try {
-        const bytes = await fetchFirst(FONT_URLS);
-        if (token !== openToken) {
-          return false;
-        }
-        await loadFont(bytes);
-        ok = token === openToken;
-        if (ok) {
-          builtinEl.checked = true;
-        }
-      } catch (error) {
-        if (token === openToken) {
-          setStatus("未找到内置字体：使用系统字体");
-        }
-      }
-    }
-    if (ok && token === openToken && fontState && fontState.key === plan.key) {
-      fontState.ok = true;
-    }
-    return ok && token === openToken;
   }
 
   // ---- 设置 ---------------------------------------------------------------
@@ -2212,6 +2054,7 @@ export function createReader(options) {
       merged.letterSpacing !== settings.letterSpacing ||
       merged.align !== settings.align ||
       merged.mode !== settings.mode;
+    const visualChanged = merged.bold !== settings.bold;
     settings = merged;
     syncSettingsControls();
     if (persist) {
@@ -2220,6 +2063,12 @@ export function createReader(options) {
     if (layoutChanged && book) {
       await relayout();
     } else if (layout || viewSession) {
+      if (visualChanged) {
+        clearPageCache();
+        if (settings.mode === "scroll") {
+          invalidateViewTile();
+        }
+      }
       render();
     }
   }
@@ -2428,52 +2277,6 @@ export function createReader(options) {
       );
     });
   }
-  if (builtinEl) {
-    builtinEl.addEventListener("change", async () => {
-      if (!book || busy) {
-        return;
-      }
-      busy = true;
-      try {
-        if (builtinEl.checked) {
-          setStatus("正在加载内置字体");
-          await loadFont(await fetchFirst(FONT_URLS));
-          // 手动换过字体：下次开书重新注册，不能沿用旧的字体身份。
-          fontState = null;
-        } else {
-          await engine.fontReset();
-          fontState = null;
-          setStatus("使用系统字体");
-        }
-        await relayout();
-      } catch (error) {
-        builtinEl.checked = false;
-        setStatus(String(error.message || error));
-      } finally {
-        busy = false;
-      }
-    });
-  }
-  if (fontFileEl) {
-    fontFileEl.addEventListener("change", async () => {
-      const file = fontFileEl.files && fontFileEl.files[0];
-      if (!file) {
-        return;
-      }
-      busy = true;
-      try {
-        setStatus(`正在加载 ${file.name}`);
-        await loadFont(new Uint8Array(await file.arrayBuffer()));
-        fontState = null;
-        await relayout();
-      } catch (error) {
-        setStatus(String(error.message || error));
-      } finally {
-        busy = false;
-      }
-    });
-  }
-
   // ---- 对外 API -----------------------------------------------------------
 
   async function open(record, bytes) {
@@ -2516,6 +2319,7 @@ export function createReader(options) {
       viewPercent = 0;
       viewChapterHeight = 0;
       viewToken += 1;
+      viewIrs = new Map();
       viewTiles = new Map();
       viewTilePending = new Set();
       viewPrefetchPending = new Set();
@@ -2531,21 +2335,7 @@ export function createReader(options) {
       }
       renderSearchResults("", null);
       setChromeHidden(isNarrowView());
-      const plan = await planFonts(info, record);
-      // 字体和首章排版并行：缓存命中通常能在 FONT_WAIT_MS 内完成，直接等；
-      // 冷启动要下载 1.5 MB 时先用系统字体画一页，字体到齐后再 relayout。
-      const fontReady = prepareFonts(info, plan, token).catch((error) => {
-        if (token === openToken) {
-          setStatus(String(error.message || error));
-        }
-        return false;
-      });
-      const fast = plan.reuse
-        ? true
-        : await Promise.race([
-            fontReady,
-            new Promise((resolve) => setTimeout(() => resolve("pending"), FONT_WAIT_MS)),
-          ]);
+      await installMainFontFaces(info, token);
       if (token !== openToken) {
         return info;
       }
@@ -2563,27 +2353,8 @@ export function createReader(options) {
         return info;
       }
       await layoutChapter(startChapter, target);
-      fontProgressVisible = false;
       setStatus("就绪");
       onLoaded(info, record);
-      if (!plan.reuse && fast === "pending") {
-        fontReady
-          .then((ready) => {
-            if (!ready || token !== openToken || !book) {
-              return undefined;
-            }
-            return relayout().then(() => {
-              if (token === openToken) {
-                setStatus("就绪");
-              }
-            });
-          })
-          .catch((error) => {
-            if (token === openToken) {
-              setStatus(String(error.message || error));
-            }
-          });
-      }
       if (isNarrowView()) {
         showHint("轻点页面显示工具栏");
       }
@@ -2612,6 +2383,7 @@ export function createReader(options) {
     pos = { spine: 0, y: 0 };
     viewPercent = 0;
     viewToken += 1;
+    viewIrs = new Map();
     viewTiles = new Map();
     viewTilePending = new Set();
     viewPrefetchPending = new Set();
