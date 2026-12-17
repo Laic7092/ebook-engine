@@ -1107,6 +1107,57 @@ export function createReader(options) {
       pos.y >= viewChapterHeight - 0.5;
   }
 
+  function sniffImageMime(bytes) {
+    if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+      return "image/png";
+    }
+    if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+      return "image/jpeg";
+    }
+    if (bytes.length >= 4 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) {
+      return "image/gif";
+    }
+    return "application/octet-stream";
+  }
+
+  async function decodeImagePayload(payload) {
+    if (!payload || payload.length < 5) {
+      return null;
+    }
+    const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+    const mimeLen = view.getUint32(0, true);
+    if (payload.length < 4 + mimeLen) {
+      return null;
+    }
+    const label = new TextDecoder().decode(payload.subarray(4, 4 + mimeLen));
+    const bytes = payload.subarray(4 + mimeLen);
+    if (!bytes.length) {
+      return null;
+    }
+    const blob = new Blob([bytes], { type: label || sniffImageMime(bytes) });
+    if (typeof createImageBitmap === "function") {
+      try {
+        return await createImageBitmap(blob);
+      } catch (error) {
+        // SVG 等无法 createImageBitmap 的格式退回到 <img>。
+      }
+    }
+    if (typeof Image !== "function") {
+      return null;
+    }
+    const url = URL.createObjectURL(blob);
+    try {
+      return await new Promise((resolve) => {
+        const image = new Image();
+        image.onload = () => resolve(image);
+        image.onerror = () => resolve(null);
+        image.src = url;
+      });
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+  }
+
   async function loadIrImages(spine, ir) {
     const map = new Map();
     const ids = collectImageIds(ir);
@@ -1114,7 +1165,12 @@ export function createReader(options) {
       return map;
     }
     const images = await Promise.all(
-      ids.map((id) => engine.viewImage(spine, id).catch(() => null)),
+      ids.map((id) =>
+        engine
+          .viewImage(spine, id)
+          .then(decodeImagePayload)
+          .catch(() => null),
+      ),
     );
     for (let index = 0; index < ids.length; index += 1) {
       if (images[index]) {

@@ -25,10 +25,6 @@ pub fn last_error() -> String {
     with_engine(|engine| engine.last_error().unwrap_or("").to_string()).unwrap_or_default()
 }
 
-pub fn font_error() -> String {
-    with_engine(|engine| engine.font_error().unwrap_or("").to_string()).unwrap_or_default()
-}
-
 fn install(mut engine: Engine) -> String {
     let json = book_json(engine.book());
     crate::browser_font::install_measurer(&mut engine);
@@ -57,19 +53,6 @@ pub fn open_text(text: &str, name: &str) -> String {
     }
 }
 
-/// 注册一个字体（sfnt/woff/woff2）。返回 `u32::MAX` 表示失败。
-pub fn register_font(bytes: &[u8]) -> u32 {
-    with_engine_mut(|engine| engine.register_font(bytes.to_vec()))
-        .and_then(Result::ok)
-        .map(|id| id.0 as u32)
-        .unwrap_or(u32::MAX)
-}
-
-/// 丢掉全部已注册字体；下一次排版回到“系统无字体”的占位状态。
-pub fn reset_fonts() {
-    with_engine_mut(Engine::reset_fonts);
-}
-
 /// 内嵌字体的元数据（不包含字节）：`{family,weight,style}`。
 pub fn font_face_meta_json(index: usize) -> String {
     let Some(Some((family, weight, style, _))) = with_engine(|engine| engine.font_face_data(index))
@@ -94,13 +77,6 @@ pub fn font_face_bytes(index: usize) -> Vec<u8> {
 
 pub fn font_face_count() -> u32 {
     with_engine(Engine::font_face_count).unwrap_or(0)
-}
-
-pub fn load_font_face(index: usize) -> u32 {
-    with_engine_mut(|engine| engine.register_font_face(index))
-        .and_then(Result::ok)
-        .map(|id| id.0 as u32)
-        .unwrap_or(u32::MAX)
 }
 
 pub fn base_font_size() -> f32 {
@@ -285,35 +261,19 @@ pub fn view_ir_json(spine: usize) -> String {
     format!("{{\"ir\":{ir},\"fonts\":{fonts}}}")
 }
 
-/// 一章里一张图的 RGBA：`[w:u32, h:u32, rgba...]`。
+/// 一章里一张图的原始编码字节：`[u32 mime_len][mime][bytes]`。
+/// 浏览器自己 `createImageBitmap` 解码，wasm 不打包 JPEG/PNG 解码器。
 pub fn view_image(spine: u32, id: u16) -> Vec<u8> {
-    let Some(Ok(Some(image))) =
-        with_engine_mut(|engine| engine.view_image_data(spine as usize, id))
+    let Some(Ok(Some((bytes, mime)))) =
+        with_engine_mut(|engine| engine.view_image_bytes(spine as usize, id))
     else {
         return Vec::new();
     };
-    let mut out = Vec::with_capacity(8 + image.rgba.len());
-    out.extend_from_slice(&image.w.to_le_bytes());
-    out.extend_from_slice(&image.h.to_le_bytes());
-    out.extend_from_slice(&image.rgba);
-    out
-}
-
-/// 一章里一页的 RGBA：`[w:u32, h:u32, rgba...]`。
-pub fn view_bitmap(spine: u32, page: u32, scale: f32, ink: u32, paper: u32, bold: bool) -> Vec<u8> {
-    let Some(Ok(bitmap)) =
-        with_engine_mut(|engine| engine.view_bitmap(spine as usize, page, scale, ink, paper, bold))
-    else {
-        return Vec::new();
-    };
-    bitmap_bytes(&bitmap)
-}
-
-fn bitmap_bytes(bitmap: &ebook_reader::Bitmap) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + bitmap.rgba.len());
-    out.extend_from_slice(&bitmap.width.to_le_bytes());
-    out.extend_from_slice(&bitmap.height.to_le_bytes());
-    out.extend_from_slice(&bitmap.rgba);
+    let mime_bytes = mime.as_bytes();
+    let mut out = Vec::with_capacity(4 + mime_bytes.len() + bytes.len());
+    out.extend_from_slice(&(mime_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(mime_bytes);
+    out.extend_from_slice(&bytes);
     out
 }
 
@@ -528,32 +488,6 @@ pub fn view_selection_json(
     push_json_str(&mut out, &selection.text);
     out.push('}');
     out
-}
-
-/// 画一屏连续流：`[w:u32, h:u32, rgba...]`。
-#[allow(clippy::too_many_arguments)]
-pub fn view_tile(
-    spine: u32,
-    y: f32,
-    height: f32,
-    scale: f32,
-    ink: u32,
-    paper: u32,
-    bold: bool,
-) -> Vec<u8> {
-    let Some(Ok(bitmap)) = with_engine_mut(|engine| {
-        engine.view_tile(ViewPos { spine, y }, height, scale, ink, paper, bold)
-    }) else {
-        return Vec::new();
-    };
-    bitmap_bytes(&bitmap)
-}
-
-/// 预热一屏里的图片；返回这次真解了几张。
-pub fn view_prefetch(spine: u32, y: f32, height: f32, scale: f32) -> u32 {
-    with_engine_mut(|engine| engine.view_prefetch(ViewPos { spine, y }, height, scale))
-        .and_then(Result::ok)
-        .unwrap_or(0) as u32
 }
 
 fn push_f32(out: &mut String, value: f32) {

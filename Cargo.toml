@@ -22,9 +22,9 @@ publish = false
 [workspace.dependencies]
 ebook-ir = { path = "crates/ebook-ir" }
 ebook-layout = { path = "crates/ebook-layout", default-features = false }
-ebook-format = { path = "crates/ebook-format" }
+ebook-format = { path = "crates/ebook-format", default-features = false }
 ebook-render = { path = "crates/ebook-render" }
-ebook-reader = { path = "crates/ebook-reader" }
+ebook-reader = { path = "crates/ebook-reader", default-features = false }
 ebook-font = { path = "crates/ebook-font", default-features = false }
 ebook-raster = { path = "crates/ebook-raster" }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }

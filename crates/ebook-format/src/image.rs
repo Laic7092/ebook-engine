@@ -480,6 +480,7 @@ pub fn decode_image(bytes: &[u8]) -> Option<ImageData> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return decode_png(bytes);
     }
+    #[cfg(feature = "jpeg")]
     if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
         return decode_jpeg(bytes);
     }
@@ -488,6 +489,7 @@ pub fn decode_image(bytes: &[u8]) -> Option<ImageData> {
 
 /// 单边像素上限。JPEG 的 `ImageInfo` 是 `u16`，这里再兜一层，
 /// 避免超大图把 wasm 线性内存一次吃完。
+#[cfg(feature = "jpeg")]
 const MAX_DECODE_SIDE: usize = 16_384;
 
 /// 解码到足够页面使用的分辨率。
@@ -596,6 +598,7 @@ pub fn downsample_image(image: &ImageData, max_w: u32, max_h: u32) -> ImageData 
     }
 }
 
+#[cfg(feature = "jpeg")]
 fn decode_jpeg(bytes: &[u8]) -> Option<ImageData> {
     use zune_jpeg::zune_core::bytestream::ZCursor;
     use zune_jpeg::zune_core::colorspace::ColorSpace;
@@ -630,6 +633,7 @@ fn decode_jpeg(bytes: &[u8]) -> Option<ImageData> {
     Some(ImageData { w, h, rgba })
 }
 
+#[cfg(feature = "jpeg")]
 fn expand(bytes: &[u8], channels: usize, map: impl Fn(&[u8]) -> [u8; 4]) -> Option<Vec<u8>> {
     if !bytes.len().is_multiple_of(channels) {
         return None;

@@ -15,6 +15,6 @@ parallel = ["ebook-reader/parallel"]
 hyphen-en = ["ebook-reader/hyphen-en"]
 
 [dependencies]
-ebook-reader.workspace = true
+ebook-reader = { workspace = true, features = ["native-render"] }
 # 只为了给 `repr(C)` 面命名 `SpineItem` / `TocEntry` 的字段；不绕过 reader。
-ebook-format.workspace = true
+ebook-format = { workspace = true, features = ["jpeg"] }

@@ -19,30 +19,11 @@ pub fn eb_open_text(text: &str, name: &str) -> String {
     crate::open_text(text, name)
 }
 
-#[cfg(feature = "epub")]
-#[wasm_bindgen]
-pub fn eb_font(bytes: &[u8]) -> u32 {
-    crate::register_font(bytes)
-}
-
 /// 最近一次 `eb_layout` 失败的原因（成功时为空）。
 #[cfg(feature = "epub")]
 #[wasm_bindgen]
 pub fn eb_last_error() -> String {
     crate::last_error()
-}
-
-/// 最近一次 `eb_font` / `eb_font_face` 失败的原因（成功或重置后为空）。
-#[cfg(feature = "epub")]
-#[wasm_bindgen]
-pub fn eb_font_error() -> String {
-    crate::font_error()
-}
-
-#[cfg(feature = "epub")]
-#[wasm_bindgen]
-pub fn eb_font_reset() {
-    crate::reset_fonts()
 }
 
 /// 当前书第一章根节点的字号，宿主用它把“字号 18px”换算成缩放比例。
@@ -87,12 +68,6 @@ pub fn eb_search(query: &str, limit: u32) -> String {
 #[wasm_bindgen]
 pub fn eb_search_locate(spine: u32, node: u32, offset: u32) -> u32 {
     crate::search_locate(spine, node, offset)
-}
-
-#[cfg(feature = "epub")]
-#[wasm_bindgen]
-pub fn eb_font_face(index: u32) -> u32 {
-    crate::load_font_face(index as usize)
 }
 
 #[cfg(feature = "epub")]
@@ -146,7 +121,7 @@ pub fn eb_view_ir(spine: u32) -> String {
     crate::view_ir_json(spine as usize)
 }
 
-/// 一章里一张图的 RGBA：`[w:u32, h:u32, rgba...]`。
+/// 一章里一张图的原始编码字节：`[u32 mime_len][mime][bytes]`。
 #[cfg(feature = "epub")]
 #[wasm_bindgen]
 pub fn eb_view_image(spine: u32, id: u16) -> Vec<u8> {
@@ -167,21 +142,6 @@ pub fn eb_font_face_bytes(index: u32) -> Vec<u8> {
     crate::font_face_bytes(index as usize)
 }
 
-/// 一章里一页的 RGBA：8 字节头（w,h）+ 像素。
-#[cfg(feature = "epub")]
-#[wasm_bindgen]
-#[allow(clippy::too_many_arguments)]
-pub fn eb_view_bitmap(
-    spine: u32,
-    page: u32,
-    scale: f32,
-    ink: u32,
-    paper: u32,
-    bold: bool,
-) -> Vec<u8> {
-    crate::view_bitmap(spine, page, scale, ink, paper, bold)
-}
-
 /// 全书估计总高（滚动条 contentSize）；-1 表示没有 view 会话。
 #[cfg(feature = "epub")]
 #[wasm_bindgen]
@@ -193,22 +153,6 @@ pub fn eb_view_total_estimate() -> f32 {
 #[wasm_bindgen]
 pub fn eb_view_progress(spine: u32, y: f32) -> f32 {
     crate::view_progress(spine, y)
-}
-
-/// 连续流一屏：8 字节头（w,h）+ RGBA。
-#[cfg(feature = "epub")]
-#[wasm_bindgen]
-#[allow(clippy::too_many_arguments)]
-pub fn eb_view_tile(
-    spine: u32,
-    y: f32,
-    height: f32,
-    scale: f32,
-    ink: u32,
-    paper: u32,
-    bold: bool,
-) -> Vec<u8> {
-    crate::view_tile(spine, y, height, scale, ink, paper, bold)
 }
 
 /// `{ok,spine,line,byte,y}` 或 `{ok:false}`。
@@ -260,12 +204,6 @@ pub fn eb_view_line(spine: u32, line: u32) -> String {
 #[wasm_bindgen]
 pub fn eb_view_anchor(spine: u32, fragment: &str) -> String {
     crate::view_anchor_json(spine, fragment)
-}
-
-#[cfg(feature = "epub")]
-#[wasm_bindgen]
-pub fn eb_view_prefetch(spine: u32, y: f32, height: f32, scale: f32) -> u32 {
-    crate::view_prefetch(spine, y, height, scale)
 }
 
 /// 在 `spine` 章的上下文里解析链接。

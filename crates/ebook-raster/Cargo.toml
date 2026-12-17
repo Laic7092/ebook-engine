@@ -13,7 +13,7 @@ ebook-ir.workspace = true
 ebook-render.workspace = true
 
 [dev-dependencies]
-ebook-format.workspace = true
+ebook-format = { workspace = true, features = ["jpeg"] }
 ebook-font.workspace = true
 ebook-layout.workspace = true
 read-fonts.workspace = true

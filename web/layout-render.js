@@ -56,16 +56,25 @@ function imageCanvas(image) {
   if (typeof HTMLCanvasElement !== "undefined" && image instanceof HTMLCanvasElement) {
     return image;
   }
-  const cached = imageCanvases.get(image);
-  if (cached) return cached;
-  const canvas = document.createElement("canvas");
-  canvas.width = image.width;
-  canvas.height = image.height;
-  const ctx = canvas.getContext("2d");
-  if (!ctx || typeof ctx.putImageData !== "function") return null;
-  ctx.putImageData(image, 0, 0);
-  imageCanvases.set(image, canvas);
-  return canvas;
+  if (typeof ImageBitmap !== "undefined" && image instanceof ImageBitmap) {
+    return image;
+  }
+  if (typeof HTMLImageElement !== "undefined" && image instanceof HTMLImageElement) {
+    return image;
+  }
+  if (typeof image.putImageData === "function") {
+    const cached = imageCanvases.get(image);
+    if (cached) return cached;
+    const canvas = document.createElement("canvas");
+    canvas.width = image.width;
+    canvas.height = image.height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx || typeof ctx.putImageData !== "function") return null;
+    ctx.putImageData(image, 0, 0);
+    imageCanvases.set(image, canvas);
+    return canvas;
+  }
+  return null;
 }
 
 function drawImageOp(ctx, body, dx, dy, images) {

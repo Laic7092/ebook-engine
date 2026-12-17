@@ -101,23 +101,6 @@ export function createEngine(options = {}) {
     return value;
   }
 
-  function image(value) {
-    if (!value || value.length < 8) {
-      return null;
-    }
-    const view = new DataView(value.buffer, value.byteOffset, value.byteLength);
-    const width = view.getUint32(0, true);
-    const height = view.getUint32(4, true);
-    if (!width || !height || value.length < 8 + width * height * 4) {
-      return null;
-    }
-    const data = new Uint8ClampedArray(value.buffer, value.byteOffset + 8, width * height * 4);
-    if (typeof ImageData === "function") {
-      return new ImageData(data, width, height);
-    }
-    return { width, height, data };
-  }
-
   return {
     /** 启动 worker 并实例化 wasm（首屏用它预热，失败会抛）。 */
     ready() {
@@ -150,9 +133,9 @@ export function createEngine(options = {}) {
     viewIR(spine) {
       return send("viewIR", { spine });
     },
-    /** 一章里一张图的像素（`ImageData`）。 */
-    async viewImage(spine, id) {
-      return image(await send("viewImage", { spine, imageId: id }));
+    /** 一章里一张图的原始编码字节 `[u32 mimeLen][mime][bytes]`。 */
+    viewImage(spine, id) {
+      return send("viewImage", { spine, imageId: id });
     },
     /** 建立连续流会话；返回章数。参数与 `layout` 同形。 */
     viewBegin(params) {

@@ -8,18 +8,26 @@ publish.workspace = true
 crate-type = ["rlib", "staticlib"]
 
 [features]
-default = []
+default = ["native-render"]
+# 原生字体栈 + 位图光栅化。Web 端用浏览器字体度量 + Canvas2D，显式关闭：
+# 否则 harfrust/wuff/Brotli 和光栅器会全部链进 wasm。
+native-render = [
+    "dep:ebook-font",
+    "dep:ebook-raster",
+    "dep:ebook-render",
+    "ebook-format/jpeg",
+]
 # 内置英文断字词典：native 静态库不在乎这几百 KB，web 端默认不带。
-hyphen-en = ["ebook-font/hyphen-en"]
+hyphen-en = ["ebook-font?/hyphen-en"]
 # 多线程排版（`layout_parallel`）。wasm 上没有真线程，native 上应该开。
 parallel = ["ebook-layout/parallel"]
 # 阶段计时（flow/shape/paginate/paint）。只给 bench 用。
-perf = ["ebook-layout/perf", "ebook-render/perf", "ebook-raster/perf"]
+perf = ["ebook-layout/perf", "ebook-render?/perf", "ebook-raster?/perf"]
 
 [dependencies]
 ebook-ir.workspace = true
 ebook-layout.workspace = true
 ebook-format.workspace = true
-ebook-font.workspace = true
-ebook-raster.workspace = true
-ebook-render.workspace = true
+ebook-font = { workspace = true, optional = true }
+ebook-raster = { workspace = true, optional = true }
+ebook-render = { workspace = true, optional = true }

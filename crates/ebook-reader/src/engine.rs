@@ -8,6 +8,7 @@
 //! 排版本身仍然是纯函数（`Layout` 不碰 I/O、时钟、随机数），所以同一份书
 //! + 同样的设置在任何平台上都必须给出逐字节相同的 IR。
 
+#[cfg(feature = "native-render")]
 use ebook_font::FontBook;
 use ebook_format::epub::EpubReader;
 use ebook_format::txt::{StreamBook, TxtReader};
@@ -16,25 +17,32 @@ use std::sync::Arc;
 
 use crate::search::{SearchCache, SearchOptions, SearchText};
 use ebook_ir::{
-    codec, Anchor, FontId, GlyphBitmap, ImageData, ImageId, LayoutResult, Location, NodeId, PointF,
-    RectF, Resources, Rgba8, SizeF, Store, StyledDoc, Surface, IR_VERSION, NS_LAYOUT,
+    codec, Anchor, FontId, ImageData, ImageId, LayoutResult, Location, NodeId, PointF, RectF,
+    Rgba8, SizeF, Store, StyledDoc, IR_VERSION, NS_LAYOUT,
 };
+#[cfg(feature = "native-render")]
+use ebook_ir::{GlyphBitmap, Resources, Surface};
 use ebook_layout::{
     BlockWindow, BreakCache, Layout, LayoutEnv, LayoutOptions, NoImageSizes, PageConstraint,
     Profile, Reader, StubMeasurer, TextMeasurer,
 };
+#[cfg(feature = "native-render")]
 use ebook_raster::{RgbaSurface, Tone};
+#[cfg(feature = "native-render")]
 use ebook_render::{ScaledSurface, WindowOptions};
 
 use crate::heights::{estimate_height, index_key, HeightIndex};
 use crate::tile_cache::{self, Key as TileKey, TileCache};
 use crate::types::{
-    clamp_scale, Bitmap, EngineError, Limits, Locator, LocatorRange, MemoryUsage, PageBox,
-    SearchHit, SearchResults, SelectionResult, SelectionSegment, Style, Tile, ViewChapter, ViewHit,
-    ViewPos, ViewSelection, Viewport,
+    clamp_scale, EngineError, Limits, Locator, LocatorRange, MemoryUsage, PageBox, SearchHit,
+    SearchResults, SelectionResult, SelectionSegment, Style, ViewChapter, ViewHit, ViewPos,
+    ViewSelection, Viewport,
 };
+#[cfg(feature = "native-render")]
+use crate::types::{Bitmap, Tile};
 
 /// 像素的字节视图：`Rgba8` 是 `repr(C)` 的四个 `u8`。
+#[cfg(feature = "native-render")]
 fn pixels_as_bytes(pixels: &[ebook_ir::Rgba8]) -> &[u8] {
     // SAFETY: `Rgba8` 无填充、对齐要求 1，`&[Rgba8]` 与 `&[u8]` 布局相同。
     unsafe { core::slice::from_raw_parts(pixels.as_ptr() as *const u8, pixels.len() * 4) }
@@ -524,9 +532,10 @@ pub struct Engine {
     _bytes: Box<[u8]>,
     /// 书内容指纹：高度索引跨会话复用的键。扫首尾各 8KB，不哈希整本书。
     fingerprint: u64,
+    #[cfg(feature = "native-render")]
     font: Option<FontBook>,
     /// 宿主注入的外部度量（web 端用浏览器 Canvas 字体度量）。存在时排版
-    /// 优先用它而不是 `FontBook`；native 仍然是 `FontBook` + 光栅。
+    /// 优先用它而不是 native 的 `FontBook`；native 仍然是 `FontBook` + 光栅。
     measurer: Option<Box<dyn TextMeasurer + Send>>,
     last: Option<LastLayout>,
     /// 已经排过、暂时不在 `last` 里的章（flow 会话跨章用，LRU）。
@@ -606,6 +615,7 @@ impl Engine {
             backend,
             _bytes: bytes,
             fingerprint,
+            #[cfg(feature = "native-render")]
             font: None,
             measurer: None,
             last: None,
@@ -1001,6 +1011,7 @@ impl Engine {
         self.last_error = None;
 
         // 语言是排版入参：要在 shape 之前注入，`locl` 之类才会生效。
+        #[cfg(feature = "native-render")]
         if let Some(font) = self.font.as_mut() {
             font.set_language(doc.meta.lang.as_deref());
         }
@@ -1030,11 +1041,14 @@ impl Engine {
         // 所以窗口不落盘。
         let store_key = match (self.store.as_ref(), window) {
             (Some(_), None) => {
+                #[cfg(feature = "native-render")]
                 let fonts = self
                     .font
                     .as_ref()
                     .map(FontBook::fingerprint)
                     .or_else(|| self.measurer.as_ref().map(|_| self.font_rev as u64));
+                #[cfg(not(feature = "native-render"))]
+                let fonts = self.measurer.as_ref().map(|_| self.font_rev as u64);
                 let base = layout_key(&doc, fonts, &constraint, style.profile());
                 Some(match budget {
                     None => (base, None),
@@ -1080,12 +1094,20 @@ impl Engine {
             None => {
                 // 拆借用：`env.measurer` 借的是 `self.font`/`self.measurer`，
                 // 缓存借的是另一个字段。
+                #[cfg(feature = "native-render")]
                 let Engine {
                     font,
                     measurer,
                     break_cache,
                     ..
                 } = self;
+                #[cfg(not(feature = "native-render"))]
+                let Engine {
+                    measurer,
+                    break_cache,
+                    ..
+                } = self;
+                #[cfg(feature = "native-render")]
                 let env = match (measurer.as_deref(), font.as_ref()) {
                     (Some(measurer), _) => LayoutEnv {
                         measurer,
@@ -1096,6 +1118,17 @@ impl Engine {
                         resources: &NoImageSizes,
                     },
                     (None, None) => LayoutEnv {
+                        measurer: &StubMeasurer,
+                        resources: &NoImageSizes,
+                    },
+                };
+                #[cfg(not(feature = "native-render"))]
+                let env = match measurer.as_deref() {
+                    Some(measurer) => LayoutEnv {
+                        measurer,
+                        resources: &NoImageSizes,
+                    },
+                    None => LayoutEnv {
                         measurer: &StubMeasurer,
                         resources: &NoImageSizes,
                     },
@@ -1197,7 +1230,10 @@ impl Engine {
         let flow_bytes = self.break_cache.bytes();
         let image_bytes = self.images.bytes();
         let search_bytes = self.search_cache.bytes();
+        #[cfg(feature = "native-render")]
         let font_bytes = self.font.as_ref().map_or(0, FontBook::cache_bytes);
+        #[cfg(not(feature = "native-render"))]
+        let font_bytes = 0;
         let tile_bytes = self.tiles.bytes();
         MemoryUsage {
             layout_bytes,
@@ -1229,6 +1265,7 @@ impl Engine {
         self.break_cache.clear();
         self.search_cache.clear();
         self.images.clear();
+        #[cfg(feature = "native-render")]
         if let Some(font) = self.font.as_ref() {
             font.clear_caches();
         }
@@ -1273,6 +1310,7 @@ impl Engine {
 
     /// 全分辨率预览一章里的一张图。页面渲染走降采样缓存，这条路径给宿主
     /// 的“点击查看原图”用；两者缓存键不同，互不污染。
+    #[cfg(feature = "native-render")]
     pub fn view_image_full(
         &mut self,
         spine: usize,
@@ -1300,13 +1338,21 @@ impl Engine {
         Ok(hit)
     }
 
-    /// 一章里一张图的像素（适配层给无光栅渲染器用）。
-    pub fn view_image_data(
+    /// 一章里一张图的原始编码字节与 MIME（Web 适配层交给浏览器解码）。
+    pub fn view_image_bytes(
         &mut self,
         spine: usize,
         id: ImageId,
-    ) -> Result<Option<Arc<ImageData>>, EngineError> {
-        self.view_image_full(spine, id)
+    ) -> Result<Option<(Vec<u8>, String)>, EngineError> {
+        let src = match self
+            .view_images(spine)?
+            .get(id as usize)
+            .and_then(|img| img.src.clone())
+        {
+            Some(src) => src,
+            None => return Ok(None),
+        };
+        Ok(self.backend.asset_owned(&src))
     }
 
     // ------------------------------------------------------- 连续滚动
@@ -1938,7 +1984,10 @@ impl Engine {
     /// 一个短串，宿主可以直接拼进页/带子的文件名。
     pub fn view_fingerprint(&self) -> Option<String> {
         let flow = self.flow.as_ref()?;
+        #[cfg(feature = "native-render")]
         let font = self.font.as_ref().map(FontBook::fingerprint).unwrap_or(0);
+        #[cfg(not(feature = "native-render"))]
+        let font = 0;
         Some(format!(
             "v1-{:016x}",
             view_fingerprint_hash(flow.viewport, flow.style, font)
@@ -1951,6 +2000,7 @@ impl Engine {
     /// （1.5 MB 起步）；宿主能直接用引擎持有的那块缓冲就改用
     /// [`Engine::view_tile_view`]。
     #[allow(clippy::too_many_arguments)]
+    #[cfg(feature = "native-render")]
     pub fn view_tile(
         &mut self,
         pos: ViewPos,
@@ -1974,6 +2024,7 @@ impl Engine {
 
     /// 同 [`Engine::view_tile`]，但可以“只画字”或者中途收工。
     #[allow(clippy::too_many_arguments)]
+    #[cfg(feature = "native-render")]
     pub fn view_tile_with(
         &mut self,
         pos: ViewPos,
@@ -1998,6 +2049,7 @@ impl Engine {
     ///
     /// 借出的切片只在下一次调用 `Engine` 的绘制/排版方法之前有效。
     #[allow(clippy::too_many_arguments)]
+    #[cfg(feature = "native-render")]
     pub fn view_tile_view(
         &mut self,
         pos: ViewPos,
@@ -2251,6 +2303,7 @@ impl Engine {
     }
 
     /// 预热一屏里的图片：解码进缓存，不画。返回这次真解了几张。
+    #[cfg(feature = "native-render")]
     pub fn view_prefetch(
         &mut self,
         pos: ViewPos,
@@ -2392,6 +2445,7 @@ impl Engine {
 
     /// 光栅化 `spine` 章的一页。按 `spine` 取/建排版，不读「上次排了哪章」。
     #[allow(clippy::too_many_arguments)]
+    #[cfg(feature = "native-render")]
     pub fn view_bitmap(
         &mut self,
         spine: usize,
@@ -2522,6 +2576,7 @@ impl Engine {
     }
 
     /// 注册一个字体（sfnt/woff/woff2）。
+    #[cfg(feature = "native-render")]
     pub fn register_font(&mut self, bytes: Vec<u8>) -> Result<FontId, String> {
         let font = self.font.get_or_insert_with(FontBook::new);
         match font.try_add(bytes) {
@@ -2554,6 +2609,7 @@ impl Engine {
     /// 丢掉所有已注册字体，回到“没有字体”的排版状态。
     ///
     /// 字体变了，旧 IR/断行/高度都不可复用；调用方随后重新注册字体并重排。
+    #[cfg(feature = "native-render")]
     pub fn reset_fonts(&mut self) {
         self.font = None;
         self.font_error = None;
@@ -2568,6 +2624,7 @@ impl Engine {
     /// 把书里第 `index` 个内嵌字体按 `@font-face` 的 family/weight/style 装进来。
     ///
     /// 惰性打开的书在这里才解压字体字节：宿主没用到这个字体就不付内存。
+    #[cfg(feature = "native-render")]
     pub fn register_font_face(&mut self, index: usize) -> Result<FontId, String> {
         let Some(face) = self.backend.book().fonts().get(index) else {
             let message = format!("没有第 {index} 个内嵌字体");
@@ -2598,6 +2655,7 @@ impl Engine {
         }
     }
 
+    #[cfg(feature = "native-render")]
     pub fn font_count(&self) -> u32 {
         self.font
             .as_ref()
@@ -2672,6 +2730,7 @@ fn fingerprint_of(bytes: &[u8], name: &str) -> u64 {
     hash
 }
 
+#[cfg(feature = "native-render")]
 fn unpack_rgba(value: u32) -> Rgba8 {
     Rgba8::new(
         (value >> 24) as u8,
@@ -2684,6 +2743,7 @@ fn unpack_rgba(value: u32) -> Rgba8 {
 /// 光栅化一份已经排好的章的一页。
 ///
 /// 不碰 `Engine` 的其它状态；连续流不经过这里，直接走 `paint_flow_part`。
+#[cfg(feature = "native-render")]
 #[allow(clippy::too_many_arguments)]
 fn render_bitmap(
     layout: &LastLayout,
@@ -2847,6 +2907,7 @@ fn line_y_of(ir: &LayoutResult, _page: u32, line: u32) -> Option<f32> {
 
 /// 预热一块带子里的图片：和 `render_bitmap` 用同一份资源视图（同一个缓存键、
 /// 同一份预算），只是没有 surface —— 一个像素都不画。
+#[cfg(feature = "native-render")]
 #[allow(clippy::too_many_arguments)]
 fn prefetch_bitmap(
     layout: &LastLayout,
@@ -2878,6 +2939,7 @@ fn prefetch_bitmap(
 }
 
 /// 一页的资源视图：字形来自 `FontBook`，图片来自当前书的归档。
+#[cfg(feature = "native-render")]
 struct PageResources<'a> {
     font: Option<&'a mut FontBook>,
     bold: bool,
@@ -2896,6 +2958,7 @@ struct PageResources<'a> {
     store: Option<&'a dyn Store>,
 }
 
+#[cfg(feature = "native-render")]
 impl PageResources<'_> {
     fn src_of(&mut self, id: ImageId) -> Option<String> {
         if let Some((_, hit)) = self.srcs.iter().find(|(cached, _)| *cached == id) {
@@ -2910,6 +2973,7 @@ impl PageResources<'_> {
     }
 }
 
+#[cfg(feature = "native-render")]
 impl Resources for PageResources<'_> {
     fn glyph_alpha(&mut self, font: FontId, gid: u16, px: f32) -> Option<Arc<GlyphBitmap>> {
         self.glyph_alpha_at(font, gid, px, 0.0, 0.0)
@@ -2954,6 +3018,7 @@ impl Resources for PageResources<'_> {
     }
 }
 
+#[cfg(feature = "native-render")]
 fn target_pixels(target: SizeF) -> (u32, u32) {
     let side = |value: f32| -> u32 {
         if value.is_finite() && value > 0.0 {
